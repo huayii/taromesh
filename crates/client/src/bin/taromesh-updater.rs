@@ -1,0 +1,642 @@
+//! 桌面端自动更新器：检查 / 下载 / 应用 / 回滚。
+
+use common::i18n::{tf, tr};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(action) = args.first().map(String::as_str) else {
+        eprintln!("{}", tr(USAGE));
+        return ExitCode::from(2);
+    };
+    let opts = match Options::parse(&args[1..]) {
+        Ok(opts) => opts,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                tf(
+                    "Invalid arguments: {error}",
+                    &[("error", &error.to_string())]
+                )
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let result = match action {
+        "version" => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        "check" => check(&opts),
+        "download" => download(&opts),
+        "apply" => apply(&opts),
+        "rollback" => rollback(&opts),
+        other => {
+            eprintln!(
+                "{}",
+                tf(
+                    "Unknown command: {other}\n{usage}",
+                    &[("other", other), ("usage", tr(USAGE))]
+                )
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                tf("Failed: {error}", &[("error", &error.to_string())])
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const USAGE: &str = "Usage:\n  taromesh-updater check    [--config <path>] [--channel <c>] [--output json]\n  taromesh-updater download  --config <path> --stage <dir> [--channel <c>]\n  taromesh-updater apply     --root <dir> --stage <dir> [--config <path>] [--relaunch-gui]\n  taromesh-updater rollback  --root <dir>\n  taromesh-updater version";
+
+#[derive(Debug, Default)]
+struct Options {
+    config: Option<PathBuf>,
+    stage: Option<PathBuf>,
+    root: Option<PathBuf>,
+    channel: Option<String>,
+    output_json: bool,
+    relaunch_gui: bool,
+}
+
+impl Options {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut opts = Self::default();
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--config" => opts.config = Some(PathBuf::from(next(&mut iter, arg)?)),
+                "--stage" => opts.stage = Some(PathBuf::from(next(&mut iter, arg)?)),
+                "--root" => opts.root = Some(PathBuf::from(next(&mut iter, arg)?)),
+                "--channel" => opts.channel = Some(next(&mut iter, arg)?),
+                "--output" => {
+                    let value = next(&mut iter, arg)?;
+                    opts.output_json = value.eq_ignore_ascii_case("json");
+                }
+                "--relaunch-gui" => opts.relaunch_gui = true,
+                other => return Err(tf("Unknown argument {other}", &[("other", other)])),
+            }
+        }
+        Ok(opts)
+    }
+}
+
+fn next(iter: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<String, String> {
+    iter.next()
+        .cloned()
+        .ok_or_else(|| tf("{flag} is missing a value", &[("flag", flag)]))
+}
+
+/// 从配置解析更新基地址（`TAROMESH_AUTO_UPDATE` > `auto_update_url` >
+#[cfg(feature = "update")]
+fn update_base(config: Option<&Path>) -> Option<String> {
+    client::update::resolve_update_info(config).update_base_url
+}
+
+#[cfg(feature = "update")]
+fn check(opts: &Options) -> Result<(), String> {
+    let base = update_base(opts.config.as_deref()).ok_or_else(|| {
+        tr("Failed to resolve the update URL (TAROMESH_AUTO_UPDATE / auto_update_url)").to_owned()
+    })?;
+    let channel = opts.channel.clone().unwrap_or_else(|| "stable".to_owned());
+    let current = env!("CARGO_PKG_VERSION");
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| {
+        tf(
+            "Failed to create the runtime: {e}",
+            &[("e", &e.to_string())],
+        )
+    })?;
+    let manifest = runtime
+        .block_on(client::update::check_update(&base, &channel, current))
+        .map_err(|e| {
+            tf(
+                "Failed to check for updates: {e}",
+                &[("e", &format!("{e:#}"))],
+            )
+        })?;
+    match &manifest {
+        Some(manifest) => {
+            if opts.output_json {
+                let value = serde_json::json!({
+                    "update_available": true,
+                    "latest_version": manifest.latest_version,
+                    "min_version": manifest.min_version,
+                    "version_code": manifest.version_code,
+                    "url_type": manifest.url_type,
+                    "url": manifest.url,
+                    "sha256": manifest.sha256,
+                    "size": manifest.size,
+                    "notes": manifest.notes,
+                    "mandatory": manifest.is_mandatory(current),
+                });
+                println!("{value}");
+            } else {
+                let forced = if manifest.is_mandatory(current) {
+                    tr(" (forced update)")
+                } else {
+                    ""
+                };
+                println!(
+                    "{}",
+                    tf(
+                        "New version {new} (current {current}){forced}",
+                        &[
+                            ("new", manifest.latest_version.as_deref().unwrap_or("?")),
+                            ("current", current),
+                            ("forced", forced),
+                        ]
+                    )
+                );
+                if let Some(notes) = manifest.notes.as_deref().filter(|n| !n.is_empty()) {
+                    println!("{}", tf("Release notes:\n{notes}", &[("notes", notes)]));
+                }
+            }
+        }
+        None => {
+            if opts.output_json {
+                println!("{}", serde_json::json!({"update_available": false}));
+            } else {
+                println!(
+                    "{}",
+                    tf("Already up to date ({current})", &[("current", current)])
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "update"))]
+fn check(_opts: &Options) -> Result<(), String> {
+    Err(tr("Auto-update is not enabled in this build (build with --features update)").to_owned())
+}
+
+#[cfg(feature = "update")]
+fn download(opts: &Options) -> Result<(), String> {
+    let stage = opts
+        .stage
+        .as_deref()
+        .ok_or_else(|| tr("download requires --stage <directory>").to_owned())?;
+    let base = update_base(opts.config.as_deref())
+        .ok_or_else(|| tr("Auto-update is not configured").to_owned())?;
+    let channel = opts.channel.clone().unwrap_or_else(|| "stable".to_owned());
+    let current = env!("CARGO_PKG_VERSION");
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| {
+        tf(
+            "Failed to create the runtime: {e}",
+            &[("e", &e.to_string())],
+        )
+    })?;
+    let manifest = runtime
+        .block_on(client::update::check_update(&base, &channel, current))
+        .map_err(|e| {
+            tf(
+                "Failed to check for updates: {e}",
+                &[("e", &format!("{e:#}"))],
+            )
+        })?
+        .ok_or_else(|| tr("Already up to date; nothing to download").to_owned())?;
+    // 失败时清掉半成品暂存目录（除非配置了 keep_update_files 便于排查）。
+    let result = runtime.block_on(client::update::download_and_stage(&base, &manifest, stage));
+    if result.is_err() && !keep_update_files(opts.config.as_deref()) {
+        let _ = std::fs::remove_dir_all(stage);
+    }
+    let size = result.map_err(|e| {
+        tf(
+            "Download/verification failed: {e}",
+            &[("e", &format!("{e:#}"))],
+        )
+    })?;
+    println!(
+        "{}",
+        tf(
+            "Downloaded and extracted to {path} ({bytes} bytes, sha256 verified)",
+            &[
+                ("path", &stage.display().to_string()),
+                ("bytes", &size.to_string()),
+            ]
+        )
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "update"))]
+fn download(_opts: &Options) -> Result<(), String> {
+    Err(tr("Auto-update is not enabled in this build (build with --features update)").to_owned())
+}
+
+/// 自动更新完成（成功或自动回滚）后是否保留更新目录。
+fn keep_update_files(config_path: Option<&Path>) -> bool {
+    config_path
+        .and_then(|path| appconfig::Config::load(path).ok())
+        .map(|config| config.service.keep_update_files)
+        .unwrap_or(false)
+}
+
+/// 清理下载暂存目录；`keep` 为真或 stage 已改名为 root 时不动作。
+fn clean_stage(stage: &Path, root: &Path, keep: bool) {
+    if keep || stage == root || !stage.is_dir() {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(stage);
+}
+
+fn apply(opts: &Options) -> Result<(), String> {
+    let root = opts
+        .root
+        .as_deref()
+        .ok_or_else(|| tr("apply requires --root <install directory>").to_owned())?;
+    let stage = opts
+        .stage
+        .as_deref()
+        .ok_or_else(|| tr("apply requires --stage <staging directory>").to_owned())?;
+    if !root.is_dir() {
+        return Err(tf(
+            "Root directory does not exist: {path}",
+            &[("path", &root.display().to_string())],
+        ));
+    }
+    if !stage.is_dir() {
+        return Err(tf(
+            "Stage directory does not exist: {path}",
+            &[("path", &stage.display().to_string())],
+        ));
+    }
+    let config_path = opts.config.clone().or_else(|| {
+        let candidate = root.join(appconfig::CONFIG_FILE_NAME);
+        candidate.exists().then_some(candidate)
+    });
+    let keep = keep_update_files(config_path.as_deref());
+    let spec = build_spec(root, config_path.as_deref());
+    let state = service::state(&spec).unwrap_or(service::ServiceState::Unknown);
+    // 只处理"确实在跑"的服务：NotInstalled/Unknown/Stopped 一律不动
+    let was_running = state.is_running();
+
+    // 1. 停服务（释放 client.exe / wintun.dll 的文件锁）。
+    if was_running {
+        let _ = service::stop(&spec);
+    }
+    // 2. 结束托盘（它也在 service/ 下，锁 exe）。GUI 应先自行退出——但退出
+    kill_tray();
+    wait_for_process_exit(
+        if cfg!(windows) {
+            "client-gui.exe"
+        } else {
+            "client-gui"
+        },
+        Duration::from_secs(20),
+    );
+    if cfg!(windows) {
+        std::thread::sleep(Duration::from_millis(800));
+    }
+
+    // 3. 把旧目录里的用户态（配置/库/证书）并入 stage。
+    if let Err(error) = preserve_user_state(root, stage) {
+        clean_stage(stage, root, keep);
+        return Err(error);
+    }
+
+    // 4. 原子交换（stage 必须是 root 的同卷兄弟目录）。
+    let parent = root
+        .parent()
+        .ok_or_else(|| tr("root has no parent directory").to_owned())?;
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| tr("root has no directory name").to_owned())?;
+    let ts = unix_now();
+    let backup = parent.join(format!("{name}.update-backup-{ts}"));
+    if let Err(error) = std::fs::rename(root, &backup) {
+        clean_stage(stage, root, keep);
+        return Err(tf(
+            "Failed to back up the old directory (is a program still using it?): {error}",
+            &[("error", &error.to_string())],
+        ));
+    }
+    if let Err(error) = std::fs::rename(stage, root) {
+        // 换回旧目录，保持可用；stage 原样保留由调用方（或此处的默认清理）处理。
+        let _ = std::fs::rename(&backup, root);
+        clean_stage(stage, root, keep);
+        return Err(tf(
+            "Failed to switch to the new version: {error}",
+            &[("error", &error.to_string())],
+        ));
+    }
+    // 记下回滚点，供 rollback 使用。
+    let _ = std::fs::write(
+        root.join(".taromesh-update-backup"),
+        backup.to_string_lossy().as_ref(),
+    );
+
+    // 5. 重启服务；失败则自动回滚。
+    if was_running {
+        if let Err(error) = service::restart(&spec) {
+            let _ = std::fs::write(
+                root.join("service-update-failed.json"),
+                serde_json::json!({ "error": error.to_string() }).to_string(),
+            );
+            let failed = parent.join(format!("{name}.update-failed-{ts}"));
+            let _ = std::fs::rename(root, &failed);
+            let _ = std::fs::rename(&backup, root);
+            if !keep {
+                let _ = std::fs::remove_dir_all(&failed);
+            }
+            let _ = service::restart(&spec);
+            return Err(tf(
+                "The new version failed to start; rolled back to the old version: {error}",
+                &[("error", &error.to_string())],
+            ));
+        }
+    }
+
+    // 6. 清理更早的回滚/失败目录。
+    cleanup_old_backups(parent, &name, &backup);
+
+    // 7. 更新完成：默认删除本次回滚备份（不再支持 rollback）；调试时由
+    if !keep {
+        let _ = std::fs::remove_dir_all(&backup);
+        let _ = std::fs::remove_file(root.join(".taromesh-update-backup"));
+    }
+
+    if opts.relaunch_gui {
+        relaunch_gui(root);
+    }
+    println!(
+        "{}",
+        tf(
+            "Update complete: {path}",
+            &[("path", &root.display().to_string())]
+        )
+    );
+    Ok(())
+}
+
+fn rollback(opts: &Options) -> Result<(), String> {
+    let root = opts
+        .root
+        .as_deref()
+        .ok_or_else(|| tr("rollback requires --root <install directory>").to_owned())?;
+    let marker = root.join(".taromesh-update-backup");
+    let backup = std::fs::read_to_string(&marker)
+        .map_err(|_| tr("No rollback point found (.taromesh-update-backup)").to_owned())?;
+    let backup = PathBuf::from(backup.trim());
+    if !backup.is_dir() {
+        return Err(tf(
+            "Rollback directory does not exist: {path}",
+            &[("path", &backup.display().to_string())],
+        ));
+    }
+    let config_path = opts.config.clone().or_else(|| {
+        let candidate = root.join(appconfig::CONFIG_FILE_NAME);
+        candidate.exists().then_some(candidate)
+    });
+    let keep = keep_update_files(config_path.as_deref());
+    let spec = build_spec(root, config_path.as_deref());
+    let state = service::state(&spec).unwrap_or(service::ServiceState::Unknown);
+    let was_running = state.is_running();
+    if was_running {
+        let _ = service::stop(&spec);
+    }
+    kill_tray();
+
+    let parent = root
+        .parent()
+        .ok_or_else(|| tr("root has no parent directory").to_owned())?;
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| tr("root has no directory name").to_owned())?;
+    let failed = parent.join(format!("{name}.update-rolledback-{}", unix_now()));
+    std::fs::rename(root, &failed).map_err(|e| {
+        tf(
+            "Failed to move the current version: {e}",
+            &[("e", &e.to_string())],
+        )
+    })?;
+    if let Err(error) = std::fs::rename(&backup, root) {
+        let _ = std::fs::rename(&failed, root);
+        return Err(tf(
+            "Failed to restore the old version: {error}",
+            &[("error", &error.to_string())],
+        ));
+    }
+    let _ = std::fs::remove_file(root.join(".taromesh-update-backup"));
+    // 默认删除被替换下来的新版本目录；调试时用 keep_update_files=1 保留。
+    if !keep {
+        let _ = std::fs::remove_dir_all(&failed);
+    }
+    if state != service::ServiceState::NotInstalled {
+        let _ = service::restart(&spec);
+    }
+    println!(
+        "{}",
+        tf(
+            "Rolled back to the old version: {path}",
+            &[("path", &root.display().to_string())]
+        )
+    );
+    Ok(())
+}
+
+/// 从绿色目录构造系统服务注册项（与 `service-installer` 的派生规则一致）。
+fn build_spec(root: &Path, config_path: Option<&Path>) -> service::ServiceSpec {
+    let service_dir = root.join("service");
+    let mut spec = service::ServiceSpec::from_dir(&service_dir, None);
+    let instance = config_path.map(appconfig::instance_id).unwrap_or_default();
+    if !instance.is_empty() {
+        spec.name = format!("{}-{}", service::SERVICE_NAME, instance);
+    }
+    if let Some(config) = config_path.and_then(|path| appconfig::Config::load(path).ok()) {
+        if !config.service.service_name.trim().is_empty() {
+            spec.name = config.service.service_name.trim().to_owned();
+        }
+    }
+    spec
+}
+
+/// 把旧目录里的用户态文件并入 stage（覆盖模板），确保升级后配置/账号不丢。
+fn preserve_user_state(root: &Path, stage: &Path) -> Result<(), String> {
+    copy_file_if_exists(
+        &root.join(appconfig::CONFIG_FILE_NAME),
+        &stage.join(appconfig::CONFIG_FILE_NAME),
+    );
+    let old_service = root.join("service");
+    let new_service = stage.join("service");
+    if old_service.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&old_service) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    // 证书目录与 RDP 共享目录。
+                    if name == "certs" || name == "rdp-shared" {
+                        copy_dir_if_exists(&path, &new_service.join(&name)).map_err(|e| {
+                            tf(
+                                "Failed to copy {name}: {e}",
+                                &[("name", name.as_str()), ("e", &e.to_string())],
+                            )
+                        })?;
+                    }
+                    continue;
+                }
+                let is_data = name.ends_with(".db")
+                    || name.ends_with(".db-wal")
+                    || name.ends_with(".db-shm")
+                    || name == "service-install.log";
+                if is_data {
+                    copy_file_if_exists(&path, &new_service.join(&name));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_if_exists(from: &Path, to: &Path) {
+    if !from.is_file() {
+        return;
+    }
+    if let Some(parent) = to.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    // 覆盖式复制；失败只告警（尽力保留用户态）。
+    if let Err(error) = std::fs::copy(from, to) {
+        eprintln!(
+            "{}",
+            tf(
+                "Warning: failed to keep {path}: {error}",
+                &[
+                    ("path", &from.display().to_string()),
+                    ("error", &error.to_string())
+                ]
+            )
+        );
+    }
+}
+
+fn copy_dir_if_exists(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !from.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)?.flatten() {
+        let path = entry.path();
+        let dest = to.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_if_exists(&path, &dest)?;
+        } else {
+            std::fs::copy(&path, &dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// 轮询等待进程退出（最多 `timeout`）。用于等 GUI 释放对绿色目录的占用。
+fn wait_for_process_exit(image: &str, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        if !process_running(image) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+fn process_running(image: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let filter = format!("IMAGENAME eq {image}");
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/NH"])
+            .output();
+        match output {
+            Ok(output) => String::from_utf8_lossy(&output.stdout)
+                .to_ascii_lowercase()
+                .contains(&image.to_ascii_lowercase()),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::process::Stdio;
+        std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg(image)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+}
+
+/// 结束托盘进程（它在 service/ 下，会锁住 exe）。
+fn kill_tray() {
+    use std::process::Stdio;
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/IM", "taromesh-tray.exe", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("pkill")
+            .args(["-f", "taromesh-tray"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// 重启 GUI（绿色目录根下的 client-gui）。
+fn relaunch_gui(root: &Path) {
+    let gui = if cfg!(windows) {
+        root.join("client-gui.exe")
+    } else {
+        root.join("client-gui")
+    };
+    if gui.exists() {
+        let _ = std::process::Command::new(&gui).spawn();
+    }
+}
+
+/// 删除更早的回滚/失败目录，保留当前备份。
+fn cleanup_old_backups(parent: &Path, name: &str, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    let keep_path = keep.to_path_buf();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep_path {
+            continue;
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if (file_name.starts_with(&format!("{name}.update-backup-"))
+            || file_name.starts_with(&format!("{name}.update-failed-"))
+            || file_name.starts_with(&format!("{name}.update-rolledback-")))
+            && path.is_dir()
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}

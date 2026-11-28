@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      # 只检查本仓库的 workspace 成员。`--all` 会把 vendor/ 下的第三方
+      # 补丁包一并纳入（它们不在 members 里但有历史格式差异），导致
+      # 一个与业务无关的 125 文件 diff 把 CI 永久染红。
+      - run: >-
+          cargo fmt
+          -p client -p common -p shared_control -p rdp
+          -p web-server -p ipc -p service -p appconfig
+          --check
+
+  clippy:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config ffmpeg xvfb x11-utils xdotool \
+            libasound2-dev libx11-dev libxcb1-dev libxcb-shm0-dev \
+            libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxtst-dev
+      # 仓库仍有 ~100 条历史 clippy 警告（多为 needless_borrow / identity_op）。
+      # 先以"可见但不阻断"的方式接入；清零后再加 -D warnings。
+      - run: cargo clippy --workspace --all-targets
+
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # web-server 用 rust-embed 在编译期嵌入 web/dist。CI 干净检出时
+      # 该目录不存在，必须先构建前端，否则控制台静态资源为空
+      # （assets.rs 的 allow_missing 只保证能编译，不保证有页面）。
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/app/pnpm-lock.yaml
+      - name: Build web console (embedded assets)
+        run: |
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir web/app build
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config ffmpeg xvfb x11-utils xdotool \
+            libasound2-dev libx11-dev libxcb1-dev libxcb-shm0-dev \
+            libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxtst-dev
+      - name: Unit tests (headless X for RDP capture)
+        run: xvfb-run -a cargo test --workspace
+
+  frontend:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            client-gui/pnpm-lock.yaml
+            web/app/pnpm-lock.yaml
+      - name: Type-check desktop GUI
+        run: |
+          pnpm --dir client-gui install --frozen-lockfile
+          pnpm --dir client-gui exec tsc --noEmit
+      - name: Type-check web console
+        run: |
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir web/app exec tsc --noEmit
+
+  macos-check:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --workspace --all-targets
+
+  ios-check:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Core crates must compile for iOS
+        run: >-
+          cargo check
+          -p common -p appconfig -p ipc -p shared_control
+          --target aarch64-apple-ios

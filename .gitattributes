@@ -1,0 +1,80 @@
+# 行尾与文件属性 —— 消除跨机器的行尾抖动
+#
+# 本仓库同时包含 Rust 源码、Windows PowerShell 脚本与前端资源，三者对行尾的
+# 习惯不同。统一在这里声明，避免「每个文件都显示为已修改」的全仓库噪声。
+
+# 通用：交给 git 自动探测文本/二进制
+* text=auto
+
+# ---------------------------------------------------------------- Rust
+# rustfmt 默认输出 LF，仓库内一律 LF
+*.rs   text eol=lf
+*.toml text eol=lf
+
+# ---------------------------------------------------------------- 前端
+*.ts        text eol=lf
+*.tsx       text eol=lf
+*.js        text eol=lf
+*.mjs       text eol=lf
+*.cjs       text eol=lf
+*.jsx       text eol=lf
+*.json      text eol=lf
+*.css       text eol=lf
+*.html      text eol=lf
+*.yaml      text eol=lf
+*.yml       text eol=lf
+
+# ---------------------------------------------------------------- 脚本
+# PowerShell 在 Windows 上按 CRLF 工作最稳
+*.ps1 text eol=crlf
+# Python 保持 LF
+*.py text eol=lf
+
+# ---------------------------------------------------------------- 文本资料
+*.md   text eol=lf
+# readme.txt 是给 Windows 用户直接双击打开的，CRLF + 记事本更友好
+*.txt  text eol=crlf
+
+# ---------------------------------------------------------------- 证书
+# PEM 格式的证书是**文本**，必须按文本处理，不能标成 binary，
+# 否则行尾不规范化会让每次克隆都产生整文件差异。
+*.crt text eol=lf
+*.pem text eol=lf
+
+# ---------------------------------------------------------------- 二进制
+*.db      binary
+*.dll     binary
+*.exe     binary
+*.png     binary
+*.jpg     binary
+*.ico     binary
+*.woff    binary
+*.woff2   binary
+# ---------------------------------------------------------------- Shell / Swift
+# Shell 脚本在 macOS/Linux 远端执行，必须保持 LF；Swift 同样只在
+# macOS/Xcode 侧编译，统一 LF。
+*.sh    text eol=lf
+*.swift text eol=lf
+
+# ---------------------------------------------------------------- 开源导出排除
+# 供 `git archive` / 部分托管平台的源码包使用；正式发布仍以
+# scripts/export-open-source.ps1 生成的 dist/open-source/ 为准。
+crates/signal export-ignore
+docs/internal export-ignore
+.opencode export-ignore
+private export-ignore
+artifacts export-ignore
+AGENTS.md export-ignore
+readme.txt export-ignore
+scripts/e2e export-ignore
+scripts/dev export-ignore
+scripts/package-servers.ps1 export-ignore
+scripts/linux-e2e-secure.sh export-ignore
+scripts/macos-e2e.sh export-ignore
+scripts/relay-e2e.ps1 export-ignore
+scripts/relay-peer-ctl.sh export-ignore
+scripts/rdp-windows-test.ps1 export-ignore
+scripts/rdp-linux-test.sh export-ignore
+scripts/rdp-file-transfer-test.ps1 export-ignore
+scripts/rdp-file-transfer-test.sh export-ignore
+scripts/deploy.openwrt.sh export-ignore

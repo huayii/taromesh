@@ -1,0 +1,69 @@
+#!/bin/sh /etc/rc.common
+# TaroMesh 守护进程 procd 服务脚本。
+# 运行目录固定 /etc/taromesh（overlayfs 可写）：config.ini、SQLite 库都在这里，
+# 升级固件时保留（conffiles）。socket 放 /var/run（tmpfs）。
+
+START=95
+STOP=10
+USE_PROCD=1
+
+# 压缩安装（16MB flash 的 MIPS 设备）：overlay 里只放 `/usr/lib/taromesh/taromesh.gz`
+# （约 4–5MB），启动时解压到 tmpfs（/tmp）再执行——解压后的 12MB 不占 flash。
+# aarch64（128MB NAND）仍按未压缩的 /usr/bin/taromesh 安装，本脚本自动识别。
+BIN=/usr/bin/taromesh
+TAROMESH_GZ=/usr/lib/taromesh/taromesh.gz
+# 压缩包内容摘要：判断 /tmp 里的副本是不是当前版本。
+# 不能用 mtime——ipk 里的文件时间戳来自构建机（可能比 /tmp 里的解压副本还旧），
+# 那样升级安装后会一直跑旧二进制，直到重启清空 /tmp 才换新版本。
+TAROMESH_GZ_SUM=/tmp/taromesh.gz.md5
+
+prepare_binary() {
+	[ -f "$TAROMESH_GZ" ] || return 0
+	# 未压缩安装优先：aarch64 装的是 /usr/bin/taromesh，MIPS 只装压缩包。
+	# 以"二进制是否存在"而非"gz 是否更新"判断，避免升级到未压缩包后
+	# 仍从 tmpfs 跑上一个版本留下的旧副本。
+	[ -x /usr/bin/taromesh ] && return 0
+	BIN=/tmp/taromesh
+	local want
+	want=$(md5sum "$TAROMESH_GZ" 2>/dev/null | awk '{print $1}')
+	if [ -n "$want" ] && [ -x "$BIN" ] && [ -f "$TAROMESH_GZ_SUM" ] \
+		&& [ "$(cat "$TAROMESH_GZ_SUM" 2>/dev/null)" = "$want" ]; then
+		# 同一版本的解压副本：procd respawn 不必反复解压。
+		return 0
+	fi
+	# 先写临时文件再改名：进程正在跑 /tmp/taromesh 时也能安全替换。
+	if ! gzip -dc "$TAROMESH_GZ" > "$BIN.new"; then
+		rm -f "$BIN.new"
+		logger -t taromesh "解压 $TAROMESH_GZ 失败，无法启动"
+		return 1
+	fi
+	chmod 0755 "$BIN.new"
+	mv -f "$BIN.new" "$BIN"
+	[ -n "$want" ] && echo "$want" > "$TAROMESH_GZ_SUM"
+	local size
+	size=$(wc -c < "$BIN")
+	logger -t taromesh "已从 $TAROMESH_GZ 解压到 $BIN（$((size / 1024)) KB）"
+}
+
+start_service() {
+	prepare_binary || return 1
+	procd_open_instance taromesh
+	procd_set_param command "$BIN" --home /etc/taromesh
+	procd_set_param env \
+		TAROMESH_IPC_SOCKET=/var/run/taromesh.sock \
+		TAROMESH_LOG_FILE=/var/log/taromesh.log
+	# 崩溃后自动重启（阈值：1 小时内最多 5 次，间隔 5 秒）。
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+reload_service() {
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger taromesh
+}

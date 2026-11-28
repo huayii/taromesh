@@ -1,0 +1,128 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  min-height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  background:
+    radial-gradient(1100px 560px at 100% -10%, #e2eeff 0%, rgba(226, 238, 255, 0) 60%),
+    radial-gradient(900px 480px at -10% 0%, #eef5ff 0%, rgba(238, 245, 255, 0) 55%),
+    #f3f7fd;
+  color: #0f2747;
+  min-height: 100vh;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: #bfdbfe;
+  color: #0f2747;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #c8d8ec transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #c8d8ec;
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Fullscreen keeps the remote canvas fitted to the local screen instead of
+   letting the browser exit on the first Escape/any key. */
+.rdp-stage:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: #000;
+}
+.rdp-stage:fullscreen canvas {
+  width: 100% !important;
+  height: 100% !important;
+  max-width: 100vw;
+  max-height: 100vh;
+  object-fit: contain;
+  margin: auto;
+}
+
+@layer components {
+  .card {
+    @apply rounded-2xl border border-line bg-white p-5 shadow-card;
+  }
+  .card-hover {
+    @apply card transition-all duration-200 hover:-translate-y-0.5 hover:border-brand-200 hover:shadow-float;
+  }
+  .btn {
+    @apply inline-flex select-none items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-sm font-medium transition-all duration-150 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .btn-primary {
+    @apply btn bg-brand-600 text-white shadow-sm shadow-brand-600/20 hover:bg-brand-700 active:scale-[0.98];
+  }
+  .btn-ghost {
+    @apply btn border border-line bg-white text-ink-700 hover:border-brand-200 hover:bg-brand-50 hover:text-brand-700;
+  }
+  .btn-soft {
+    @apply btn bg-brand-50 text-brand-700 hover:bg-brand-100;
+  }
+  .btn-danger {
+    @apply btn border border-bad/20 bg-bad-soft text-bad hover:border-bad/30 hover:bg-bad/10;
+  }
+  .btn-sm {
+    @apply rounded-lg px-2.5 py-1 text-xs;
+  }
+  .input {
+    @apply w-full rounded-xl border border-line bg-white px-3.5 py-2 text-sm text-ink-900 outline-none transition placeholder:text-ink-400 focus:border-brand-400 focus:ring-4 focus:ring-brand-100;
+  }
+  .label {
+    @apply mb-1 block text-xs font-medium uppercase tracking-wide text-ink-400;
+  }
+  .field {
+    @apply flex flex-col gap-1.5 text-xs font-medium text-ink-500;
+  }
+  .tag {
+    @apply inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-medium;
+  }
+  .menu {
+    @apply absolute right-0 z-30 mt-2 flex flex-col gap-1 rounded-2xl border border-line bg-white p-2 shadow-float animate-fade-up;
+  }
+  .nav-item {
+    @apply flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium text-ink-600 transition-colors hover:bg-brand-50 hover:text-brand-700;
+  }
+  .nav-item-active {
+    @apply bg-brand-50 text-brand-700 shadow-[inset_0_0_0_1px_#dbeafe];
+  }
+  .table-head {
+    @apply bg-muted text-left text-[11px] font-semibold uppercase tracking-wide text-ink-400;
+  }
+  .table-row {
+    @apply border-t border-line/70 transition-colors hover:bg-muted/70;
+  }
+  .skeleton {
+    @apply animate-pulse rounded-lg bg-ink-100;
+  }
+}

@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# TaroMesh OpenWrt 包（MIPS 变体：zbt-we826-16m 等 mipsel_24kc 设备）。
+#
+# 与 aarch64 变体（Makefile）的区别：
+#   1. 目标三元组 mipsel-unknown-linux-musl（tier-3，无预编译 std）→ 用
+#      nightly + `-Z build-std` 从源码构建 std。
+#   2. ring 0.17 不支持 MIPS（无 asm），源码里用 vendor/ring（scytale-ring
+#      改名/版本 0.17.14）+ vendor/scytale（portable-atomic 补丁）平替，
+#      已在 src/Cargo.toml 的 [patch.crates-io] 里接好。
+#   3. 体积优先：release-openwrt profile + opt-level=z + thin LTO + panic=abort。
+#
+# 放在 OpenWrt SDK 的 package/taromesh/ 下；src/ 为项目源码子集。
+
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=taromesh
+PKG_VERSION:=0.1.1
+PKG_RELEASE:=1
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
+PKG_BUILD_PARALLEL:=1
+
+include $(INCLUDE_DIR)/package.mk
+
+TAROMESH_RUST_TARGET:=mipsel-unknown-linux-musl
+TAROMESH_RUST_PROFILE:=release-openwrt
+# 默认带内嵌 Web 管理界面（extroot/USB 空间足够）。要纯守护进程可改回 openwrt。
+TAROMESH_FEATURES?=openwrt openwrt-web
+
+# 安装形态（可用 make 参数覆盖，脚本会各构建一次）：
+#   compressed —— gzip -9 装 /usr/lib/taromesh/taromesh.gz（小 flash，启动解压到 tmpfs）
+#   plain      —— 二进制直接装 /usr/bin/taromesh（大 flash / extroot）
+TAROMESH_PACKAGE_VARIANT?=compressed
+
+CARGO_BIN:=$(if $(TAROMESH_CARGO_OVERRIDE),$(TAROMESH_CARGO_OVERRIDE),$(HOME)/.cargo/bin/cargo)
+
+# cargo 产物目录放到 PKG_BUILD_DIR 之外（见 aarch64 变体的说明）：MIPS 一次
+# 全量重编更慢（还要 -Z build-std 现编 std），必须复用依赖缓存。
+TAROMESH_CARGO_TARGET_DIR?=$(HOME)/openwrt/cargo-target
+
+define Package/taromesh
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=TaroMesh mesh networking node (MIPS)
+  DEPENDS:=+kmod-tun +libpthread +ip-full
+endef
+
+define Package/taromesh/description
+ TaroMesh mesh node for MIPS (mipsel_24kc): WireGuard 组网、服务发布/访问、QUIC/SCTP 数据面。
+endef
+
+define Package/taromesh/conffiles
+/etc/taromesh/config.ini
+endef
+
+define Build/Prepare
+	rm -rf $(PKG_BUILD_DIR)
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+	(cd $(CURDIR)/src && tar -cf - --exclude=./target .) | (cd $(PKG_BUILD_DIR) && tar -xf -)
+	# tar 保留了旧 mtime，外部 CARGO_TARGET_DIR 里的产物更"新" → cargo 跳过
+	# 编译、产出旧二进制。每次构建都把自己的 crates 标高（vendor 不动，走缓存）。
+	cd $(PKG_BUILD_DIR) && find crates -type f -exec touch {} + && touch Cargo.toml
+endef
+
+define Build/Compile
+	( set -e; \
+	  export PATH="$(HOME)/.cargo/bin:$(PATH)"; \
+	  export CARGO_BUILD_TARGET=$(TAROMESH_RUST_TARGET); \
+	  export CARGO_TARGET_DIR=$(TAROMESH_CARGO_TARGET_DIR); \
+	  export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="$(TARGET_CC)"; \
+	  export CC_mipsel_unknown_linux_musl="$(TARGET_CC)"; \
+	  export AR_mipsel_unknown_linux_musl="$(TARGET_AR)"; \
+	  export STAGING_DIR="$(STAGING_DIR)"; \
+	  export CARGO_PROFILE_RELEASE_OPENWRT_OPT_LEVEL=z; \
+	  export CARGO_PROFILE_RELEASE_OPENWRT_LTO=fat; \
+	  export CARGO_PROFILE_RELEASE_OPENWRT_CODEGEN_UNITS=1; \
+	  export CARGO_PROFILE_RELEASE_OPENWRT_PANIC=abort; \
+	  cd $(PKG_BUILD_DIR); \
+	  $(CARGO_BIN) +nightly build -j4 -Z build-std=std,panic_abort \
+	    --profile $(TAROMESH_RUST_PROFILE) -p client --bin client \
+	    --no-default-features --features "$(TAROMESH_FEATURES)"; \
+	)
+endef
+
+define Package/taromesh/install
+	# 16MB flash：默认只装压缩包（约 4–5MB），由 init 脚本启动时解压到
+	# tmpfs（/tmp）执行。解压后的 12MB 完全不占 overlay，代价是每次开机多花
+	# 1–3 秒解压 + 运行时多占 ~12MB 内存（we826 的 128MB RAM 足够）。
+	# plain 变体供 extroot / 大 flash 设备直接执行 /usr/bin/taromesh。
+	if [ "$(TAROMESH_PACKAGE_VARIANT)" = "plain" ]; then \
+	  $(INSTALL_DIR) $(1)/usr/bin; \
+	  $(INSTALL_BIN) $(TAROMESH_CARGO_TARGET_DIR)/$(TAROMESH_RUST_TARGET)/$(TAROMESH_RUST_PROFILE)/client $(1)/usr/bin/taromesh; \
+	else \
+	  $(INSTALL_DIR) $(1)/usr/lib/taromesh; \
+	  gzip -9 -c $(TAROMESH_CARGO_TARGET_DIR)/$(TAROMESH_RUST_TARGET)/$(TAROMESH_RUST_PROFILE)/client > $(1)/usr/lib/taromesh/taromesh.gz; \
+	  chmod 0644 $(1)/usr/lib/taromesh/taromesh.gz; \
+	fi
+	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/taromesh $(1)/etc/rc.d
+	$(INSTALL_BIN) $(CURDIR)/files/taromesh.init $(1)/etc/init.d/taromesh
+	$(INSTALL_CONF) $(CURDIR)/files/config.ini $(1)/etc/taromesh/config.ini
+	ln -sf ../init.d/taromesh $(1)/etc/rc.d/S95taromesh
+	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/controller
+	$(INSTALL_DATA) $(CURDIR)/files/taromesh.lua $(1)/usr/lib/lua/luci/controller/taromesh.lua
+	# 自签 signal 服务器的 CA（`[Service] signal_ca_file`，相对 /etc/taromesh）。
+	$(INSTALL_DIR) $(1)/etc/taromesh/certs
+	$(INSTALL_DATA) $(CURDIR)/files/certs/dev-ca.crt $(1)/etc/taromesh/certs/dev-ca.crt
+endef
+
+$(eval $(call BuildPackage,taromesh))

@@ -1,0 +1,26 @@
+[package]
+name = "common"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+serde = { workspace = true }
+# 内部 API 共享密钥的常量时间比较（不引入第二套加密后端）。
+subtle = "2"
+# Peer 身份签名（HMAC-SHA256）只复用 sha2，不额外引入 HMAC 依赖。
+sha2 = "0.10"
+serde_json = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+anyhow = "1.0"
+# TLS 基础设施（Signal/Client/Web-Server 三端共用同一套 rustls 0.23，
+# 版本统一才能互换 ClientConfig/ServerConfig 而不引入第二份 crypto provider）。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2"
+webpki-roots = "0.26"
+# 请求级语言作用域（Web 服务按 Accept-Language 选择语言）；仅服务端启用。
+tokio = { workspace = true, optional = true }
+
+[features]
+default = []
+# 启用后可用 `i18n::scope_lang` 把语言绑定到单个异步请求/任务。
+request-lang = ["dep:tokio"]

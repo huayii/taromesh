@@ -1,0 +1,18 @@
+[package]
+name = "service"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+anyhow = "1.0"
+tracing = "0.1"
+
+# Windows 服务控制管理器（仅 Windows）
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
+# 枚举系统服务：windows-service 0.7 没有 list API，只能原生 EnumServicesStatusExW。
+# 枚举只在**提权安装**时发生，普通用户查状态不走这条路。
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Services",
+] }

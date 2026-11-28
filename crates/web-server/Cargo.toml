@@ -1,0 +1,39 @@
+[package]
+name = "web-server"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+common = { path = "../common", features = ["request-lang"] }
+shared_control = { path = "../shared_control" }
+appconfig = { path = "../appconfig" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+axum = { workspace = true, features = ["multipart"] }
+# 自动更新制品上传/下载的流式读写（ReaderStream）。
+tokio-util = { workspace = true, features = ["io"] }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+rust-embed = "8"
+# HTTPS 监听：axum 0.7 的 `axum::serve` 没有 TLS 变体，与 Signal 同样用
+# hyper 1 的 http1 连接服务逐连接托管。
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tower = { version = "0.5", features = ["util"] }
+mime_guess = "2"
+dashmap = "5" # 在线 Peer 状态池（Signal Server 上报）
+reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] } # 转发管理指令到 Signal Server（https + 自签 CA）
+sqlx = { workspace = true } # 黑名单 / 节点信息 / 用户策略落盘
+anyhow = "1.0"
+# 口令哈希：bcrypt 自带随机盐，存储格式为 `$2b$cost$salt+hash`。
+bcrypt = "0.15"
+# SMTP STARTTLS 使用公开根证书校验 smtp.21cn.com 等服务端证书。
+webpki-roots = "0.26"
+# 会话票据的 HMAC-SHA256 与 base64 编码。
+sha2 = "0.10"
+base64 = "0.22"
+subtle = "2"
+uuid = { version = "1", features = ["v4"] } # 创建用户时自动签发绑定 token

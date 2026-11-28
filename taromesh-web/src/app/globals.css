@@ -1,0 +1,169 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ─────────────────────────────────────────────────────────────
+   主题变量
+   - 默认：蓝白浅色（白底 + 蓝色，main default）
+   - `.dark`：深色主题
+   颜色值必须是空格分隔的 RGB，Tailwind 才能叠加透明度。
+   ───────────────────────────────────────────────────────────── */
+:root {
+  color-scheme: light;
+
+  --c-white: 15 23 42;
+  --c-slate-200: 30 41 59;
+  --c-slate-300: 51 65 85;
+  --c-slate-400: 71 85 105;
+  --c-slate-500: 100 116 139;
+  --c-slate-600: 148 163 184;
+
+  --c-ink-950: 244 248 255;
+  --c-ink-900: 238 244 255;
+  --c-ink-800: 232 240 255;
+  --c-ink-700: 223 232 250;
+
+  --c-brand-200: 29 78 216;
+  --c-brand-300: 37 99 235;
+  --c-brand-400: 59 130 246;
+  --c-brand-500: 37 99 235;
+  --c-brand-600: 29 78 216;
+  --c-brand-700: 30 64 175;
+
+  --c-accent-400: 8 145 178;
+  --c-accent-500: 8 145 178;
+
+  --c-emerald-300: 4 120 87;
+  --c-emerald-400: 5 150 105;
+  --c-emerald-500: 16 185 129;
+
+  --c-rose-300: 190 18 60;
+  --c-rose-400: 190 18 60;
+
+  --c-amber-300: 180 83 9;
+
+  --radial-brand: radial-gradient(
+    60% 60% at 50% 0%,
+    rgba(37, 99, 235, 0.18) 0%,
+    rgba(8, 145, 178, 0.1) 40%,
+    transparent 75%
+  );
+  --grid-line: rgba(15, 23, 42, 0.45);
+  --card-bg: rgba(255, 255, 255, 0.8);
+  --card-shadow: 0 24px 60px -44px rgba(37, 99, 235, 0.55);
+}
+
+html.dark {
+  color-scheme: dark;
+
+  --c-white: 255 255 255;
+  --c-slate-200: 226 232 240;
+  --c-slate-300: 203 213 225;
+  --c-slate-400: 148 163 184;
+  --c-slate-500: 100 116 139;
+  --c-slate-600: 71 85 105;
+
+  --c-ink-950: 7 7 13;
+  --c-ink-900: 11 11 20;
+  --c-ink-800: 18 18 30;
+  --c-ink-700: 26 26 43;
+
+  --c-brand-200: 199 210 254;
+  --c-brand-300: 165 180 252;
+  --c-brand-400: 129 140 248;
+  --c-brand-500: 99 102 241;
+  --c-brand-600: 79 70 229;
+  --c-brand-700: 67 56 202;
+
+  --c-accent-400: 34 211 238;
+  --c-accent-500: 6 182 212;
+
+  --c-emerald-300: 110 231 183;
+  --c-emerald-400: 52 211 153;
+  --c-emerald-500: 16 185 129;
+
+  --c-rose-300: 253 164 175;
+  --c-rose-400: 251 113 133;
+
+  --c-amber-300: 252 211 77;
+
+  --radial-brand: radial-gradient(
+    60% 60% at 50% 0%,
+    rgba(99, 102, 241, 0.28) 0%,
+    rgba(6, 182, 212, 0.12) 40%,
+    transparent 75%
+  );
+  --grid-line: rgba(255, 255, 255, 0.6);
+  --card-bg: rgba(255, 255, 255, 0.03);
+  --card-shadow: none;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  @apply bg-ink-950 text-slate-300 antialiased;
+}
+
+::selection {
+  background: rgba(37, 99, 235, 0.28);
+  color: #0b1b3a;
+}
+
+html.dark ::selection {
+  background: rgba(99, 102, 241, 0.35);
+  color: #fff;
+}
+
+.container-page {
+  @apply mx-auto w-full max-w-6xl px-5 sm:px-8;
+}
+
+.btn-primary {
+  @apply inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-brand-500 to-accent-500 px-5 py-2.5 text-sm font-semibold shadow-glow transition duration-200 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-60;
+  color: #fff;
+}
+
+.btn-ghost {
+  @apply inline-flex items-center justify-center gap-2 rounded-xl border border-white/15 px-5 py-2.5 text-sm font-medium text-slate-200 transition duration-200 hover:border-white/30 hover:bg-white/5;
+}
+
+.card {
+  @apply rounded-2xl border border-white/10;
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
+}
+
+.chip {
+  @apply inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-slate-300;
+}
+
+.section-eyebrow {
+  @apply text-xs font-semibold uppercase tracking-[0.2em] text-brand-300;
+}
+
+.hairline {
+  @apply h-px w-full bg-gradient-to-r from-transparent via-white/10 to-transparent;
+}
+
+/* 网格背景（首页 / 登录页），线条颜色随主题变化。 */
+.grid-overlay {
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 64px 64px;
+  mask-image: radial-gradient(ellipse at center, black, transparent 72%);
+  -webkit-mask-image: radial-gradient(ellipse at center, black, transparent 72%);
+  opacity: 0.14;
+}
+
+.grid-overlay-sm {
+  background-image:
+    linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(ellipse at center, black, transparent 75%);
+  -webkit-mask-image: radial-gradient(ellipse at center, black, transparent 75%);
+  opacity: 0.12;
+}

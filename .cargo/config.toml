@@ -1,0 +1,18 @@
+# 构建配置（仓库内生效）。
+#
+# 规则：Linux 服务端（clientd / client-web）的 release 产物一律用 musl 目标做
+# **全静态链接**，这样二进制不依赖目标机的 glibc，可部署到任意 x86_64 Linux
+# （不同发行版 / glibc 版本 / variant），不会出现 `GLIBC_2.xx not found`。
+#
+# 标准构建入口（见 scripts/build.ps1 -Platform linux -Static / build-linux.ps1）：
+#   cargo build --release --target x86_64-unknown-linux-musl \
+#       --no-default-features --features "server,web-ui" -p client --bin clientd --bin client-web
+#
+# 构建机前置：rustup target add x86_64-unknown-linux-musl && apt-get install -y musl-tools
+# `--no-default-features` 去掉 rdp/alsa（服务端不需要，且 alsa 在 musl 交叉下缺 pkg-config）。
+#
+# 这里只给 musl 目标配好 linker，使 `--target x86_64-unknown-linux-musl` 开箱可用；
+# 不设全局 `[build] target`，以免影响桌面端/开发默认构建。
+[target.x86_64-unknown-linux-musl]
+linker = "musl-gcc"
+rustflags = ["-C", "target-feature=+crt-static"]

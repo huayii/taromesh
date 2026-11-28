@@ -1,0 +1,65 @@
+[package]
+name = "client-gui"
+version = "0.1.1"
+edition = "2021"
+description = "TaroMesh 桌面客户端（GUI）"
+authors = ["taromesh"]
+rust-version = "1.77"
+
+# 本包是**独立工作区**：Tauri 应用有自己的依赖树（Tauri v2 会拉一整套
+# WebView/打包相关的 crate），不该混进后端主工作区的构建里。
+[workspace]
+
+[lib]
+name = "client_gui_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# image-png：品牌 logo 以 PNG base64 下发，运行时解码成窗口/任务栏图标。
+tauri = { version = "2", features = ["image-png"] }
+
+# 以下依赖是**所有桌面平台**共用的。注意不能放进
+# `[target.'cfg(target_os = "macos")'.dependencies]`：那会让 Windows/Linux
+# 直接编译不过（`serde_json` 等找不到），Tauri 的 build script 也会因为
+# capabilities 里引用了未启用的 `dialog:default` 而报
+# “Permission dialog:default not found”。
+# 打开链接 / 授权对话框（"未检测到后台服务，是否安装？"）
+tauri-plugin-opener = "2"
+tauri-plugin-dialog = "2"
+# 配置文件（config.ini）：绿色包的真源，GUI 与守护进程读同一份
+appconfig = { path = "../../crates/appconfig" }
+# 品牌 logo：Web Server 以 base64(PNG) 下发，这里解码后设为窗口图标。
+base64 = "0.22"
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# IPC 协议与传输层（与守护进程共用同一份契约）
+ipc = { path = "../../crates/ipc" }
+# 文件窗口复用同一套沙箱文件 RPC（本地 rdp-shared 目录）。
+rdp = { path = "../../crates/rdp" }
+
+# macOS 菜单栏图标（WireGuard 风格）：只在 macOS target 打开 tray-icon，
+# 避免 Linux 端额外拉 libappindicator/gtk 依赖。
+[target.'cfg(target_os = "macos")'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+
+# Network Extension 管理走 Swift 辅助库（ios/xcode/NEHelper，dlopen 调用），
+# 不再直接依赖 objc2；其它平台用 ne.rs 里的 stub。
+
+# Windows 提权（UAC：ShellExecuteW 的 runas 动词）
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# 默认不参与 cargo build --release 的桌面打包流程
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

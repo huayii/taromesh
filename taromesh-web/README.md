@@ -1,0 +1,75 @@
+# taromesh-web
+
+TaroMesh 的面向终端用户的宣传官网 + 账号自助后台（独立域名，可部署到 Vercel 或任意 PaaS）。
+
+- 技术栈：Next.js（App Router）+ React + Tailwind CSS，服务端渲染/静态页面，CDN 友好。
+- 无独立数据库：订单、VIP、绑定等状态全部落在 web-server 的 SQLite；网站本身无状态。
+- 主题：默认蓝白浅色，右上角可切换深色；选择写入 Cookie `taromesh_theme`，服务端渲染时直接带上 `dark` 类，无首屏闪烁。
+- 定位：远程访问工具（自有设备互联 + 远程桌面 + 文件传输），避免使用 VPN / 代理 / 跨境等表述。
+- 独立部署（二级模式）：`web-server` + 服务端节点（HTTP / TURN）+ 客户端即可；客户端把 `[Service] control_server_url` 指向自建 `web-server`（其自带 `/ws` 控制通道），**不需要单独部署 Signal**。Signal 仅社区版分布式部署使用。
+
+## 目录
+
+```
+src/app/(site)/      营销页：首页 / 功能 / 下载 / 软件授权 / 独立部署 / 技术支持 / 登录 / 注册
+src/app/(dash)/      控制台：我的节点 / 升级账单 / 品牌定制 / 网络设置 / 审计
+src/app/api/         服务端代理：auth / account / billing（浏览器只与本域同源交互）
+src/lib/             api(web-server 客户端) / session(cookie) / payment(ZPay) / types
+```
+
+## 本地运行
+
+```bash
+pnpm install
+cp .env.example .env.local   # 填好后端地址与密钥
+pnpm dev                     # http://localhost:3000
+pnpm build                   # 生产构建（含 tsc 类型检查）
+```
+
+## 环境变量
+
+| 变量 | 说明 |
+|---|---|
+| `TAROMESH_API_BASE_URL` | web-server 基址，不含 `/api/v1`，如 `https://api.example.com` |
+| `TAROMESH_SIGNAL_BASE_URL` | signal 公共只读缓存基址（可选；独立部署不需要） |
+| `TAROMESH_GITHUB_REPO` | 下载链接用的 GitHub 仓库 `org/repo`（占位 `taromesh/taromesh`） |
+| `ZPAY_GATEWAY` | 聚合支付网关（默认 `https://zpayz.cn`） |
+| `PAYMENT_APP_ID` / `PAYMENT_APP_SECRET` | 聚合支付商户号 / 密钥 |
+| `PAYMENT_NOTIFY_URL` | 支付异步回调，指向本站 `/api/billing/notify` |
+| `BILLING_INTERNAL_SECRET` | 与 web-server 的 `TAROMESH_BILLING_SECRET` **必须一致** |
+| `PRICE_VIP_YEAR` / `PRICE_DEPLOY_ONCE` | 定价（单位：分） |
+
+> 生产务必给 web-server 设置稳定的 `WEB_JWT_SECRET`，否则会话票据在服务重启后失效。
+
+## 后端接口约定（web-server）
+
+认证与写操作直连 web-server；匿名只读可选走 signal 的短缓存接口（Signal 只是可选的公共只读缓存，独立部署不需要）。
+
+新增（本仓库）：
+
+- `GET  /api/v1/account/peers?page=&page_size=`（会话）分页 + `last_seen`
+- `POST /api/v1/account/peers`（会话）预分配并绑定一个节点，受 `max_peers` 限制
+- `DELETE /api/v1/account/peers/:peer_id`（会话）删除绑定；在线设备下发 `reset_token`
+- `POST /api/v1/billing/orders` / `GET /api/v1/billing/orders/:id`（会话）下单 / 查单
+- `POST /api/v1/billing/activate`（`X-Billing-Secret`）支付回调激活 VIP（幂等 + 金额校验）
+- `GET/PUT /api/v1/policy/max-peers`（管理员）各套餐节点上限，默认 100，0 = 不限
+
+signal 新增匿名只读（本地短 TTL 缓存，命中不回源）：`GET /api/v1/branding`、`/api/v1/support`、`/api/v1/update/check`。
+
+## 设备移除（reset_token）
+
+控制台删除在线节点时，web-server 经 Signal 下发 `reset_token`；客户端（共享 runtime，
+桌面/iOS/Android/OpenWrt 通用）会：持久化清空 `config.ini` 的 `[Service] user_token` →
+丢弃内存凭据 → 重启守护进程，品牌 / TURN / 软件名回到系统默认。离线设备在下次启动被
+永久拒绝时也会自动清除本地 `user_token`。
+
+## 部署
+
+- Vercel：导入仓库，Root Directory 设为 `taromesh-web`，配置上表环境变量即可。
+- 自托管：`next.config.mjs` 已开启 `output: "standalone"`，`node .next/standalone/server.js`。
+
+## 已知限制 / 后续
+
+- 审计日志页当前为占位，账号维度审计查询接口待补充。
+- 「添加节点」= 预分配 peer_id + 绑定；设备使用账号 Token 登录即完成绑定。
+- GitHub Actions 跨平台 release 构建与制品回填属于「自动更新」下一任务。

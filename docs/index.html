@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TaroMesh Docs</title>
+  <meta name="description" content="TaroMesh documentation — English / 简体中文">
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f7f9fc;
+      --fg: #102033;
+      --muted: #5b6b7f;
+      --card: #ffffff;
+      --border: #dbe3ee;
+      --accent: #2563eb;
+      --accent-fg: #ffffff;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1220;
+        --fg: #e7eef9;
+        --muted: #9fb0c6;
+        --card: #121c2e;
+        --border: #24334a;
+        --accent: #60a5fa;
+        --accent-fg: #08111f;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: radial-gradient(1200px 600px at 20% -10%, rgba(37, 99, 235, .14), transparent 60%), var(--bg);
+      color: var(--fg);
+      font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans SC", sans-serif;
+    }
+    main {
+      width: min(680px, 100%);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 36px 32px;
+      box-shadow: 0 18px 60px rgba(15, 23, 42, .10);
+    }
+    h1 { margin: 0 0 8px; font-size: 1.6rem; letter-spacing: -.02em; }
+    p { margin: 0 0 20px; color: var(--muted); }
+    .langs { display: grid; gap: 12px; }
+    a.lang {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 14px 18px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      color: var(--fg);
+      text-decoration: none;
+      background: transparent;
+      transition: border-color .15s ease, transform .15s ease;
+    }
+    a.lang:hover, a.lang:focus-visible {
+      border-color: var(--accent);
+      transform: translateY(-1px);
+      outline: none;
+    }
+    a.lang strong { font-size: 1.02rem; }
+    a.lang span { color: var(--muted); font-size: .9rem; }
+    .badge {
+      display: inline-block;
+      margin-bottom: 16px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--accent) 14%, transparent);
+      color: var(--accent);
+      font-size: .78rem;
+      font-weight: 600;
+      letter-spacing: .04em;
+      text-transform: uppercase;
+    }
+    footer { margin-top: 22px; color: var(--muted); font-size: .85rem; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    @media (max-width: 480px) {
+      main { padding: 28px 20px; }
+      a.lang { align-items: flex-start; flex-direction: column; gap: 4px; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="badge">TaroMesh</div>
+    <h1 id="title">Documentation</h1>
+    <p id="lead">
+      Choose a language. This page also detects your browser language and redirects
+      automatically; English is the fallback.
+    </p>
+
+    <nav class="langs" aria-label="Documentation language">
+      <a class="lang" href="?lang=en" data-lang="en">
+        <strong>English</strong>
+        <span>Default · README.md</span>
+      </a>
+      <a class="lang" href="?lang=zh-CN" data-lang="zh-CN">
+        <strong>简体中文</strong>
+        <span>中文文档 · README.zh-CN.md</span>
+      </a>
+    </nav>
+
+    <footer>
+      Detailed technical docs are under <code>docs/</code>. Language preference is stored
+      locally in your browser.
+    </footer>
+  </main>
+
+  <noscript>
+    <p style="text-align:center">
+      JavaScript is disabled. Choose a language above.
+    </p>
+  </noscript>
+
+  <script>
+    (function () {
+      var KEY = "taromesh-docs-lang";
+      var EN = "https://github.com/taromesh/taromesh/blob/main/README.md";
+      var ZH = "https://github.com/taromesh/taromesh/blob/main/README.zh-CN.md";
+
+      function normalize(value) {
+        if (!value) return null;
+        var tag = String(value).toLowerCase();
+        if (tag === "zh" || tag.indexOf("zh-") === 0 || tag.indexOf("zh_") === 0) {
+          return "zh-CN";
+        }
+        if (tag === "en" || tag.indexOf("en-") === 0 || tag.indexOf("en_") === 0) {
+          return "en";
+        }
+        return null;
+      }
+
+      function detect() {
+        var params = new URLSearchParams(window.location.search);
+        var forced = normalize(params.get("lang"));
+        if (forced) {
+          try { localStorage.setItem(KEY, forced); } catch (e) {}
+          return forced;
+        }
+
+        var saved = null;
+        try { saved = localStorage.getItem(KEY); } catch (e) {}
+        var savedLang = normalize(saved);
+        if (savedLang) return savedLang;
+
+        var languages = (navigator.languages && navigator.languages.length)
+          ? navigator.languages
+          : [navigator.language || navigator.userLanguage || "en"];
+
+        for (var i = 0; i < languages.length; i++) {
+          var lang = normalize(languages[i]);
+          if (lang) return lang;
+        }
+        return "en";
+      }
+
+      // Manual links persist the choice before navigating.
+      document.querySelectorAll("a.lang").forEach(function (link) {
+        link.addEventListener("click", function () {
+          try { localStorage.setItem(KEY, link.getAttribute("data-lang")); } catch (e) {}
+        });
+      });
+
+      var lang = detect();
+      document.documentElement.lang = lang === "zh-CN" ? "zh-CN" : "en";
+      if (lang === "zh-CN") {
+        document.getElementById("title").textContent = "文档";
+        document.getElementById("lead").textContent =
+          "请选择语言。本页也会根据浏览器语言自动跳转；无法识别时默认英文。";
+      }
+
+      // Redirect to the rendered GitHub README after a short paint, so the
+      // fallback links are visible if the redirect is blocked.
+      window.setTimeout(function () {
+        window.location.replace(lang === "zh-CN" ? ZH : EN);
+      }, 120);
+    })();
+  </script>
+</body>
+</html>

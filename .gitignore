@@ -1,0 +1,226 @@
+# ==========================================================================
+# TaroMesh —— 构建产物、运行时数据与机密材料
+#
+# 原则：
+#   1. 产物（target/、dist/、node_modules/）永不提交；
+#   2. 运行时数据（SQLite、日志）永不提交——它们可由程序重建；
+#   3. 私钥永不提交（**/*.key / *.csr / *.srl / certs/）；
+#   4. 公开证书（*.crt）保留提交——客户端要靠它建立信任。
+#
+# Cargo.lock **要提交**：本仓库是应用工作区（client / signal / web-server
+# 三个可执行文件），锁定依赖版本才能保证可复现构建。
+# ==========================================================================
+
+
+# --------------------------------------------------------------------------
+# Rust / Cargo
+# --------------------------------------------------------------------------
+/target/
+**/*.rs.bk
+*.pdb
+*.rlib
+*.rmeta
+
+# --------------------------------------------------------------------------
+# Node / 前端（web/app）
+# --------------------------------------------------------------------------
+node_modules/
+web/app/.vite/
+web/app/dist/
+*.tsbuildinfo
+
+# Vite 打包产物。web-server 从 web/dist 取静态文件，用 `npm run build`
+# 重新生成即可。
+web/dist/
+
+# Windows/Linux 一键构建脚本复制回本机的产物目录。
+/dist/
+
+# --------------------------------------------------------------------------
+# Python（e2e / 探测脚本）
+# --------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# --------------------------------------------------------------------------
+# 运行时数据：SQLite（服务定义、黑名单、虚拟 IP 分配等全部落在这里）
+# --------------------------------------------------------------------------
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# --------------------------------------------------------------------------
+# 日志与运行产物
+# --------------------------------------------------------------------------
+*.log
+e2e-logs/
+e2e-web-logs/
+bw_off.txt
+.err.log
+
+# 构建/测试产物与报告（scripts/build.* 回传目录；体积大、可由脚本重建）
+/artifacts/
+
+# --------------------------------------------------------------------------
+# 私钥与签名材料 —— 绝不入库
+# --------------------------------------------------------------------------
+# 开发证书目录（仓库根）由 `pwsh -File scripts/gen-dev-certs.ps1` 生成，
+# scripts/e2e/e2e_two_node.ps1 检测到缺失会自动重新生成。
+# 必须锚定为 /certs/ —— 否则会连带命中 docker/certs/，把公开的
+# turn_server.crt 也排除掉，客户端就无从校验 TURN 中继。
+/certs/
+.tmp-certs/
+docker/certs/baks/
+
+**/*.key
+**/*.csr
+**/*.srl
+**/*.pem
+*.pfx
+*.p12
+
+# 公开证书（*.crt）故意保留提交：客户端用它建立信任，
+# scripts/e2e/e2e_two_node.ps1 也通过 docker/certs/turn_server.crt 校验 TURN 中继。
+
+# --------------------------------------------------------------------------
+# 第三方二进制（不入库，按需自行下载）
+#   sqlite3c.exe —— scripts/e2e/e2e_two_node.ps1 用来查库
+#   wintun.dll   —— WireGuard system backend 运行时需要
+# 如需入库请显式 `git add -f <文件>`。
+# --------------------------------------------------------------------------
+*.exe
+*.dll
+
+# --------------------------------------------------------------------------
+# 编辑器 / IDE / 工具本地状态
+# --------------------------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# 本机 Agent / 工具状态
+#
+# `.opencode/` 是内部 Agent 工作流（commands / agents / skills），
+# 不属于开源发布物；保留在本地 private/opencode/ 或 ~/.config 下。
+.opencode/
+.opencode-*
+.opencode/cache/
+.opencode/state/
+.opencode/log/
+
+# 本机 Agent 构建缓存与临时目录（DSH 会话用独立 target / 临时目录，不入库）
+.dsh-target/
+.tmp/
+
+# --------------------------------------------------------------------------
+# 环境与本机覆盖
+# --------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# --------------------------------------------------------------------------
+# 网络损伤场景矩阵（scripts/e2e/netem_sweep.ps1 / scripts/e2e/probe_tunnel.ps1）的运行产物
+# --------------------------------------------------------------------------
+# 每格一个子目录，装 e2e 输出与两端现场日志；matrix.csv / summary.json 是
+# 矩阵汇总。它们都可以由脚本重跑生成，不该入库。
+netem-results/
+probe-logs/
+
+# Tomcat 那个 18.8MB 的测试大文件（db-derby-10.10.2.0-bin.zip）由环境提供，
+# 仓库里不存副本。
+repro-big.zip
+vendor/*/target/
+
+# --------------------------------------------------------------------------
+# iOS 工程生成物（xcodegen / 构建脚本生成，不入库）
+# --------------------------------------------------------------------------
+/ios/xcode-ios/TaroMeshIOS.xcodeproj/
+/ios/TaroMeshIOS/Info.plist
+/ios/TaroMeshIOS/TaroMeshIOS.entitlements
+/ios/TaroMeshNEIOS/
+/ios/TaroMeshIOS/Resources/config.ini
+/ios/TaroMeshIOS/Resources/certs/
+/target/ios-lib/
+.tmp-e2e-www/
+
+# --------------------------------------------------------------------------
+# Android 工程生成物（Gradle / cargo-ndk / 资源生成）
+# --------------------------------------------------------------------------
+/android/.gradle/
+/android/local.properties
+/android/app/build/
+/android/build/
+/android/.kotlin/
+/android/app/src/main/jniLibs/
+/android/app/src/main/assets/config.ini
+/android/app/src/main/assets/certs/
+*.apk
+*.aab
+
+# --------------------------------------------------------------------------
+# 开源仓库补充：OS / 编辑器 / 本地 Agent / 遗漏的产物与运行时文件
+# --------------------------------------------------------------------------
+# OS 元数据
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本地 Agent 会话状态（AGENTS.md 仍保留在仓库根；.opencode 见上方说明）
+.claude/settings.local.json
+.claude/projects/
+.claude/todos/
+.claude/statsig/
+.claude/shell-snapshots/
+
+# 本地工具缓存
+.cache/
+.pnpm-store/
+coverage/
+lcov.info
+*.sarif
+*.dSYM/
+
+# 根目录运行实例配置（模板 config.example.ini / config.secure.example.ini 仍入库）
+/config.ini
+/config.secure.ini
+
+# 内部 API 共享密钥（运行时生成）
+*.token
+taromesh-internal.token
+
+# 内部资料：调试 / 环境 / 历史记录 / 内部测试报告，不进入开源发布物
+docs/internal/
+private/
+dist/open-source/
+
+# 备份 / 补丁残留
+*.bak
+*.orig
+*.rej
+
+# 安装包 / 发布制品（脚本会生成到 dist/ 或 artifacts/）
+*.ipk
+*.dmg
+*.msi
+*.AppImage
+*.deb
+*.rpm
+*.snap
+*.flatpak
+
+# Next.js 官网（taromesh-web 已有自己的 .gitignore，这里兜底）
+taromesh-web/.next/
+taromesh-web/out/
+taromesh-web/.vercel/
+taromesh-web/.env.local
+taromesh-web/.env.*.local

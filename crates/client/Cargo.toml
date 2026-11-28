@@ -1,0 +1,220 @@
+[package]
+name = "client"
+version.workspace = true
+edition = "2021"
+
+[lib]
+# iOS 由 Network Extension 以 staticlib 链接（ios_ffi 的 taromesh_ios_start 入口）；
+# Android 由 VpnService 进程以动态库加载（android_ffi 的 JNI 入口，libclient.so）。
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+# 32 位目标（如 mipsel_24kc）没有 64 位原子；portable-atomic 在 native 上
+# 是零成本 re-export，在 32 位用 fallback 提供 AtomicU64。
+portable-atomic = "1"
+common = { path = "../common", features = ["request-lang"] }
+shared_control = { path = "../shared_control" }
+# IPC（GUI 控制面）：协议 + 传输层（命名管道 / UDS / TCP 回环）
+ipc = { path = "../ipc" }
+# 配置文件（config.ini）：绿色包的唯一真源
+appconfig = { path = "../appconfig" }
+# 系统服务注册（Windows 服务控制管理器 / systemd / launchd 统一封装）
+service = { path = "../service" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+str0m = { workspace = true }
+quinn = { workspace = true }
+# 仅为诊断开关 `TAROMESH_UDP_SNDBUF`（设置 UDP 发送缓冲大小）。
+socket2 = "0.5"
+
+tokio-tungstenite = { workspace = true }
+tokio-util = { workspace = true, optional = true }
+futures-util = { workspace = true }
+tracing-subscriber = { workspace = true }
+sqlx = { workspace = true }
+anyhow = "1.0"
+uuid = { version = "1", features = ["v4"] }
+# 管理界面登录：密码/恢复码以加盐 MD5 保存（不落明文）。
+md-5 = "0.10"
+# OpenWrt 内嵌 HTTP 管理界面（feature `openwrt-web`）：axum 提供 /api/call
+# 与 /ws/events，rust-embed 把预构建的 client-gui SPA 打进二进制。
+# 全部 optional，仅在显式启用该 feature 时链接（桌面/移动端不引入）。
+axum = { workspace = true, optional = true }
+rust-embed = { version = "8", optional = true }
+mime_guess = { version = "2", optional = true }
+# clientd 服务端：内嵌 turn-rs（纯 Rust TURN）。只启用 udp/tcp；TLS 由 clientd
+# 的 443 多路复用器统一终止后转发到内部明文 TURN TCP，避免第二套证书配置。
+turn-server = { version = "4.1.5", default-features = false, features = ["udp", "tcp"], optional = true }
+governor = "0.6"
+rtc-turn = { version = "0.20.5", default-features = false, features = ["ring"] }
+rtc-shared = { version = "0.20.5", default-features = false }
+bytes = "1"
+sansio = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# 证书指纹（SHA-256）。ring 已经因为 rustls 的 "ring" 特性在依赖树里了，
+# 这里只把它提到直接依赖，避免为了算一个指纹再引入 sha2。
+ring = { version = "0.17", default-features = false, features = ["std"] }
+webpki-roots = "0.26"
+rustls-pki-types = "1"
+rustls-pemfile = "2"
+if-addrs = "0.13"
+# WireGuard（用户态实现）：Mullvad 的 BoringTun Rust 移植。
+# - `tun` 提供跨平台 TUN 设备（Windows 走 wintun-bindings）；`device` 提供
+#   in-memory 设备，供无 TUN 权限环境下的测试/降级路径。
+# - 用 `ring` 而非默认的 aws-lc-rs：与 workspace 里 rustls/tokio-rustls 的
+#   crypto provider 保持一致，避免引入第二套加密实现。
+
+# 虚拟 IP 分配（Tailscale 式 CGNAT 网段）与 CIDR 解析。
+ipnetwork = "0.21"
+# WireGuard 公钥的 base64 编码（与 wg 工具链的互操作）。
+base64 = "0.22"
+# QUIC POC 用自签证书，免去对 certs/ 目录的依赖。生产路径走 common::tls 的 CA 链。
+rcgen = "0.13"
+
+# 移动端（iOS / Android）不带 host（无屏幕捕获/注入）与 gotatun 的 tun 特性：
+# tun 会拉 nix，而 nix 在移动端缺 utun/系统 TUN 常量，编译不过（Android 上
+# 还会把 vendor/scrap 的 X11 捕获路径拉进来）；fd 后端只用 gotatun 的
+# IpRecv/IpSend 协议层。桌面端保持原样。
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+# 可选依赖：默认（feature `rdp`）启用；OpenWrt 用 --no-default-features 关闭，
+# 整条远程桌面不再编译进二进制（见 feature `openwrt`）。
+rdp = { path = "../rdp", optional = true }
+gotatun = { version = "0.9.2", default-features = false, features = ["device", "ring"] }
+
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+rdp = { path = "../rdp", features = ["host"], optional = true }
+gotatun = { version = "0.9.2", default-features = false, features = ["tun", "device", "ring"] }
+# clientd 自动证书：certmagic（ACME/DNS-01）+ DNSPod API 调用。
+# 用 ring 与项目现有 rustls 保持一致，避免引入 aws-lc-rs 第二套加密实现。
+certmagic = { version = "0.2", default-features = false, features = [
+    "ring",
+    "dns-01",
+    "file-storage",
+], optional = true }
+# certmagic 内部也使用 reqwest 0.13；这里显式依赖同版本以复用其 TLS 栈
+# （rustls + ring，provider 由 acme 模块安装）。
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "rustls-no-provider",
+], optional = true }
+# 自动更新（feature `update`）：解压下载的绿色包 zip。仅桌面端编译，
+# 与 reqwest 一样属可选依赖，移动端/OpenWrt 不引入。
+zip = { version = "2", default-features = false, features = [
+    "deflate",
+], optional = true }
+# certmagic 的 DnsProvider trait 使用 #[async_trait] 声明，实现侧也要用同一宏。
+async-trait = { version = "0.1", optional = true }
+
+# Android 的 JNI 入口（android_ffi.rs）：只在 cdep 里出现，桌面/iOS 不编译。
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", default-features = false }
+
+[dev-dependencies]
+# 测试用真实（本地）TURN 服务器，验证 Allocate/Digest/XOR-RELAYED-ADDRESS 全链路。
+turn = "0.17"
+util = { version = "0.17", package = "webrtc-util", default-features = false, features = ["conn", "vnet"] }
+
+# Linux 托盘：StatusNotifierItem/AppIndicator 纯 Rust 实现（ksni/zbus），
+# 不引入 GTK，避免污染无头 Linux 构建环境。
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.2", optional = true }
+
+# macOS 托盘：NSStatusItem + NSMenu（tray-icon/muda），tao 提供 AppKit 事件循环。
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = "0.25"
+muda = "0.20"
+tao = "0.37"
+
+# Windows 服务控制管理器：让守护进程能被 SCM 拉起（同一份二进制两种跑法）。
+# 这一段必须放在文件末尾：**它后面若还有依赖行，那些依赖会被算进本段**，
+# 于是 Linux/macOS 上就凭空少了依赖。
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.7"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Environment",
+    "Win32_System_Power",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+# 远程桌面（`rdp` crate，含 host 捕获/注入）。默认开启；所有桌面/移动端都带。
+# OpenWrt 目标用 `--no-default-features --features openwrt` 关闭整条 RDP：
+# 此时 `rdp` 模块换成 `rdp_stub.rs`，`rdp` crate 不参与编译与链接。
+default = ["rdp"]
+rdp = ["dep:rdp"]
+# OpenWrt 路由器目标（无显示、无 RDP，procd 管理）。与 `openwrt-web` 搭配
+# 内嵌浏览器管理界面；单独使用可得纯守护进程（headless）。
+openwrt = []
+# 独立 Web 管理界面（axum 静态 SPA + /api/call + /ws/events）。
+#
+# 与 `openwrt-web` 的区别：只包含通用的管理/登录接口，不编译 OpenWrt
+# 专属的「路由功能」（ubus/uci/opkg）。Linux 服务器版由独立的 `client-web`
+# 进程承载，clientd 本身不监听管理端口。
+web-ui = ["dep:axum", "dep:rust-embed", "dep:mime_guess"]
+# OpenWrt 内嵌 HTTP 管理界面（= web-ui + OpenWrt 路由功能）。
+openwrt-web = ["openwrt", "web-ui"]
+# clientd 专属的服务端能力（内嵌 TURN、HTTP/HTTPS 泛域名发布、自动证书）。
+server = [
+    "dep:turn-server",
+    "dep:tokio-util",
+    "dep:certmagic",
+    "dep:reqwest",
+    "dep:async-trait",
+]
+# Linux 任务栏托盘：ksni（StatusNotifierItem/AppIndicator）依赖系统 libdbus。
+# 默认关闭，避免无头/CI 的 Linux 构建被迫安装 libdbus-1-dev。
+tray-linux = ["dep:ksni"]
+# 桌面端自动更新：网络检查/下载 + zip 解压（`taromesh-updater` 二进制用）。
+# 只在桌面构建显式启用；移动端/OpenWrt **不启用**（reqwest/zip 是其
+# 目标专属可选依赖，那边也没有对应二进制）。
+update = ["dep:reqwest", "dep:zip"]
+
+# 显式声明两个 bin：Cargo 的自动发现会把 src/main.rs 归给显式 bin，
+# 不声明 client 会导致普通版根本没有可执行文件。
+[[bin]]
+name = "client"
+path = "src/main.rs"
+
+# 独立服务端守护进程。与 client 共用 main.rs，但通过 CARGO_BIN_NAME 强制
+# server 模式并启动 server 模块；普通 client 构建不会带上 turn-server。
+[[bin]]
+name = "clientd"
+path = "src/clientd_main.rs"
+required-features = ["server"]
+
+# 独立 Web 管理界面进程（Linux 服务器版 / 无桌面环境）。
+#
+# 与 clientd 完全解耦：只通过本机 IPC 读写控制面，停止它不影响组网 /
+# 内网穿透 / TURN 等 clientd 内的数据面任务。与 OpenWrt 版的 `openwrt-web`
+# 共用同一套 SPA 与 `/api/*`，但不带路由器专属接口。
+[[bin]]
+name = "client-web"
+path = "src/bin/client-web.rs"
+required-features = ["web-ui"]
+
+# 独立任务栏托盘（Windows）。由 service-installer 以管理员权限拉起并注册
+# 登录任务，避免 client-gui 提权、也避免操作服务时逐次弹 UAC。
+[[bin]]
+name = "taromesh-tray"
+path = "src/bin/taromesh-tray.rs"
+
+# 桌面自动更新器：检查/下载/应用/回滚。独立进程，不进入数据面。
+# `check`/`download` 需以 `--features update` 构建；apply/rollback/version 总可用。
+[[bin]]
+name = "taromesh-updater"
+path = "src/bin/taromesh-updater.rs"
+
+# RDP 探针：直接依赖 `rdp` crate。关闭 `rdp` feature（OpenWrt）时不构建。
+[[bin]]
+name = "rdp-probe"
+path = "src/bin/rdp-probe.rs"
+required-features = ["rdp"]
