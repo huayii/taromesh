@@ -565,6 +565,40 @@ jobs:
           </dict>
           </plist>
           EOF
+      - name: Revoke stale iOS Development certificates (free slots for cloud signing)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          pip3 install --quiet pyjwt cryptography
+          python3 - <<'PY'
+          import json, time, urllib.request
+          import jwt
+          from cryptography.hazmat.primitives.serialization import load_pem_private_key
+          import os
+          key_id = os.environ["ASC_KEY_ID"]
+          issuer = os.environ["ASC_ISSUER_ID"]
+          p8 = os.environ["ASC_PRIVATE_KEY"].encode()
+          private_key = load_pem_private_key(p8, password=None)
+          payload = {"iss": issuer, "iat": int(time.time()), "exp": int(time.time()) + 1200, "aud": "appstoreconnect-v1"}
+          token = jwt.encode(payload, private_key, algorithm="ES256", headers={"kid": key_id})
+          h = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+          def api(url, data=None, method=None):
+              req = urllib.request.Request(url, headers=h,
+                  data=json.dumps(data).encode() if data else None,
+                  method=method or ("GET" if data is None else "POST"))
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  b = r.read()
+                  return json.loads(b) if b else {}
+          certs = api("https://api.apple.com/v1/certificates?filter%5BcertificateType%5D=IOS_DEVELOPMENT")
+          print("existing iOS Development certs:", len(certs.get("data", [])))
+          for c in certs.get("data", []):
+              print("revoking", c["id"], c["attributes"]["name"])
+              api(f"https://api.apple.com/v1/certificates/{c['id']}", method="DELETE")
+          print("slots freed")
+          PY
       - name: Archive
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
