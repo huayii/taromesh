@@ -26,8 +26,10 @@ jobs:
 
       - name: Select Xcode 26
         run: |
-          ls /Applications | grep -i xcode
-          sudo xcode-select -s /Applications/Xcode*.app/Contents/Developer
+          ls /Applications | grep -i xcode || true
+          # macos-26 runner 预装 Xcode_26.0~26.6；选最新稳定版（glob 默认展开
+          # 到字典序最旧的 Xcode_26.0.app，它的 Developer 目录不含完整 SDK）。
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
           xcodebuild -version
           xcodebuild -showsdks | grep -E "iphoneos"
 
