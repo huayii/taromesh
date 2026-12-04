@@ -383,8 +383,25 @@ jobs:
             cp sdk-cache/sdk.tar.xz sdk.tar.xz
           else
             mkdir -p sdk-cache
-            curl -fL --retry 10 --retry-delay 20 --retry-all-errors \
-              --connect-timeout 30 "$url" -o sdk-cache/sdk.tar.xz
+            # 官方源对部分 target 持续限流 503：官方镜像依次 fallback。
+            # 镜像列表见 https://openwrt.org/downloads（同一目录结构）。
+            mirrors=(
+              "https://downloads.openwrt.org"
+              "https://mirror.und.speedtest.openwrt.org"
+              "https://mirror.aarnet.edu.au/pub/openwrt"
+              "https://ftp.jaist.ac.jp/pub/openwrt"
+              "https://mirrors.tuna.tsinghua.edu.cn/openwrt"
+            )
+            ok=0
+            for m in "${mirrors[@]}"; do
+              echo "try mirror: $m"
+              if curl -fL --retry 3 --retry-delay 10 --retry-all-errors \
+                  --connect-timeout 30 "$m/releases/$ver/targets/${{ matrix.sdk_path }}/openwrt-sdk-$ver-${{ matrix.sdk_name }}_gcc-12.3.0_musl.Linux-x86_64.tar.xz" \
+                  -o sdk-cache/sdk.tar.xz; then
+                ok=1; break
+              fi
+            done
+            [ "$ok" -eq 1 ] || { echo "all mirrors failed"; exit 1; }
             cp sdk-cache/sdk.tar.xz sdk.tar.xz
           fi
           mkdir -p sdk
