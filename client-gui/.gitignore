@@ -1,0 +1,8 @@
+# 依赖与构建产物（路径相对本目录）
+node_modules/
+dist/
+# 前端产物（vite outDir）：**不能**放 dist/——绿色包 dist/taromesh 就在下面，
+# 构建清空 outDir 会把已部署实例（身份库/config.ini/运行中的服务）删掉
+ui-dist/
+src-tauri/target/
+src-tauri/gen/schemas/

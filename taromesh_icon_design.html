@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#101b2b">
+<title>TaroMesh · 图标设计</title>
+<style>
+:root{color-scheme:dark;--bg:#0d1726;--panel:#142238;--line:#2b3c55;--muted:#9aabc1;--ink:#eef5ff;--a:#53e0c0;--b:#68a8ff}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 50% -20%,#213958 0,transparent 55%),var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{width:min(980px,calc(100% - 32px));margin:40px auto 64px}.top{display:flex;justify-content:space-between;align-items:end;gap:20px;margin-bottom:24px}.eyebrow{color:var(--a);font-size:12px;letter-spacing:.18em;text-transform:uppercase;font-weight:700}h1{font-size:clamp(28px,5vw,42px);line-height:1.1;margin:8px 0}p{color:var(--muted);margin:8px 0}.layout{display:grid;grid-template-columns:1.2fr .8fr;gap:18px}.panel{background:linear-gradient(145deg,#172940,#111e31);border:1px solid var(--line);border-radius:22px;padding:22px;box-shadow:0 20px 55px #0003}.preview{min-height:390px;display:grid;place-items:center;position:relative;overflow:hidden;background-color:#f1f5f8;background-image:linear-gradient(45deg,#e4eaf0 25%,transparent 25%),linear-gradient(-45deg,#e4eaf0 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#e4eaf0 75%),linear-gradient(-45deg,transparent 75%,#e4eaf0 75%);background-size:24px 24px;background-position:0 0,0 12px,12px -12px,-12px 0;transition:.2s}
+.preview.dark{background:#0b1422;background-image:radial-gradient(#25344a 1px,transparent 1px);background-size:18px 18px}.preview.solid{background:#f8fafc;background-image:none}
+.logo{width:min(66%,330px);height:auto;filter:drop-shadow(0 18px 22px #12243a22)}.preview .wordmark{position:absolute;bottom:24px;left:0;right:0;text-align:center;color:#14243a;font-weight:750;letter-spacing:.04em;font-size:23px}.preview.dark .wordmark{color:#f0f6ff}
+.controls{display:grid;gap:18px}.group label{display:block;color:#dce8f8;font-weight:650;margin-bottom:9px}.choices{display:flex;flex-wrap:wrap;gap:8px}.choice,button{border:1px solid #40536d;background:#1a2b42;color:#eaf2ff;padding:9px 13px;border-radius:11px;font:inherit;cursor:pointer}.choice[aria-pressed=true]{border-color:var(--a);background:#173d43;color:#b9ffef}.actions{display:grid;grid-template-columns:1fr 1fr;gap:9px}.actions button.primary{background:linear-gradient(110deg,#3bd6b2,#62aaff);border:0;color:#092033;font-weight:800}.actions button:hover,.choice:hover{filter:brightness(1.13)}.note{font-size:13px;border-top:1px solid var(--line);padding-top:15px;margin-top:3px}.mini{display:flex;gap:12px;align-items:center;margin-top:18px}.mini svg{width:48px;height:48px}.mini span{font-size:13px;color:var(--muted)}h2{font-size:17px;margin:0 0 12px}.specs{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:18px}.spec{border:1px solid var(--line);border-radius:13px;padding:12px}.spec b{display:block;font-size:13px}.spec small{color:var(--muted)}
+@media(max-width:720px){main{margin:24px auto}.top{display:block}.layout{grid-template-columns:1fr}.preview{min-height:310px}.panel{padding:17px}}
+</style>
+</head>
+<body>
+<main>
+ <header class="top"><div><div class="eyebrow">Brand mark · Concept 01</div><h1>TaroMesh 图标方案</h1><p>以“芋叶 / 节点 / 互联路径”为灵感，构成一个专属的网状核心符号。</p></div></header>
+ <section class="layout">
+  <div>
+   <div class="panel preview" id="preview">
+    <svg class="logo" id="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="logoTitle">
+     <title id="logoTitle">TaroMesh symbol</title>
+     <defs>
+      <linearGradient id="grad" x1="75" y1="70" x2="430" y2="440" gradientUnits="userSpaceOnUse"><stop stop-color="#65E6C5"/><stop offset=".52" stop-color="#4DBED2"/><stop offset="1" stop-color="#639BFF"/></linearGradient>
+      <linearGradient id="core" x1="200" y1="190" x2="320" y2="330" gradientUnits="userSpaceOnUse"><stop stop-color="#173B55"/><stop offset="1" stop-color="#142943"/></linearGradient>
+     </defs>
+     <!-- Three asymmetric leaf-like loops form a single mesh; the open lower-right branch is intentional. -->
+     <path d="M255 66 C302 91 344 119 365 160 C385 199 369 229 333 250 C371 264 407 294 413 335 C420 382 379 419 331 416 C297 414 275 389 256 357 C237 389 215 414 181 416 C133 419 92 382 99 335 C105 294 141 264 179 250 C143 229 127 199 147 160 C168 119 210 91 255 66Z"
+       fill="none" stroke="url(#grad)" stroke-width="27" stroke-linecap="round" stroke-linejoin="round"/>
+     <path d="M255 91 C255 145 255 184 255 220 M190 253 C214 238 234 229 255 220 C277 229 298 238 322 253 M255 292 C255 319 255 340 255 361"
+       fill="none" stroke="url(#grad)" stroke-width="22" stroke-linecap="round"/>
+     <path d="M255 176 C282 176 305 198 305 225 C305 252 282 274 255 274 C228 274 207 252 207 225 C207 198 228 176 255 176Z" fill="url(#core)" stroke="#d7fff5" stroke-width="9"/>
+     <circle cx="255" cy="225" r="13" fill="#a5ffe6"/>
+     <circle cx="255" cy="76" r="17" fill="#65E6C5" stroke="#14283b" stroke-width="8"/>
+     <circle cx="405" cy="338" r="17" fill="#639BFF" stroke="#14283b" stroke-width="8"/>
+     <circle cx="105" cy="338" r="17" fill="#4DBED2" stroke="#14283b" stroke-width="8"/>
+     <path d="M255 357 L255 411" stroke="url(#grad)" stroke-width="22" stroke-linecap="round"/>
+     <circle cx="255" cy="422" r="17" fill="#639BFF" stroke="#14283b" stroke-width="8"/>
+    </svg>
+    <div class="wordmark">TaroMesh</div>
+   </div>
+   <div class="mini">
+    <svg viewBox="0 0 512 512" aria-hidden="true"><use href="#miniSymbol"/></svg>
+    <span>主标识采用渐变矢量；SVG 可无损缩放，适用于桌面、移动端、网页及托盘图标。</span>
+   </div>
+  </div>
+  <aside class="panel controls">
+   <div><h2>预览设置</h2><p>切换底色，检查图标在不同 UI 环境下的对比度。</p></div>
+   <div class="group"><label>背景</label><div class="choices">
+    <button class="choice" data-bg="light" aria-pressed="true">浅色</button><button class="choice" data-bg="dark" aria-pressed="false">深色</button><button class="choice" data-bg="solid" aria-pressed="false">纯白</button>
+   </div></div>
+   <div class="group"><label>标识用途建议</label><div class="specs">
+    <div class="spec"><b>应用图标</b><small>保留完整符号，圆角方形底板</small></div>
+    <div class="spec"><b>小尺寸</b><small>简化节点细节，优先保证轮廓</small></div>
+    <div class="spec"><b>管理后台</b><small>符号 + TaroMesh 字标</small></div>
+    <div class="spec"><b>单色场景</b><small>改用单色描边 / 实心剪影</small></div>
+   </div></div>
+   <div class="actions">
+    <button class="primary" id="downloadSvg">下载 SVG 矢量</button>
+    <button id="downloadPng">导出 PNG 预览</button>
+   </div>
+   <p class="note">设计含义：三片不对称的叶瓣代表个人设备、组织节点与边缘路由；交汇核心代表 TaroMesh 的控制与连接能力；向下延伸的独立节点暗示网络可持续扩展。渐变由薄荷绿过渡至蓝色，传达安全、连通与技术感。</p>
+  </aside>
+ </section>
+ <p class="note">提示：这是原创概念方向，不代表已完成商标近似检索。正式商用前，建议在目标市场做图形与文字商标检索，并对 16–32 px 尺寸进行专门简化测试。</p>
+</main>
+<script>
+const preview=document.getElementById('preview');
+document.querySelectorAll('[data-bg]').forEach(btn=>btn.addEventListener('click',()=>{
+ preview.classList.remove('dark','solid');
+ if(btn.dataset.bg==='dark')preview.classList.add('dark');
+ if(btn.dataset.bg==='solid')preview.classList.add('solid');
+ document.querySelectorAll('[data-bg]').forEach(b=>b.setAttribute('aria-pressed',String(b===btn)));
+}));
+function svgSource(){
+ const svg=document.getElementById('logo').cloneNode(true);
+ svg.setAttribute('xmlns','http://www.w3.org/2000/svg');
+ svg.setAttribute('width','512');svg.setAttribute('height','512');
+ return new XMLSerializer().serializeToString(svg);
+}
+function save(blob,name){const a=document.createElement('a');const u=URL.createObjectURL(blob);a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);}
+document.getElementById('downloadSvg').addEventListener('click',()=>save(new Blob([svgSource()],{type:'image/svg+xml;charset=utf-8'}),'taromesh-icon.svg'));
+document.getElementById('downloadPng').addEventListener('click',()=>{
+ const source=svgSource(),url=URL.createObjectURL(new Blob([source],{type:'image/svg+xml'})),img=new Image();
+ img.onload=()=>{const c=document.createElement('canvas');c.width=c.height=1024;const x=c.getContext('2d');x.clearRect(0,0,1024,1024);x.drawImage(img,0,0,1024,1024);c.toBlob(b=>save(b,'taromesh-icon.png'));URL.revokeObjectURL(url);};
+ img.src=url;
+});
+</script>
+</body></html>

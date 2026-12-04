@@ -1,0 +1,11 @@
+[package]
+name = "appconfig"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+anyhow = "1.0"
+# 配置文件可能被 Windows 记事本存成 UTF-8 BOM / UTF-16，或被中文编辑器
+# 存成 GBK（ANSI）。回写时必须保持原编码，否则注释会变成乱码。
+encoding_rs = "0.8"
+tracing = "0.1"

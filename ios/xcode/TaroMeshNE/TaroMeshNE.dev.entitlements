@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 本地开发签名用：开发 profile 的 NE 值是 packet-tunnel-provider
+	     （不带 -systemextension）；Developer ID 分发用 project.yml 里生成的
+	     TaroMeshNE.entitlements（带 -systemextension）。 -->
+	<key>com.apple.application-identifier</key>
+	<string>$(TeamIdentifierPrefix)com.taromesh.client.ne</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>$(DEVELOPMENT_TEAM)</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(TeamIdentifierPrefix)*</string>
+	</array>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>app-proxy-provider</string>
+		<string>content-filter-provider</string>
+		<string>packet-tunnel-provider</string>
+		<string>dns-proxy</string>
+		<string>dns-settings</string>
+		<string>relay</string>
+		<string>url-filter-provider</string>
+		<string>hotspot-provider</string>
+	</array>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.taromesh</string>
+	</array>
+</dict>
+</plist>

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TaroMesh</string>
+    <string name="vpn_channel_name">Backend service</string>
+    <!-- 品牌名由守护进程品牌信息（或应用名）动态传入，不能写死 "TaroMesh"。 -->
+    <string name="vpn_notification_title">%1$s is running</string>
+    <string name="vpn_notification_stop">Disconnect</string>
+</resources>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 独立的菜单栏托盘 App：有自己的 bundle id，避免和宿主
+	     com.taromesh.client 冲突（否则 LaunchServices 会把“运行中的托盘”
+	     当成宿主 App，导致关掉 GUI 后无法再启动 GUI）。 -->
+	<key>CFBundleIdentifier</key>
+	<string>com.taromesh.client.tray</string>
+	<key>CFBundleName</key>
+	<string>TaroMesh Tray</string>
+	<key>CFBundleDisplayName</key>
+	<string>TaroMesh Tray</string>
+	<key>CFBundleExecutable</key>
+	<string>taromesh-tray</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.2</string>
+	<key>CFBundleVersion</key>
+	<string>3</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.0</string>
+	<!-- 只做菜单栏，不显示 Dock 图标、不抢焦点。 -->
+	<key>LSUIElement</key>
+	<true/>
+</dict>
+</plist>

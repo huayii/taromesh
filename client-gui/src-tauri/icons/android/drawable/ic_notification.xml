@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 由 scripts/gen-icons.py 从 assets/branding/taromesh-icon.svg 生成，请勿手改。
+     通知栏小图标必须是纯白剪影（系统会按状态栏主题着色）。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="512"
+    android:viewportHeight="512">
+    <group
+        android:pivotX="256"
+        android:pivotY="249"
+        android:scaleX="0.9"
+        android:scaleY="0.9">
+        <path
+            android:pathData="M255,66 C302,91 344,119 365,160 C385,199 369,229 333,250 C371,264 407,294 413,335 C420,382 379,419 331,416 C297,414 275,389 256,357 C237,389 215,414 181,416 C133,419 92,382 99,335 C105,294 141,264 179,250 C143,229 127,199 147,160 C168,119 210,91 255,66Z"
+            android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="36"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M255,91 L255,220 M190,253 C214,238 234,229 255,220 C277,229 298,238 322,253 M255,292 L255,361"
+            android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="28"
+            android:strokeLineCap="round" />
+        <path
+            android:pathData="M255,176 C282,176 305,198 305,225 C305,252 282,274 255,274 C228,274 207,252 207,225 C207,198 228,176 255,176Z"
+            android:fillColor="#FFFFFFFF" />
+        <path
+            android:pathData="M255,357 L255,411"
+            android:fillColor="#00000000"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="28"
+            android:strokeLineCap="round" />
+    </group>
+</vector>

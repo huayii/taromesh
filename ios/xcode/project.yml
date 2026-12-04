@@ -1,0 +1,199 @@
+name: TaroMeshNE
+options:
+  bundleIdPrefix: com.taromesh
+  deploymentTarget:
+    macOS: "12.0"
+  createIntermediateGroups: true
+  # 本地开发包统一用 Release（Rust 侧也是 release 二进制）。
+  defaultConfig: Release
+settings:
+  base:
+    # NE 分发必须使用持有 Network Extension 能力的 Developer ID 团队；
+    # 通过 TAROMESH_TEAM_ID / xcodebuild 传入，不要写死。
+    DEVELOPMENT_TEAM: ""  # 通过 TAROMESH_TEAM_ID / xcodebuild 覆盖
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    # 分发（Developer ID + 公证）要求 hardened runtime；NE/宿主都要开。
+    ENABLE_HARDENED_RUNTIME: YES
+    # 打包脚本要读写仓库目录（cargo/pnpm 产物）；Xcode 15+ 默认的
+    # 用户脚本沙箱会拦截。
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    # Rust 静态库（target/<profile>/libclient.a）只包含**本机架构**：
+    # Release 默认会同时构建 arm64 + x86_64，链接不过。这里固定为当前
+    # 主机的原生架构，让 Xcode 里 Cmd+B 与远程脚本（xcodebuild 传
+    # ARCHS="$(uname -m)"）结果一致。
+    ARCHS: "$(NATIVE_ARCH_ACTUAL)"
+    ONLY_ACTIVE_ARCH: YES
+schemes:
+  # xcodegen 默认不一定生成共享 scheme；显式声明，保证
+  # `xcodebuild -scheme TaroMeshHost` 在任何机器上都能用。
+  TaroMeshHost:
+    build:
+      targets:
+        TaroMeshHost: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  TaroMeshNE:
+    build:
+      targets:
+        TaroMeshNE: all
+  # 日常本地开发用这个：构建 TaroMeshDevPack（依赖 TaroMeshHost，从而构建
+  # 并签名 TaroMeshNE），然后由它的 post-build 脚本组装真正的 Tauri
+  # `TaroMesh.app`（NE 已内嵌），输出到 ~/taromesh-dist/TaroMesh.app。
+  TaroMeshApp:
+    build:
+      targets:
+        TaroMeshDevPack: all
+    run:
+      config: Release
+    archive:
+      config: Release
+
+targets:
+  TaroMeshHost:
+    type: application
+    platform: macOS
+    sources:
+      - path: TaroMeshHost
+        excludes: ["Info.plist", "*.entitlements"]
+      - path: Shared
+    info:
+      path: TaroMeshHost/Info.plist
+      properties:
+        CFBundleDisplayName: TaroMesh Host
+        NSPrincipalClass: NSApplication
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.taromesh.client
+    entitlements:
+      # 本地开发（Xcode 自动签名）用与 development profile 完全一致的值：
+      # 不带 -systemextension。Developer ID 分发时宿主 App 的 entitlements
+      # 由 scripts/package.macos.sh 用 TaroMeshApp.entitlements 手动签名。
+      path: TaroMeshHost/TaroMeshHost.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.developer.networking.networkextension:
+          - app-proxy-provider
+          - content-filter-provider
+          - packet-tunnel-provider
+          - dns-proxy
+          - dns-settings
+          - relay
+          - url-filter-provider
+          - hotspot-provider
+        com.apple.security.application-groups:
+          - group.com.taromesh
+    dependencies:
+      - target: TaroMeshNE
+        embed: true
+        codeSign: true
+  TaroMeshNE:
+    # 本地开发用 **App Extension（.appex）**：由用户进程加载，和 GUI 共享
+    # App Group（config.ini / IPC socket / data 都是同一份），不需要
+    # System Extension 审批、开发者模式或 SIP，删除 App 即清理。
+    # System Extension（.systemextension）保留为后续分发路线；两者共用
+    # PacketTunnelProvider.swift，但 system extension 需要 main.swift +
+    # NetworkExtension/NEProviderClasses + 完整的 bundle id 产品名。
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: ../TaroMeshNE/PacketTunnelProvider.swift
+      - path: ../TaroMeshNE/TaroMesh-Bridging-Header.h
+      - path: Shared/AppGroup.swift
+    info:
+      path: TaroMeshNE/Info.plist
+      properties:
+        CFBundleDisplayName: TaroMeshNE
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    entitlements:
+      # 本地开发签名：与 com.taromesh.client.ne 的 development profile 对齐
+      # （不带 -systemextension）。Developer ID 分发由 package.macos.sh 用
+      # TaroMeshNE.dist.entitlements 手动签名。
+      path: TaroMeshNE/TaroMeshNE.entitlements
+      properties:
+        com.apple.developer.networking.networkextension:
+          - app-proxy-provider
+          - content-filter-provider
+          - packet-tunnel-provider
+          - dns-proxy
+          - dns-settings
+          - relay
+          - url-filter-provider
+          - hotspot-provider
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+        com.apple.security.application-groups:
+          - group.com.taromesh
+    preBuildScripts:
+      # NE 链接 target/release/libclient.a。Xcode 的构建顺序是“依赖先构建”，
+      # 所以打包脚本（aggregate）来不及生成它；放在 NE 自己的 pre-build
+      # 阶段最稳（cargo 增量构建，通常几秒）。
+      - name: Build libclient.a
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          if [ "${TAROMESH_SKIP_LIBCLIENT_BUILD:-0}" = "1" ]; then
+            echo "跳过 libclient.a 构建（TAROMESH_SKIP_LIBCLIENT_BUILD=1）"
+            exit 0
+          fi
+          export PATH="/usr/local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          # Xcode 会把 SDKROOT / MACOSX_DEPLOYMENT_TARGET 传给 Rust 的 cc
+          # 依赖（sqlite 等），导致 cargo 指纹与普通构建不同、每次都重编。
+          # 清掉这些变量，复用 target/release 缓存。
+          unset SDKROOT MACOSX_DEPLOYMENT_TARGET CARGO_TARGET_DIR CARGO_BUILD_TARGET RUSTFLAGS
+          cd "$SRCROOT/../.."
+          cargo build -p client --lib --release
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.taromesh.client.ne
+        # 不要显式设 MACH_O_TYPE：macOS 的 app-extension 产品类型默认
+        # 生成可执行文件 + NSExtensionMain 入口（扩展宿主会 posix_spawn
+        # 这个二进制）；设成 mh_bundle 会报 Exec format error。
+        PRODUCT_NAME: TaroMeshNE
+        PRODUCT_MODULE_NAME: TaroMeshNE
+        SWIFT_OBJC_BRIDGING_HEADER: ../TaroMeshNE/TaroMesh-Bridging-Header.h
+        OTHER_LDFLAGS: >-
+          $(inherited)
+          -L$(SRCROOT)/../../target/release -lclient
+          -framework Security -framework CoreFoundation -framework SystemConfiguration
+          -framework CoreGraphics -framework CoreVideo -framework CoreMedia -framework QuartzCore
+          -framework AppKit -framework ApplicationServices -framework IOKit -framework AudioToolbox
+          -framework CoreAudio -framework VideoToolbox -framework Metal -framework CoreImage
+          -framework CoreServices -framework UniformTypeIdentifiers -framework Carbon -framework CoreText
+          -framework IOSurface -framework OpenGL
+          -lresolv -liconv -lz -lc++
+
+  # 本地开发打包目标：一个空壳命令行工具，作用只是给 scheme 一个可构建的
+  # product（XcodeGen 2.45 的 aggregate target 不能直接作为 scheme 的
+  # build target）。它依赖 TaroMeshHost → TaroMeshNE，构建完宿主/扩展后由
+  # post-build 脚本组装 TaroMesh.app。
+  TaroMeshDevPack:
+    type: tool
+    platform: macOS
+    sources:
+      - path: TaroMeshDevPack
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.taromesh.client.devpack
+        # 空壳工具不需要签名/profile；真正的签名在打包脚本里。
+        CODE_SIGNING_ALLOWED: NO
+    dependencies:
+      - target: TaroMeshHost
+    postBuildScripts:
+      - name: Package TaroMesh.app (dev)
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          export PATH="/usr/local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          cd "$SRCROOT/../.."
+          export TAROMESH_XCODE_PRODUCTS_DIR="$BUILT_PRODUCTS_DIR"
+          export TAROMESH_XCODE_CONFIGURATION="$CONFIGURATION"
+          export TAROMESH_APP_OUTPUT_DIR="${TAROMESH_APP_OUTPUT_DIR:-$HOME/taromesh-dist}"
+          bash scripts/package.macos-dev.sh

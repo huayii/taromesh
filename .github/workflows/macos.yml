@@ -1,0 +1,152 @@
+name: macOS release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v0.1.1)"
+        required: true
+        default: "v0.1.1"
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-15-intel
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            web/app/pnpm-lock.yaml
+            client-gui/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Frontend dependencies
+        run: |
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir client-gui install --frozen-lockfile
+      - name: Build
+        run: |
+          pnpm --dir web/app build
+          pnpm --dir client-gui build
+          cargo build --release -p client --bins
+          cargo build --release -p client --features server --bin clientd
+          cargo build --release -p client --features update --bin taromesh-updater
+          cargo build --release -p rdp --features host --bin taromesh-input
+          cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
+      - name: Build app bundle (unsigned, best effort)
+        continue-on-error: true
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: pnpm --dir client-gui tauri build --bundles app
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="$(python3 - <<'PY'
+          import tomllib
+          print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])
+          PY
+          )"
+          out="release"; mkdir -p "$out"
+          app="$(find client-gui/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
+          [ -n "$app" ] || { echo "TaroMesh.app not found; tauri build failed"; exit 1; }
+          res="$app/Contents/Resources/taromesh"
+          svc="$res/service"
+          mkdir -p "$svc/certs" "$svc/rdp-shared"
+          for b in client clientd ipc-probe service-installer taromesh-tray taromesh-input taromesh-updater rdp-probe; do
+            [ -f "target/release/$b" ] || { echo "missing binary: $b"; exit 1; }
+            install -m 0755 "target/release/$b" "$svc/$b"
+          done
+          cp certs/dev-ca.crt "$svc/certs/dev-ca.crt"
+          cp client-gui/config.default.ini "$res/config.ini"
+          cp client-gui/src-tauri/icons/tray-template.png "$res/tray-template.png"
+          python3 - "$res/config.ini" <<'PY'
+          import re, sys
+          p = sys.argv[1]
+          t = open(p, encoding="utf-8").read()
+          t = re.sub(r"(?m)^signal_ca_file=.*$", "signal_ca_file=certs/dev-ca.crt", t)
+          open(p, "w", encoding="utf-8").write(t)
+          PY
+          ditto -c -k --keepParent "$app" "$out/taromesh-macos-x86_64-$ver.zip"
+          curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/update-artifacts.json" -o "$out/update-artifacts.json"
+          python3 - "$out" "$ver" "${{ inputs.tag }}" "${{ github.repository }}" <<'PY'
+          import hashlib, json, os, sys
+          out, ver, tag, repo = sys.argv[1:5]
+          asset = f"taromesh-macos-x86_64-{ver}.zip"
+          path = os.path.join(out, asset)
+          h = hashlib.sha256(open(path, "rb").read()).hexdigest()
+          m = json.load(open(os.path.join(out, "update-artifacts.json"), encoding="utf-8"))
+          m["artifacts"] = [a for a in m.get("artifacts", []) if a.get("platform") != "macos"]
+          m["artifacts"].append({
+              "platform": "macos",
+              "arch": "x86_64",
+              "channel": "stable",
+              "version": ver,
+              "version_code": 2,
+              "url_type": "external",
+              "file_name": asset,
+              "url": f"https://github.com/{repo}/releases/download/{tag}/{asset}",
+              "sha256": h,
+              "size": os.path.getsize(path),
+              "notes": f"TaroMesh {ver}",
+              "min_version": "",
+              "published": True,
+          })
+          json.dump(m, open(os.path.join(out, "update-artifacts.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          PY
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: TaroMesh ${{ inputs.tag }}
+          fail_on_unmatched_files: false
+          overwrite_files: true
+          files: release/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Refresh release SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = "${{ inputs.tag }}"
+          headers = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+          def get(url):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+          rel = get(f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+          assets = rel["assets"]
+          lines = []
+          for a in sorted(assets, key=lambda x: x["name"]):
+              if a["name"] == "SHA256SUMS":
+                  continue
+              d = a.get("digest") or ""
+              if d.startswith("sha256:"):
+                  lines.append(f"{d[7:]}  {a['name']}")
+          body = (chr(10).join(lines) + chr(10)).encode()
+          old = next((a for a in assets if a["name"] == "SHA256SUMS"), None)
+          if old:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/assets/{old['id']}",
+                  method="DELETE", headers=headers)
+              urllib.request.urlopen(req, timeout=30).read()
+          req = urllib.request.Request(
+              f"https://uploads.github.com/repos/{repo}/releases/{rel['id']}/assets?name=SHA256SUMS",
+              data=body, method="POST", headers={**headers, "Content-Type": "text/plain"})
+          urllib.request.urlopen(req, timeout=60).read()
+          PY

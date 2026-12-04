@@ -1,0 +1,78 @@
+# TaroMesh 编辑器统一配置
+#
+# 目标：与 .gitattributes 保持一致，消除跨平台的行尾 / 缩进噪声。
+# 行尾策略：
+#   - Rust / 前端 / 脚本 / Markdown / Shell / Swift → LF
+#   - PowerShell / Windows 批处理 / .txt → CRLF
+# 详见 .gitattributes。
+
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+# ---------------------------------------------------------------- Rust
+[*.rs]
+indent_size = 4
+
+[*.{toml,lock}]
+indent_size = 2
+
+# ---------------------------------------------------------------- 前端
+[*.{ts,tsx,js,jsx,mjs,cjs,json,jsonc,css,scss,html}]
+indent_size = 2
+
+# ---------------------------------------------------------------- 配置 / 数据
+[*.{ini,conf,cfg,env,yml,yaml}]
+indent_size = 2
+
+[*.sql]
+indent_size = 4
+
+# ---------------------------------------------------------------- 脚本
+# PowerShell 在 Windows 上按 CRLF 工作最稳（与 .gitattributes 一致）
+[*.{ps1,psm1,psd1}]
+indent_size = 4
+end_of_line = crlf
+
+[*.{bat,cmd}]
+indent_size = 2
+end_of_line = crlf
+
+[*.sh]
+indent_size = 2
+end_of_line = lf
+
+[*.py]
+indent_size = 4
+
+[*.swift]
+indent_size = 4
+end_of_line = lf
+
+# ---------------------------------------------------------------- 文本资料
+# Markdown 的行尾空格可能是有意的硬换行，不要自动删除
+[*.md]
+trim_trailing_whitespace = false
+indent_size = 2
+
+# readme.txt 面向 Windows 用户，保持 CRLF
+[*.txt]
+end_of_line = crlf
+trim_trailing_whitespace = false
+
+# ---------------------------------------------------------------- 特殊文件
+[Makefile]
+indent_style = tab
+
+[*.{yml,yaml}]
+indent_size = 2
+
+[*.{crt,pem}]
+end_of_line = lf
+insert_final_newline = true

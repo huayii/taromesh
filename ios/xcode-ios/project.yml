@@ -1,0 +1,170 @@
+# TaroMesh iOS 工程（由 xcodegen 生成，不要手改 .xcodeproj）
+#
+#   cd ios/xcode-ios && xcodegen generate
+#   open TaroMeshIOS.xcodeproj       # scheme: TaroMeshIOS → Cmd+B（模拟器）
+#
+# 结构（与 macOS 版一致的分工）：
+#   TaroMeshIOS.app       容器 App（SwiftUI）：管理 NETunnelProviderManager、
+#                       首次把 config.ini / CA 复制到 App Group；
+#   TaroMeshNE.appex      Network Extension：Rust 守护进程跑在这里，直接读写
+#                       系统交出的 utun fd（不走 NEPacketTunnelFlow）；
+#                       iOS 只做**远程控制端**，不编译 rdp host。
+#
+# 真机需要 iOS App ID + Development profile（com.taromesh.client /
+# com.taromesh.client.ne，开启 Network Extension + App Groups）；模拟器构建
+# 用 CODE_SIGNING_ALLOWED=NO 即可（见 scripts/build.ios.sh）。
+name: TaroMeshIOS
+options:
+  bundleIdPrefix: com.taromesh
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+  defaultConfig: Release
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""  # 通过 TAROMESH_TEAM_ID / xcodebuild 覆盖
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    # Rust 静态库只包含单一架构（真机 arm64 / Intel 模拟器 x86_64 /
+    # Apple Silicon 模拟器 arm64-sim），由 scripts/build-ios-lib.sh 选择。
+    ONLY_ACTIVE_ARCH: YES
+
+schemes:
+  TaroMeshIOS:
+    build:
+      targets:
+        TaroMeshIOS: all
+    run:
+      config: Release
+    archive:
+      config: Release
+
+targets:
+  TaroMeshIOS:
+    type: application
+    platform: iOS
+    settings:
+      base:
+        # 必须与内嵌的 TaroMeshNEIOS（com.taromesh.client.ne）同前缀，否则
+        # Xcode 的 ValidateEmbeddedBinary 会拒绝。
+        PRODUCT_BUNDLE_IDENTIFIER: com.taromesh.client
+    sources:
+      - path: ../TaroMeshIOS
+        excludes: ["Info.plist", "*.entitlements", "Resources"]
+      - path: ../xcode/Shared/AppGroup.swift
+      # App Store 要求的隐私清单（Required Reason API 声明）。
+      - path: PrivacyInfo.xcprivacy
+    info:
+      path: ../TaroMeshIOS/Info.plist
+      properties:
+        CFBundleDisplayName: TaroMesh
+        CFBundleShortVersionString: "0.1.2"
+        CFBundleVersion: "3"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # iPad 必须支持全部方向（或声明 RequireFullScreen），远程桌面横屏体验也更好。
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIRequiredDeviceCapabilities:
+          - arm64
+        # 文件传输保存到 Documents，并让「文件」App 可见（LSSupportsOpeningDocumentsInPlace）。
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        # 开发/局域网场景：访问 198.18.0.x.x 的信令服务器与组网节点时，
+        # iOS 14+ 会弹“本地网络”授权；没有这个描述键连接会被系统拦掉。
+        NSLocalNetworkUsageDescription: 用于连接局域网内的 TaroMesh 信令服务器与组网节点。
+        # 出口合规：本 App 使用自研 VPN 加密（非豁免），上架后按年提交
+        # 自分类报告；ITSAppUsesNonExemptEncryption 只是不弹首次询问。
+        ITSAppUsesNonExemptEncryption: true
+        # 远程桌面网关是 NE 进程在 127.0.0.1 上的 ws://（明文），ATS 需要放行。
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            "127.0.0.1":
+              NSExceptionAllowsInsecureHTTPLoads: true
+              NSIncludesSubdomains: false
+    entitlements:
+      path: ../TaroMeshIOS/TaroMeshIOS.entitlements
+      properties:
+        com.apple.developer.networking.networkextension:
+          - packet-tunnel-provider
+        com.apple.security.application-groups:
+          - group.com.taromesh
+    dependencies:
+      - target: TaroMeshNEIOS
+        embed: true
+        codeSign: true
+    preBuildScripts:
+      - name: Prepare iOS resources (config.ini + CA)
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          export PATH="/usr/local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          bash "$SRCROOT/../../scripts/prepare-ios-resources.sh"
+    # config.ini / CA 是生成物：构建前生成、构建后塞进 .app（不参与 xcodegen
+    # 的资源枚举，避免首次 xcodegen 时目录还不存在）。
+    postBuildScripts:
+      - name: Copy iOS resources into bundle
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          RES="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          mkdir -p "$RES"
+          cp "$SRCROOT/../TaroMeshIOS/Resources/config.ini" "$RES/config.ini"
+          cp "$SRCROOT/../TaroMeshIOS/Resources/certs/dev-ca.crt" "$RES/dev-ca.crt"
+
+  TaroMeshNEIOS:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ../TaroMeshNE/PacketTunnelProvider.swift
+      - path: ../xcode/Shared/AppGroup.swift
+      # NE 扩展同样需要隐私清单（App Store 对内嵌扩展也校验）。
+      - path: PrivacyInfo.xcprivacy
+    info:
+      path: ../TaroMeshNEIOS/Info.plist
+      properties:
+        CFBundleDisplayName: TaroMeshNE
+        CFBundleShortVersionString: "0.1.2"
+        CFBundleVersion: "3"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    entitlements:
+      path: ../TaroMeshNEIOS/TaroMeshNEIOS.entitlements
+      properties:
+        com.apple.developer.networking.networkextension:
+          - packet-tunnel-provider
+        com.apple.security.application-groups:
+          - group.com.taromesh
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.taromesh.client.ne
+        PRODUCT_NAME: TaroMeshNE
+        PRODUCT_MODULE_NAME: TaroMeshNE
+        SWIFT_OBJC_BRIDGING_HEADER: ../TaroMeshNE/TaroMesh-Bridging-Header.h
+        # libclient.a 由 pre-build 阶段生成到 target/ios-lib/。
+        OTHER_LDFLAGS: >-
+          $(inherited)
+          -L$(SRCROOT)/../../target/ios-lib -lclient
+          -framework Security -framework SystemConfiguration -framework CoreFoundation
+          -framework CoreGraphics -framework CoreVideo -framework CoreMedia -framework QuartzCore
+          -framework AudioToolbox -framework CoreAudio -framework VideoToolbox
+          -framework Metal -framework CoreImage -framework CoreServices
+          -framework UniformTypeIdentifiers -framework CoreText -framework IOKit
+          -lresolv -liconv -lz -lc++
+    preBuildScripts:
+      - name: Build libclient.a (iOS)
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          export PATH="/usr/local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          bash "$SRCROOT/../../scripts/build-ios-lib.sh"

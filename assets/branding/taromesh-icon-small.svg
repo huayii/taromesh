@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title desc">
+  <title id="title">TaroMesh small-size mark</title>
+  <desc id="desc">Simplified mark for 16–32 px: thicker strokes, three nodes only, no inner spokes.</desc>
+  <defs>
+    <linearGradient id="grad" x1="75" y1="70" x2="430" y2="440" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#65E6C5"/>
+      <stop offset=".52" stop-color="#4DBED2"/>
+      <stop offset="1" stop-color="#639BFF"/>
+    </linearGradient>
+    <linearGradient id="core" x1="200" y1="190" x2="320" y2="330" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#173B55"/>
+      <stop offset="1" stop-color="#142943"/>
+    </linearGradient>
+  </defs>
+  <!-- 与主标识同构，但放大描边、去掉内部细连线：16–32 px 下仍能读出「三瓣网状」轮廓。 -->
+  <path d="M255 62 C304 88 348 118 370 161 C391 202 374 234 337 256 C376 271 414 302 420 345 C428 394 385 433 335 430 C299 428 276 402 256 369 C236 402 213 428 177 430 C127 433 84 394 92 345 C98 302 136 271 175 256 C138 234 121 202 142 161 C164 118 206 88 255 62Z"
+        fill="none" stroke="url(#grad)" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M255 168 C286 168 311 193 311 224 C311 255 286 280 255 280 C224 280 199 255 199 224 C199 193 224 168 255 168Z"
+        fill="url(#core)" stroke="#e6fffa" stroke-width="14"/>
+  <circle cx="255" cy="224" r="18" fill="#a5ffe6"/>
+  <circle cx="255" cy="74" r="22" fill="#65E6C5" stroke="#14283b" stroke-width="10"/>
+  <circle cx="255" cy="424" r="22" fill="#639BFF" stroke="#14283b" stroke-width="10"/>
+</svg>

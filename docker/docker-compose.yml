@@ -1,0 +1,16 @@
+services:
+  coturn:
+    image: coturn/coturn:4.14-alpine
+    container_name: taromesh-coturn
+    # host 网络：TURN 需要直接监听宿主机的 3478/443，relay 也依赖宿主网卡地址
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - ./certs:/etc/coturn/certs:ro
+    # 不要传 --external-ip：coturn 4.14 的防环检查会拒绝“CreatePermission
+    # 目标 == 自身宣告的中继 IP”，多客户端共用同一 TURN 时纯中继会失败。
+    # 不传时 relayed 落在宿主机内网 IP，权限正常；公网中继请用独立公网 IP
+    # 的第二个实例，而不是给本实例加回 external-ip。
+    command:
+      - --log-file=stdout

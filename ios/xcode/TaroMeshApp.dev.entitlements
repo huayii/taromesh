@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 本地开发签名（Apple Development + Xcode Managed Profile）。
+	     本地开发用 App Extension（.appex）：宿主只需要 Network Extension
+	     能力 + App Groups，不需要 system-extension.install。
+	     与 TaroMeshApp.entitlements（Developer ID 分发）的区别：
+	       * 开发 profile 里的 Network Extension 值是不带 -systemextension
+	         的 packet-tunnel-provider。 -->
+	<key>com.apple.application-identifier</key>
+	<string>$(TeamIdentifierPrefix)com.taromesh.client</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>$(DEVELOPMENT_TEAM)</string>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(TeamIdentifierPrefix)*</string>
+	</array>
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>app-proxy-provider</string>
+		<string>content-filter-provider</string>
+		<string>packet-tunnel-provider</string>
+		<string>dns-proxy</string>
+		<string>dns-settings</string>
+		<string>relay</string>
+		<string>url-filter-provider</string>
+		<string>hotspot-provider</string>
+	</array>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.taromesh</string>
+	</array>
+</dict>
+</plist>

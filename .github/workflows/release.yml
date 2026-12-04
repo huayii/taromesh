@@ -1,0 +1,447 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. v0.1.1)"
+        required: true
+        default: "v0.1.1"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      version_code: ${{ steps.v.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import tomllib
+          d = tomllib.load(open("Cargo.toml", "rb"))
+          print("version=" + d["workspace"]["package"]["version"])
+          print("version_code=" + str(d["workspace"]["metadata"]["taromesh"]["version_code"]))
+          PY
+
+  windows:
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            web/app/pnpm-lock.yaml
+            client-gui/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Frontend dependencies
+        shell: pwsh
+        run: |
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir client-gui install --frozen-lockfile
+      - name: Build
+        shell: pwsh
+        run: |
+          pnpm --dir web/app build
+          pnpm --dir client-gui build
+          cargo build --release -p client --features server --bin client --bin clientd --bin taromesh-tray
+          cargo build --release -p client --features update --bin taromesh-updater
+          cargo build --release -p client --bin rdp-probe
+          cargo build --release -p web-server
+          cargo build --release -p ipc --bins
+          cargo build --release -p service --bins
+          cargo build --release -p rdp --features host --bin taromesh-input
+          cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
+      - name: Package
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.meta.outputs.version }}"
+          $dir = "release/taromesh-windows-x86_64-$ver"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $files = @(
+            "target/release/client.exe", "target/release/clientd.exe",
+            "target/release/client-web.exe", "target/release/web-server.exe",
+            "target/release/taromesh-updater.exe", "target/release/taromesh-tray.exe",
+            "target/release/service-installer.exe", "target/release/ipc-probe.exe",
+            "target/release/rdp-probe.exe", "target/release/taromesh-input.exe",
+            "client-gui/src-tauri/target/release/client-gui.exe"
+          )
+          foreach ($f in $files) { if (Test-Path $f) { Copy-Item $f $dir } }
+          New-Item -ItemType Directory -Force -Path "$dir/certs" | Out-Null
+          Copy-Item "certs/dev-ca.crt" "$dir/certs/dev-ca.crt"
+          try {
+            Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip -UseBasicParsing
+            Expand-Archive -Path wintun.zip -DestinationPath wintun -Force
+            $dll = Get-ChildItem -Path wintun -Recurse -Filter wintun.dll |
+              Where-Object { $_.FullName -match 'amd64' } | Select-Object -First 1
+            if ($dll) { Copy-Item $dll.FullName "$dir/wintun.dll" }
+          } catch { Write-Warning "wintun download skipped: $_" }
+          Compress-Archive -Path "$dir/*" -DestinationPath "release/taromesh-windows-x86_64-$ver.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release/taromesh-windows-x86_64-*.zip
+          if-no-files-found: error
+
+  linux:
+    needs: meta
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            web/app/pnpm-lock.yaml
+            client-gui/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libgtk-3-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            patchelf libxdo-dev libxcb-shm0-dev libxcb-randr0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxtst-dev \
+            libasound2-dev libx11-dev libxcb1-dev ffmpeg musl-tools file
+          rustup target add x86_64-unknown-linux-musl
+      - name: Frontend dependencies
+        run: |
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir client-gui install --frozen-lockfile
+      - name: Build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: |
+          pnpm --dir web/app build
+          pnpm --dir client-gui build
+          cargo build --release -p client --features server,web-ui \
+            --bin client --bin clientd --bin client-web --bin taromesh-tray
+          cargo build --release -p client --features update --bin taromesh-updater
+          cargo build --release -p client --bin rdp-probe
+          cargo build --release -p web-server
+          cargo build --release -p ipc --bins
+          cargo build --release -p service --bins
+          cargo build --release -p rdp --features host --bin taromesh-input
+          cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
+          cargo build --release --target x86_64-unknown-linux-musl \
+            --no-default-features --features server,web-ui \
+            -p client --bin clientd --bin client-web
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.meta.outputs.version }}"
+          out="release"; mkdir -p "$out"
+          stage="$(mktemp -d)"; mkdir -p "$stage"
+          for b in client clientd client-web web-server taromesh-updater taromesh-tray \
+                   service-installer ipc-probe rdp-probe taromesh-input; do
+            [ -f "target/release/$b" ] && cp "target/release/$b" "$stage/"
+          done
+          [ -f client-gui/src-tauri/target/release/client-gui ] && \
+            cp client-gui/src-tauri/target/release/client-gui "$stage/"
+          cp README.md LICENSE.md config.example.ini config.secure.example.ini "$stage/" 2>/dev/null || true
+          mkdir -p "$stage/certs"; cp certs/dev-ca.crt "$stage/certs/"
+          tar -C "$stage" -czf "$out/taromesh-linux-x86_64-$ver.tar.gz" .
+          srv="$(mktemp -d)"; mkdir -p "$srv"
+          cp target/x86_64-unknown-linux-musl/release/clientd "$srv/"
+          cp target/x86_64-unknown-linux-musl/release/client-web "$srv/"
+          cp config.example.ini config.secure.example.ini "$srv/"
+          mkdir -p "$srv/certs"; cp certs/dev-ca.crt "$srv/certs/"
+          tar -C "$srv" -czf "$out/taromesh-server-linux-x86_64-$ver.tar.gz" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: |
+            release/taromesh-linux-x86_64-*.tar.gz
+            release/taromesh-server-linux-x86_64-*.tar.gz
+          if-no-files-found: error
+
+  macos:
+    needs: meta
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: |
+            web/app/pnpm-lock.yaml
+            client-gui/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Frontend dependencies
+        run: |
+          pnpm --dir web/app install --frozen-lockfile
+          pnpm --dir client-gui install --frozen-lockfile
+      - name: Build
+        run: |
+          pnpm --dir web/app build
+          pnpm --dir client-gui build
+          cargo build --release -p client --features server,web-ui \
+            --bin client --bin clientd --bin client-web --bin taromesh-tray
+          cargo build --release -p client --features update --bin taromesh-updater
+          cargo build --release -p client --bin rdp-probe
+          cargo build --release -p web-server
+          cargo build --release -p ipc --bins
+          cargo build --release -p service --bins
+          cargo build --release -p rdp --features host --bin taromesh-input
+          cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
+      - name: Build app bundle (unsigned, best effort)
+        continue-on-error: true
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: pnpm --dir client-gui tauri build --bundles app
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.meta.outputs.version }}"
+          out="release"; mkdir -p "$out"
+          stage="$(mktemp -d)"; mkdir -p "$stage"
+          for b in client clientd client-web web-server taromesh-updater taromesh-tray \
+                   service-installer ipc-probe rdp-probe taromesh-input; do
+            [ -f "target/release/$b" ] && cp "target/release/$b" "$stage/"
+          done
+          [ -f client-gui/src-tauri/target/release/client-gui ] && \
+            cp client-gui/src-tauri/target/release/client-gui "$stage/"
+          cp README.md LICENSE.md config.example.ini config.secure.example.ini "$stage/" 2>/dev/null || true
+          mkdir -p "$stage/certs"; cp certs/dev-ca.crt "$stage/certs/"
+          app="$(find client-gui/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
+          if [ -n "$app" ]; then
+            ditto -c -k --keepParent "$app" "$out/taromesh-macos-aarch64-$ver.zip"
+          else
+            zip -qry "$out/taromesh-macos-aarch64-$ver.zip" "$stage"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-aarch64
+          path: release/taromesh-macos-aarch64-*.zip
+          if-no-files-found: error
+
+  android:
+    needs: meta
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Android SDK / NDK
+        run: |
+          set -euo pipefail
+          export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          export ANDROID_HOME="$ANDROID_SDK_ROOT"
+          SDKM="$(command -v sdkmanager || true)"
+          if [ -z "$SDKM" ]; then
+            SDKM="$(find "$ANDROID_SDK_ROOT" -path '*/cmdline-tools/*/bin/sdkmanager' -type f | head -1)"
+          fi
+          [ -n "$SDKM" ] || { echo "sdkmanager not found"; exit 1; }
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          yes | "$SDKM" --licenses >/dev/null || true
+          "$SDKM" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build APK
+        run: |
+          chmod +x android/gradlew
+          bash scripts/build.android.sh --skip-tests
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${{ needs.meta.outputs.version }}"
+          mkdir -p release
+          apk="$(find artifacts/android -name '*.apk' -type f | sort | tail -1)"
+          [ -n "$apk" ] || { echo "no APK produced"; exit 1; }
+          cp "$apk" "release/taromesh-android-universal-$ver.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release/taromesh-android-universal-*.apk
+          if-no-files-found: warn
+
+  openwrt:
+    needs: meta
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            ipk_arch: x86_64
+            sdk_path: x86/64
+            sdk_name: x86-64
+            rust_target: x86_64-unknown-linux-musl
+            makefile: Makefile.generic
+            nightly: false
+          - name: aarch64
+            ipk_arch: aarch64_cortex-a53
+            sdk_path: mediatek/filogic
+            sdk_name: mediatek-filogic
+            rust_target: aarch64-unknown-linux-musl
+            makefile: Makefile.generic
+            nightly: false
+          - name: mips
+            ipk_arch: mipsel_24kc
+            sdk_path: ramips/mt7621
+            sdk_name: ramips-mt7621
+            rust_target: mipsel-unknown-linux-musl
+            makefile: Makefile.mips
+            nightly: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: client-gui/pnpm-lock.yaml
+      - name: Frontend assets (openwrt-web)
+        run: |
+          pnpm --dir client-gui install --frozen-lockfile
+          pnpm --dir client-gui build
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          if [ "${{ matrix.nightly }}" = "true" ]; then
+            rustup toolchain install nightly --profile minimal --component rust-src
+          else
+            rustup target add "${{ matrix.rust_target }}"
+          fi
+      - name: OpenWrt SDK
+        run: |
+          set -euo pipefail
+          ver=23.05.5
+          url="https://downloads.openwrt.org/releases/$ver/targets/${{ matrix.sdk_path }}/openwrt-sdk-$ver-${{ matrix.sdk_name }}_gcc-12.3.0_musl.Linux-x86_64.tar.xz"
+          echo "SDK: $url"
+          curl -fL --retry 3 "$url" -o sdk.tar.xz
+          mkdir -p sdk
+          tar -xJf sdk.tar.xz -C sdk --strip-components=1
+          mkdir -p "$HOME/openwrt/cargo-target"
+      - name: Package definition
+        run: |
+          set -euo pipefail
+          pkg="sdk/package/taromesh"
+          mkdir -p "$pkg" certs
+          cp -r openwrt/package/taromesh/files "$pkg/"
+          cp "openwrt/package/taromesh/${{ matrix.makefile }}" "$pkg/Makefile"
+          if [ "${{ matrix.nightly }}" = "true" ]; then
+            bash openwrt/mips/prepare-src.sh "$PWD" "$pkg/src"
+          else
+            mkdir -p "$pkg/src"
+            tar -cf - Cargo.toml Cargo.lock crates vendor certs client-gui/ui-dist | tar -xf - -C "$pkg/src"
+          fi
+          make -C sdk defconfig
+      - name: Build ipk (plain + compressed)
+        env:
+          TAROMESH_RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          set -euo pipefail
+          ver="${{ needs.meta.outputs.version }}"
+          mkdir -p release
+          for variant in plain compressed; do
+            make -C sdk package/taromesh/clean >/dev/null 2>&1 || true
+            make -C sdk package/taromesh/compile V=s \
+              TAROMESH_PACKAGE_VARIANT="$variant" \
+              TAROMESH_RUST_TARGET="${{ matrix.rust_target }}"
+            ipk="$(find sdk/bin/packages -name 'taromesh_*.ipk' | head -1)"
+            [ -n "$ipk" ] || { echo "no ipk for $variant"; exit 1; }
+            cp "$ipk" "release/taromesh-openwrt-${{ matrix.ipk_arch }}-$variant-$ver.ipk"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-openwrt-${{ matrix.ipk_arch }}
+          path: release/taromesh-openwrt-${{ matrix.ipk_arch }}-*.ipk
+          if-no-files-found: warn
+
+  release:
+    needs: [meta, windows, linux, macos, android, openwrt]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release
+      - name: Checksums and update manifest
+        run: |
+          set -euo pipefail
+          ls -lh release || true
+          cd release
+          find . -type f ! -name SHA256SUMS ! -name update-artifacts.json -print0 | \
+            sort -z | xargs -0 sha256sum > SHA256SUMS
+          cd ..
+          python scripts/ci/generate-update-manifest.py \
+            --assets release \
+            --version "${{ needs.meta.outputs.version }}" \
+            --version-code "${{ needs.meta.outputs.version_code }}" \
+            --tag "${{ inputs.tag || github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --out release/update-artifacts.json
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: TaroMesh ${{ needs.meta.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: false
+          body: |
+            Open-source release of TaroMesh ${{ needs.meta.outputs.version }}.
+
+            Assets:
+            - Windows / Linux / macOS desktop packages
+            - Linux static server (`clientd` + `client-web`)
+            - Android APK (when the Android job succeeds)
+            - OpenWrt `.ipk` for x86_64 / aarch64 / mipsel, both `plain` and `compressed`
+            - `SHA256SUMS` and `update-artifacts.json`
+
+            `update-artifacts.json` can be imported into a self-hosted web-server with
+            `python scripts/ci/import-update-artifacts.py --manifest update-artifacts.json --base-url ... --token ...`.
+
+            macOS builds are unsigned; Android/OpenWrt jobs are best-effort and may be
+            absent if a toolchain step failed.
+          files: release/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

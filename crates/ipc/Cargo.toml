@@ -1,0 +1,23 @@
+[package]
+name = "ipc"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+# 32 位目标没有 64 位原子；portable-atomic 在 native 上是零成本 re-export。
+portable-atomic = "1"
+bytes = { workspace = true }
+futures-util = { workspace = true, features = ["sink"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+# Windows 命名管道的安全描述符（让普通用户也能读写 LocalSystem 起的管道）
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+] }

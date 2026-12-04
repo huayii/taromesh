@@ -1,0 +1,15 @@
+[package]
+name = "shared_control"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+common = { path = "../common" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+anyhow = "1.0"
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

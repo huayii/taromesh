@@ -1,0 +1,161 @@
+# 统一自动更新
+
+TAROMESH 全平台（Windows / Linux / macOS / iOS / Android / OpenWrt）的自动更新。
+
+## 设计原则（传输效率红线）
+
+更新是**旁路**能力，绝不进入数据面（逐包/逐帧路径）：
+
+- 桌面端：网络检查/下载放在独立短命进程 **`taromesh-updater`**（由 GUI 拉起，
+  类似 `service-installer`/`taromesh-tray`），**不进长驻守护进程** `client`/`clientd`。
+- 移动端：网络请求在宿主层（Kotlin `UpdateManager` / Swift `UpdateManager`），
+  Rust 只负责 URL 解析与 SHA-256 校验（经 FFI）。
+- OpenWrt：独立 shell 脚本 `taromesh-update`，`opkg install`。
+- 今后若任何长驻进程要加后台检查，必须用「容量 1 的有界队列 + `try_send`
+  丢弃 + 独立 worker」，同 `service_manager.rs` 的 `emit` 纪律。
+
+## 平台差异（强制文档化）
+
+| 平台 | 检查 | 应用方式 |
+|---|---|---|
+| Windows / Linux / macOS | `taromesh-updater check/download` | 下载 zip → SHA-256 校验 → 原子替换绿色目录 → 重启服务 |
+| Android | Kotlin `UpdateManager.check` | 下载 APK → Rust 校验 SHA-256 → `FileProvider` + 系统安装器（侧载） |
+| iOS | Swift `UpdateManager.check` | **无法自更新**：仅提示并跳转 App Store |
+| OpenWrt | `taromesh-update check` | 下载 ipk → SHA-256 校验 → `opkg install` |
+
+## 更新地址解析（唯一来源：Rust `client::config::resolve_update_base_url`）
+
+客户端默认只访问官方 taromesh-web：**`https://www.taromesh.com`**。该站点
+通过 `/api/v1/update/*` 反向代理把请求转发到具体 web-server。这样：
+
+- 独立部署的用户即使自建 web-server 长期不升级或改了配置，客户端仍然能
+  拿到正确的更新清单；
+- 官方与社区版共用同一个稳定入口，不需要用户理解 web-server 拓扑。
+
+优先级（非空才生效）：
+
+1. `$TAROMESH_AUTO_UPDATE` 环境变量（完整 base URL）。
+2. `config.ini` `[Service] auto_update_url`（默认 `https://www.taromesh.com`）。
+3. 官方默认地址（与 2 相同的常量 `DEFAULT_UPDATE_BASE_URL`）。
+4. 不会由 `control_server_url` 或 `signal` 推导。
+
+测试环境把 `auto_update_url` 改成可达的 taromesh-web 即可，例如
+`http://192.0.2.5:3000`（taromesh-web 会代理到 `TAROMESH_API_BASE_URL`）。
+对应配置模板里的 `signal` 默认是 `wss://signal.example.com:8081/ws`（DNS 会
+解析到多个 Signal 节点），测试时同样可覆盖。
+
+## taromesh-web 更新代理
+
+`taromesh-web/src/app/api/v1/update/[...path]/route.ts` 把
+`GET /api/v1/update/*` 转发到 `TAROMESH_API_BASE_URL`，并透传
+`content-type` / `content-length` / `content-range` / `accept-ranges` 等响应头，
+支持下载的 Range 续传。管理端的 artifacts 接口不在此暴露。
+
+## web-server 端点
+
+制品存放在 web-server 的 `artifact_dir`（默认 `./artifacts/update`），或由
+外部地址（`url_type=external`）托管。
+
+公开（限流）：
+
+- `GET /api/v1/update/check?platform=&arch=&channel=&current_version=`
+  → `{"update_available":true,"latest_version","min_version","version_code",
+  "url_type","url","sha256","size","notes"}`；无更新时 `{"update_available":false}`。
+- `GET /api/v1/update/download/:platform/:arch/:version` → 流式下载本地制品，
+  支持 `Range` 续传（206）。
+
+管理（管理员票据）：
+
+- `GET  /api/v1/update/artifacts` 列表
+- `POST /api/v1/update/artifacts` 登记（external，或手动放置文件的 local 元数据）
+- `POST /api/v1/update/upload` multipart 上传（服务端算 sha256/size）
+- `PUT  /api/v1/update/artifacts/:id` 修改
+- `DELETE /api/v1/update/artifacts/:id` 删除
+- `POST /api/v1/update/artifacts/:id/publish?published=true|false` 发布/取消
+
+## 配置
+
+客户端 `config.ini`：
+
+```ini
+[Service]
+# 官方信令（DNS 多 IP 解析）；测试环境可覆盖
+signal=wss://signal.example.com:8081/ws
+# 独立部署控制面（可选）
+#control_server_url=https://web.example:7080
+# 自动更新入口：默认官方 taromesh-web；测试环境改成可达地址
+auto_update_url=https://www.taromesh.com
+# 更新结束后保留更新目录（下载暂存/回滚备份），便于调试；默认 0=删除
+keep_update_files=0
+```
+
+web-server `config.ini`：
+
+```ini
+[Update]
+artifact_dir=./artifacts/update
+# external_base_url=https://cdn.example/taromesh
+channel=stable
+```
+
+对应环境变量：`TAROMESH_UPDATE_ARTIFACT_DIR` / `TAROMESH_UPDATE_EXTERNAL_BASE_URL` /
+`TAROMESH_UPDATE_CHANNEL` / `TAROMESH_UPDATE_SIGNING_PUBLIC_KEY`（预留）。
+私有化自签证书可用 `TAROMESH_UPDATE_CA_FILE` 指定校验根证书。
+
+## 版本号单一来源
+
+根 `Cargo.toml` 的 `[workspace.package] version`（语义版本）与
+`[workspace.metadata.taromesh] version_code`（单调构建号）是唯一真源；成员
+crate 用 `version.workspace = true`。非 Rust 清单（Tauri / Android / iOS /
+OpenWrt）由 `scripts/sync-version.mjs` 同步，CI 用 `--check` 拦截漂移。
+
+## 桌面端应用/回滚
+
+`taromesh-updater apply --root <绿色目录> --stage <暂存目录>`：
+
+1. 停服务（仅当确实在跑）→ 等待 GUI 退出 → 结束托盘；
+2. 把旧目录的用户态（`config.ini`、`*.db*`、`certs/`、`rdp-shared/`）并入 stage；
+3. 原子交换：`root → root.update-backup-<ts>`，`stage → root`；
+4. 重启服务；失败则自动换回旧版本并写 `service-update-failed.json`；
+5. 成功后默认**删除**回滚备份与 `root/.taromesh-update-backup`（下载暂存目录
+   在交换时已变成新目录）；`[Service] keep_update_files=1` 时保留，此时仍可
+   用 `taromesh-updater rollback --root <dir>` 手动回滚。自动回滚/手动回滚后
+   的失败目录同样默认删除。
+6. 下载或提权失败时，GUI/更新器会清掉未完成的暂存目录（`keep_update_files=1`
+   除外）。
+
+注意：stage 必须是 root 的**同卷兄弟目录**（如 `<root>.update`），否则 rename
+跨卷会失败；updater 由 GUI 复制到临时目录后提权拉起，避免锁住自身所在的绿色目录。
+
+## 验证
+
+- 单元/集成：`cargo test -p client --lib update::tests config::tests`、
+  `cargo test -p web-server update::tests config::tests`（含 check/download 端点）。
+- 端到端：维护者使用内部 `update_e2e` 套件（伪更新服务器 +
+  check→download→apply→负例(错误 sha)→rollback 全链路）。
+- 数据面回归（本特性不改数据面，仍应保持绿）：内部两节点 E2E、
+  RDP 跨平台 E2E。
+
+## GitHub Releases 与 CI
+
+推送形如 `v0.1.1` 的 tag 会触发 `.github/workflows/release.yml`，产出：
+
+- Windows / Linux / macOS 桌面包；
+- Linux 静态服务端（`clientd` + `client-web`）；
+- Android APK（Android job 成功时）；
+- OpenWrt `x86_64` / `aarch64_cortex-a53` / `mipsel_24kc` 的 `plain` 与 `compressed`
+  两种 `.ipk`；
+- `SHA256SUMS` 与 `update-artifacts.json`。
+
+`update-artifacts.json` 使用 GitHub Release 的 external URL，可直接导入自建
+`web-server`：
+
+```bash
+python scripts/ci/import-update-artifacts.py \
+  --manifest update-artifacts.json \
+  --base-url https://web.example.com:7080 \
+  --token <admin-session-token>
+```
+
+`taromesh-web` 的下载页指向 `https://github.com/taromesh/taromesh/releases/latest`，
+无需额外部署；Vercel 推送暂缓。

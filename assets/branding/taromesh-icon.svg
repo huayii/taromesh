@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="title desc">
+  <title id="title">TaroMesh</title>
+  <desc id="desc">Three asymmetric leaf-like loops form a single mesh; the open lower-right branch is intentional.</desc>
+  <defs>
+    <linearGradient id="grad" x1="75" y1="70" x2="430" y2="440" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#65E6C5"/>
+      <stop offset=".52" stop-color="#4DBED2"/>
+      <stop offset="1" stop-color="#639BFF"/>
+    </linearGradient>
+    <linearGradient id="core" x1="200" y1="190" x2="320" y2="330" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#173B55"/>
+      <stop offset="1" stop-color="#142943"/>
+    </linearGradient>
+  </defs>
+  <path d="M255 66 C302 91 344 119 365 160 C385 199 369 229 333 250 C371 264 407 294 413 335 C420 382 379 419 331 416 C297 414 275 389 256 357 C237 389 215 414 181 416 C133 419 92 382 99 335 C105 294 141 264 179 250 C143 229 127 199 147 160 C168 119 210 91 255 66Z"
+        fill="none" stroke="url(#grad)" stroke-width="27" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M255 91 C255 145 255 184 255 220 M190 253 C214 238 234 229 255 220 C277 229 298 238 322 253 M255 292 C255 319 255 340 255 361"
+        fill="none" stroke="url(#grad)" stroke-width="22" stroke-linecap="round"/>
+  <path d="M255 176 C282 176 305 198 305 225 C305 252 282 274 255 274 C228 274 207 252 207 225 C207 198 228 176 255 176Z" fill="url(#core)" stroke="#d7fff5" stroke-width="9"/>
+  <circle cx="255" cy="225" r="13" fill="#a5ffe6"/>
+  <circle cx="255" cy="76" r="17" fill="#65E6C5" stroke="#14283b" stroke-width="8"/>
+  <circle cx="405" cy="338" r="17" fill="#639BFF" stroke="#14283b" stroke-width="8"/>
+  <circle cx="105" cy="338" r="17" fill="#4DBED2" stroke="#14283b" stroke-width="8"/>
+  <path d="M255 357 L255 411" stroke="url(#grad)" stroke-width="22" stroke-linecap="round"/>
+  <circle cx="255" cy="422" r="17" fill="#639BFF" stroke="#14283b" stroke-width="8"/>
+</svg>

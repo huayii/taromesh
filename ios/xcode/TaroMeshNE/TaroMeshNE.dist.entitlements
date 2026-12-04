@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Developer ID 分发用（scripts/package.macos.sh 手动签名）。
+	     对应的 Developer ID profile 里 NE 值是带 -systemextension 的；
+	     本地开发（Xcode 自动签名）用 project.yml 生成的
+	     TaroMeshNE.entitlements（不带后缀），见 TaroMeshNE.dev.entitlements。 -->
+	<key>com.apple.developer.networking.networkextension</key>
+	<array>
+		<string>packet-tunnel-provider-systemextension</string>
+	</array>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.taromesh</string>
+	</array>
+</dict>
+</plist>

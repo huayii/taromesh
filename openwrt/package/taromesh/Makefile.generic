@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Generic OpenWrt package Makefile for CI (aarch64 / x86_64 / arm).
+# The Rust target is selected with TAROMESH_RUST_TARGET; the OpenWrt SDK
+# provides TARGET_CC / TARGET_AR for the selected target/subtarget.
+#
+# MIPS (mipsel_24kc) uses Makefile.mips because it needs nightly + build-std.
+
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=taromesh
+PKG_VERSION:=0.1.2
+PKG_RELEASE:=1
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
+PKG_BUILD_PARALLEL:=1
+
+include $(INCLUDE_DIR)/package.mk
+
+TAROMESH_RUST_TARGET?=aarch64-unknown-linux-musl
+TAROMESH_RUST_PROFILE?=release-openwrt
+TAROMESH_FEATURES?=openwrt openwrt-web
+TAROMESH_PACKAGE_VARIANT?=plain
+
+TAROMESH_TARGET_ENV:=$(subst -,_,$(TAROMESH_RUST_TARGET))
+TAROMESH_TARGET_UPPER:=$(shell echo $(TAROMESH_RUST_TARGET) | tr 'a-z-' 'A-Z_')
+TAROMESH_CARGO:=$(if $(TAROMESH_CARGO_OVERRIDE),$(TAROMESH_CARGO_OVERRIDE),$(HOME)/.cargo/bin/cargo)
+TAROMESH_CARGO_TARGET_DIR?=$(HOME)/openwrt/cargo-target
+
+define Package/taromesh
+  SECTION:=net
+  CATEGORY:=Network
+  TITLE:=TaroMesh mesh networking node
+  URL:=https://github.com/taromesh/taromesh
+  DEPENDS:=+kmod-tun +libpthread +ip-full
+endef
+
+define Package/taromesh/description
+ TaroMesh mesh node: WireGuard 组网、服务发布/访问、QUIC/SCTP 数据面。
+endef
+
+define Package/taromesh/conffiles
+/etc/taromesh/config.ini
+endef
+
+define Build/Prepare
+	rm -rf $(PKG_BUILD_DIR)
+	$(INSTALL_DIR) $(PKG_BUILD_DIR)
+	(cd $(CURDIR)/src && tar -cf - --exclude=./target .) | (cd $(PKG_BUILD_DIR) && tar -xf -)
+	cd $(PKG_BUILD_DIR) && find crates -type f -exec touch {} + && touch Cargo.toml
+endef
+
+define Build/Compile
+	( set -e; \
+	  export PATH="$(HOME)/.cargo/bin:$(PATH)"; \
+	  export CARGO_TARGET_DIR="$(TAROMESH_CARGO_TARGET_DIR)"; \
+	  export CC_$(TAROMESH_TARGET_ENV)="$(TARGET_CC)"; \
+	  export AR_$(TAROMESH_TARGET_ENV)="$(TARGET_AR)"; \
+	  export CARGO_TARGET_$(TAROMESH_TARGET_UPPER)_LINKER="$(TARGET_CC)"; \
+	  cd $(PKG_BUILD_DIR); \
+	  $(TAROMESH_CARGO) build --profile $(TAROMESH_RUST_PROFILE) \
+	    --target $(TAROMESH_RUST_TARGET) -p client --bin client \
+	    --no-default-features --features "$(TAROMESH_FEATURES)"; \
+	)
+endef
+
+define Package/taromesh/install
+	if [ "$(TAROMESH_PACKAGE_VARIANT)" = "compressed" ]; then \
+	  $(INSTALL_DIR) $(1)/usr/lib/taromesh; \
+	  gzip -9 -c $(TAROMESH_CARGO_TARGET_DIR)/$(TAROMESH_RUST_TARGET)/$(TAROMESH_RUST_PROFILE)/client > $(1)/usr/lib/taromesh/taromesh.gz; \
+	  chmod 0644 $(1)/usr/lib/taromesh/taromesh.gz; \
+	else \
+	  $(INSTALL_DIR) $(1)/usr/bin; \
+	  $(INSTALL_BIN) $(TAROMESH_CARGO_TARGET_DIR)/$(TAROMESH_RUST_TARGET)/$(TAROMESH_RUST_PROFILE)/client $(1)/usr/bin/taromesh; \
+	fi
+	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/taromesh $(1)/etc/rc.d
+	$(INSTALL_BIN) $(CURDIR)/files/taromesh.init $(1)/etc/init.d/taromesh
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) $(CURDIR)/files/taromesh-update.sh $(1)/usr/sbin/taromesh-update
+	$(INSTALL_CONF) $(CURDIR)/files/config.ini $(1)/etc/taromesh/config.ini
+	ln -sf ../init.d/taromesh $(1)/etc/rc.d/S95taromesh
+	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/controller
+	$(INSTALL_DATA) $(CURDIR)/files/taromesh.lua $(1)/usr/lib/lua/luci/controller/taromesh.lua
+	# LuCI 菜单图标（由 scripts/gen-icons.py 从品牌矢量生成）。
+	$(INSTALL_DIR) $(1)/www/luci-static/resources/icons
+	$(INSTALL_DATA) $(CURDIR)/files/taromesh.png $(1)/www/luci-static/resources/icons/taromesh.png
+	$(INSTALL_DIR) $(1)/etc/taromesh/certs
+	$(INSTALL_DATA) $(CURDIR)/files/certs/dev-ca.crt $(1)/etc/taromesh/certs/dev-ca.crt
+endef
+
+$(eval $(call BuildPackage,taromesh))
