@@ -81,9 +81,11 @@ targets:
         # 开发/局域网场景：访问 192.168.x.x 的信令服务器与组网节点时，
         # iOS 14+ 会弹“本地网络”授权；没有这个描述键连接会被系统拦掉。
         NSLocalNetworkUsageDescription: 用于连接局域网内的 TaroMesh 信令服务器与组网节点。
-        # 出口合规：本 App 使用自研 VPN 加密（非豁免），上架后按年提交
-        # 自分类报告；ITSAppUsesNonExemptEncryption 只是不弹首次询问。
-        ITSAppUsesNonExemptEncryption: true
+        # 出口合规：本 App 使用标准加密（TLS/WireGuard，属可豁免的
+        # "standard encryption"），走年度自分类报告；false = 上传时不再
+        # 弹出口合规询问。若改为专有非豁免算法需改回 true 并在 ASC
+        # 填写对应合规文档值。
+        ITSAppUsesNonExemptEncryption: false
         # 远程桌面网关是 NE 进程在 127.0.0.1 上的 ws://（明文），ATS 需要放行。
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
