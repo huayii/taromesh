@@ -281,6 +281,7 @@ jobs:
           # 在当前目录，显式指向它，产物也输出到仓库可见的位置。
           export TAROMESH_SRC="$PWD"
           export TAROMESH_DIST="$PWD/dist-macos"
+          export TAROMESH_CA_FILE="$PWD/certs/dev-ca.crt"
           export TAROMESH_DMG=1
           if [ -n "$TAROMESH_SIGN_IDENTITY" ]; then
             # 公证：用 App 专用密码（secret）现场创建 notarytool keychain profile
