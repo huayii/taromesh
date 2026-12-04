@@ -565,13 +565,17 @@ jobs:
           </dict>
           </plist>
           EOF
-      - name: Revoke stale iOS Development certificates (via ASC API, curl)
+      - name: Revoke stale iOS Development certificates (best effort)
+        # api.apple.com 在部分网络不可达（DNS 被过滤）时本步骤失败不阻断；
+        # 若名额已满，请在 Xcode > Settings > Accounts > Manage Certificates
+        # 删除 iOS Development 证书后重跑。
+        continue-on-error: true
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           mkdir -p "$HOME/private_keys"
           printf '%s' "$ASC_PRIVATE_KEY" > "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           # ES256 JWT 用 openssl 签名（无第三方依赖）；api.apple.com 请求用
@@ -584,9 +588,6 @@ jobs:
           header = base64.urlsafe_b64encode(json.dumps({"alg": "ES256", "kid": key_id}).encode()).rstrip(b"=")
           payload = base64.urlsafe_b64encode(json.dumps({"iss": issuer, "iat": int(time.time()), "exp": int(time.time()) + 1200, "aud": "appstoreconnect-v1"}).encode()).rstrip(b"=")
           signing_input = header + b"." + payload
-          f = tempfile.NamedTemporaryFile(delete=False, mode="wb")
-          f.write(p8); f.close()
-          # openssl 需要 PKCS#8 PEM；secret 内容本身是 PEM
           pem = tempfile.NamedTemporaryFile(delete=False, mode="wb")
           pem.write(p8); pem.close()
           proc = subprocess.run(["openssl", "dgst", "-sha256", "-sign", pem.name, "-binary"],
@@ -597,8 +598,8 @@ jobs:
           )"
           curl -sS -m 30 \
             "https://api.apple.com/v1/certificates?filter%5BcertificateType%5D=IOS_DEVELOPMENT" \
-            -H "Authorization: Bearer $JWT" -H "Accept: application/json" -o /tmp/certs.json
-          python3 - <<'PY'
+            -H "Authorization: Bearer $JWT" -H "Accept: application/json" -o /tmp/certs.json || true
+          python3 - <<'PY' || true
           import json
           d = json.load(open("/tmp/certs.json"))
           certs = d.get("data", [])
