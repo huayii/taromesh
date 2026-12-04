@@ -187,8 +187,8 @@ jobs:
 
   macos:
     needs: meta
-    runs-on: macos-14
-    timeout-minutes: 60
+    runs-on: macos-15
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -225,7 +225,7 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: pnpm --dir client-gui tauri build --bundles app
-      - name: Package
+      - name: Package (dmg)
         shell: bash
         run: |
           set -euo pipefail
@@ -242,6 +242,14 @@ jobs:
           mkdir -p "$stage/certs"; cp certs/dev-ca.crt "$stage/certs/"
           app="$(find client-gui/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
           if [ -n "$app" ]; then
+            # dmg 安装包：把 .app 放进挂载目录再转 dmg（参考 scripts/package.macos.sh）。
+            mkdir -p "dmg-root/Applications"
+            cp -R "$app" "dmg-root/TaroMesh.app"
+            cp README.md "dmg-root/README.txt" 2>/dev/null || true
+            hdiutil create -volname "TaroMesh $ver" \
+              -srcfolder dmg-root -ov -format UDZO \
+              "$out/taromesh-macos-$ver.dmg"
+            # zip 兜底（命令行直装目录版）
             ditto -c -k --keepParent "$app" "$out/taromesh-macos-aarch64-$ver.zip"
           else
             zip -qry "$out/taromesh-macos-aarch64-$ver.zip" "$stage"
@@ -249,7 +257,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-aarch64
-          path: release/taromesh-macos-aarch64-*.zip
+          path: |
+            release/taromesh-macos-*.dmg
+            release/taromesh-macos-aarch64-*.zip
           if-no-files-found: error
 
   android:
@@ -283,10 +293,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo-ndk
         run: cargo install cargo-ndk --locked
-      - name: Build APK
+      - name: Build APK (debug signing, no keystore in CI)
         run: |
           chmod +x android/gradlew
-          bash scripts/build.android.sh --skip-tests
+          bash scripts/build.android.sh --debug --skip-tests
       - name: Package
         shell: bash
         run: |
@@ -295,7 +305,7 @@ jobs:
           mkdir -p release
           apk="$(find artifacts/android -name '*.apk' -type f | sort | tail -1)"
           [ -n "$apk" ] || { echo "no APK produced"; exit 1; }
-          cp "$apk" "release/taromesh-android-universal-$ver.apk"
+          cp "$apk" "release/taromesh-android-debug-universal-$ver.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: release-android
@@ -358,8 +368,9 @@ jobs:
           set -euo pipefail
           ver=23.05.5
           url="https://downloads.openwrt.org/releases/$ver/targets/${{ matrix.sdk_path }}/openwrt-sdk-$ver-${{ matrix.sdk_name }}_gcc-12.3.0_musl.Linux-x86_64.tar.xz"
+          # 官方源偶发 503：加长退避重试，并落盘缓存供重跑使用。
           echo "SDK: $url"
-          curl -fL --retry 3 "$url" -o sdk.tar.xz
+          curl -fL --retry 8 --retry-delay 15 --retry-all-errors --connect-timeout 30 "$url" -o sdk.tar.xz
           mkdir -p sdk
           tar -xJf sdk.tar.xz -C sdk --strip-components=1
           mkdir -p "$HOME/openwrt/cargo-target"
