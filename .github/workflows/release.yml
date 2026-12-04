@@ -623,13 +623,21 @@ jobs:
           done
           echo "revoke pass done"
       - name: Archive (automatic signing, fresh dev cert slot)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
-          # 证书名额已腾出：正常自动签名归档（保留 entitlements）。
+          # 证书名额已腾出：自动签名归档（保留 entitlements）。必须带 API
+          # Key（-allowProvisioningUpdates 才有凭据，否则报 No Accounts）。
+          mkdir -p "$HOME/private_keys"
+          printf '%s' "$ASC_PRIVATE_KEY" > "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          export API_KEY_ARGS="-authenticationKeyPath $HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8 -authenticationKeyID ${ASC_KEY_ID} -authenticationKeyIssuerID ${ASC_ISSUER_ID}"
           xcodebuild archive \
             -project ios/xcode-ios/TaroMeshIOS.xcodeproj -scheme TaroMeshIOS \
             -configuration Release -destination 'generic/platform=iOS' \
             -archivePath build/TaroMeshIOS.xcarchive \
-            -allowProvisioningUpdates \
+            -allowProvisioningUpdates $API_KEY_ARGS \
             CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}"
       - name: Export App Store IPA (cloud signing)
         env:
