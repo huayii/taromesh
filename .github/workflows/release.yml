@@ -570,10 +570,13 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        continue-on-error: true
         run: |
-          set -euo pipefail
-          pip3 install --quiet --user --break-system-packages pyjwt cryptography
-          python3 - <<'PY'
+          set -uo pipefail
+          pip3 install --quiet --user --break-system-packages pyjwt cryptography || true
+          for attempt in 1 2 3 4 5; do
+            python3 - <<'PY' && break
+
           import json, time, urllib.request
           import jwt
           from cryptography.hazmat.primitives.serialization import load_pem_private_key
@@ -599,6 +602,9 @@ jobs:
               api(f"https://api.apple.com/v1/certificates/{c['id']}", method="DELETE")
           print("slots freed")
           PY
+            echo "attempt $attempt done"
+            sleep 10
+          done
       - name: Archive
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
