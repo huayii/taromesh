@@ -211,13 +211,10 @@ jobs:
         run: |
           pnpm --dir web/app build
           pnpm --dir client-gui build
-          cargo build --release -p client --features server,web-ui \
-            --bin client --bin clientd --bin client-web --bin taromesh-tray
+          # --workspace --bins 会把 client crate 的全部 bin（含 ipc-probe /
+          # service-installer）都编出来——package.macos.sh 组包需要它们。
+          cargo build --release --workspace --bins
           cargo build --release -p client --features update --bin taromesh-updater
-          cargo build --release -p client --bin rdp-probe
-          cargo build --release -p web-server
-          cargo build --release -p ipc --bins
-          cargo build --release -p service --bins
           cargo build --release -p rdp --features host --bin taromesh-input
           cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
       - name: Restore Developer ID certificate (secrets)
