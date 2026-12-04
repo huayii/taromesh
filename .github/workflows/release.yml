@@ -572,7 +572,7 @@ jobs:
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          pip3 install --quiet pyjwt cryptography
+          pip3 install --quiet --user --break-system-packages pyjwt cryptography
           python3 - <<'PY'
           import json, time, urllib.request
           import jwt
