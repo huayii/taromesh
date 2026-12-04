@@ -55,7 +55,7 @@ targets:
         excludes: ["Info.plist", "*.entitlements", "Resources"]
       - path: ../xcode/Shared/AppGroup.swift
       # App Store 要求的隐私清单（Required Reason API 声明）。
-      - path: PrivacyInfo.xcprivacy
+      - path: ../TaroMeshIOS/PrivacyInfo.xcprivacy
     info:
       path: ../TaroMeshIOS/Info.plist
       properties:
@@ -78,7 +78,7 @@ targets:
         # 文件传输保存到 Documents，并让「文件」App 可见（LSSupportsOpeningDocumentsInPlace）。
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        # 开发/局域网场景：访问 198.18.0.x.x 的信令服务器与组网节点时，
+        # 开发/局域网场景：访问 192.168.x.x 的信令服务器与组网节点时，
         # iOS 14+ 会弹“本地网络”授权；没有这个描述键连接会被系统拦掉。
         NSLocalNetworkUsageDescription: 用于连接局域网内的 TaroMesh 信令服务器与组网节点。
         # 出口合规：本 App 使用自研 VPN 加密（非豁免），上架后按年提交
@@ -128,7 +128,7 @@ targets:
       - path: ../TaroMeshNE/PacketTunnelProvider.swift
       - path: ../xcode/Shared/AppGroup.swift
       # NE 扩展同样需要隐私清单（App Store 对内嵌扩展也校验）。
-      - path: PrivacyInfo.xcprivacy
+      - path: ../TaroMeshNEIOS/PrivacyInfo.xcprivacy
     info:
       path: ../TaroMeshNEIOS/Info.plist
       properties:
