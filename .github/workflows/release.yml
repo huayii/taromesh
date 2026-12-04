@@ -403,6 +403,9 @@ jobs:
     needs: meta
     runs-on: macos-26
     timeout-minutes: 90
+    env:
+      # TestFlight 包内置信令地址：真实社区服务器（脱敏默认值仅在公开源码里）。
+      TAROMESH_SIGNAL_URL: ${{ secrets.IOS_SIGNAL_URL || 'wss://ws.nindeli.com:8081/ws' }}
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode 26.6

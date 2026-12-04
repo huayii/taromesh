@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 90
     env:
       TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      TAROMESH_SIGNAL_URL: ${{ secrets.IOS_SIGNAL_URL || 'wss://ws.nindeli.com:8081/ws' }}
     steps:
       - uses: actions/checkout@v4
 
