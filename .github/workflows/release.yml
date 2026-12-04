@@ -318,6 +318,7 @@ jobs:
     continue-on-error: true
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - name: x86_64
@@ -363,14 +364,29 @@ jobs:
           else
             rustup target add "${{ matrix.rust_target }}"
           fi
+      - name: Cache OpenWrt SDK
+        uses: actions/cache@v4
+        with:
+          path: sdk-cache
+          key: openwrt-sdk-23.05.5-${{ matrix.sdk_name }}
       - name: OpenWrt SDK
         run: |
           set -euo pipefail
           ver=23.05.5
           url="https://downloads.openwrt.org/releases/$ver/targets/${{ matrix.sdk_path }}/openwrt-sdk-$ver-${{ matrix.sdk_name }}_gcc-12.3.0_musl.Linux-x86_64.tar.xz"
-          # 官方源偶发 503：加长退避重试，并落盘缓存供重跑使用。
           echo "SDK: $url"
-          curl -fL --retry 8 --retry-delay 15 --retry-all-errors --connect-timeout 30 "$url" -o sdk.tar.xz
+          # 官方源对并发大文件限流（503）：先查缓存，未命中再带足重试下载；
+          # 下载成功后放入 sdk-cache 供后续 run 直接命中。
+          if [ -f sdk-cache/sdk.tar.xz ]; then
+            echo "cache hit"
+            mkdir -p sdk-cache
+            cp sdk-cache/sdk.tar.xz sdk.tar.xz
+          else
+            mkdir -p sdk-cache
+            curl -fL --retry 10 --retry-delay 20 --retry-all-errors \
+              --connect-timeout 30 "$url" -o sdk-cache/sdk.tar.xz
+            cp sdk-cache/sdk.tar.xz sdk.tar.xz
+          fi
           mkdir -p sdk
           tar -xJf sdk.tar.xz -C sdk --strip-components=1
           mkdir -p "$HOME/openwrt/cargo-target"
