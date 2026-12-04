@@ -596,22 +596,29 @@ jobs:
           print((signing_input + b"." + sig).decode())
           PY
           )"
+          # 正确域名是 api.appstoreconnect.apple.com（api.apple.com 会被
+          # 部分网络过滤且不是 ASC API 地址）；Accept 必须是 application/json。
           curl -sS -m 30 \
-            "https://api.apple.com/v1/certificates?filter%5BcertificateType%5D=IOS_DEVELOPMENT" \
+            "https://api.appstoreconnect.apple.com/v1/certificates?limit=100" \
             -H "Authorization: Bearer $JWT" -H "Accept: application/json" -o /tmp/certs.json || true
           python3 - <<'PY' || true
           import json
           d = json.load(open("/tmp/certs.json"))
           certs = d.get("data", [])
-          print("iOS Development certs found:", len(certs))
+          # 只撤销 CI 通过 API 创建的 Development 证书（保留 Developer ID、
+          # Distribution 和手动创建的 Apple Development）。
+          stale = [c for c in certs
+                   if c["attributes"]["certificateType"] == "DEVELOPMENT"
+                   and "Created via API" in c["attributes"]["name"]]
+          print("stale API-created dev certs:", len(stale))
           with open("/tmp/cert_ids.txt", "w") as f:
-              for c in certs:
+              for c in stale:
                   f.write(c["id"] + "\n")
                   print("  to revoke:", c["id"], c["attributes"]["name"])
           PY
           for CERT_ID in $(cat /tmp/cert_ids.txt 2>/dev/null || true); do
             echo "revoking $CERT_ID"
-            curl -sS -m 30 -X DELETE "https://api.apple.com/v1/certificates/$CERT_ID" \
+            curl -sS -m 30 -X DELETE "https://api.appstoreconnect.apple.com/v1/certificates/$CERT_ID" \
               -H "Authorization: Bearer $JWT" || true
           done
           echo "revoke pass done"
