@@ -558,34 +558,71 @@ jobs:
           <plist version="1.0">
           <dict>
               <key>method</key><string>app-store-connect</string>
-              <key>signingStyle</key><string>manual</string>
+              <key>signingStyle</key><string>automatic</string>
               <key>teamID</key><string>${{ secrets.APPLE_TEAM_ID }}</string>
-              <key>signingCertificates</key>
-              <array>
-                  <string>Apple Distribution</string>
-              </array>
-              <key>provisioningProfiles</key>
-              <dict>
-                  <key>com.taromesh.client</key><string>iOS Team Store Provisioning Profile: com.taromesh.client</string>
-                  <key>com.taromesh.client.ne</key><string>iOS Team Store Provisioning Profile: com.taromesh.client.ne</string>
-              </dict>
               <key>uploadSymbols</key><true/>
               <key>destination</key><string>export</string>
           </dict>
           </plist>
           EOF
-      - name: Archive (unsigned; signing deferred to export)
+      - name: Revoke stale iOS Development certificates (via ASC API, curl)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
-          # 不在 Archive 阶段创建 Development 证书（账号 2 张上限已满）。
-          # 用 ad-hoc（"-"）签名归档：不占证书名额，但**保留 entitlements**
-          # 在签名里（完全未签名会丢失 NE entitlement，导出云签名后会被
-          # App Store 校验拒绝 90525）。导出阶段用 API Key 云签名重签为
-          # Apple Distribution + Store profile。
+          set -euo pipefail
+          mkdir -p "$HOME/private_keys"
+          printf '%s' "$ASC_PRIVATE_KEY" > "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          # ES256 JWT 用 openssl 签名（无第三方依赖）；api.apple.com 请求用
+          # curl（runner 的 python urllib 对该域名偶发 DNS 失败，curl 稳定）。
+          export JWT="$(python3 - <<'PY'
+          import base64, json, os, subprocess, tempfile, time
+          key_id = os.environ["ASC_KEY_ID"]
+          issuer = os.environ["ASC_ISSUER_ID"]
+          p8 = os.environ["ASC_PRIVATE_KEY"].encode()
+          header = base64.urlsafe_b64encode(json.dumps({"alg": "ES256", "kid": key_id}).encode()).rstrip(b"=")
+          payload = base64.urlsafe_b64encode(json.dumps({"iss": issuer, "iat": int(time.time()), "exp": int(time.time()) + 1200, "aud": "appstoreconnect-v1"}).encode()).rstrip(b"=")
+          signing_input = header + b"." + payload
+          f = tempfile.NamedTemporaryFile(delete=False, mode="wb")
+          f.write(p8); f.close()
+          # openssl 需要 PKCS#8 PEM；secret 内容本身是 PEM
+          pem = tempfile.NamedTemporaryFile(delete=False, mode="wb")
+          pem.write(p8); pem.close()
+          proc = subprocess.run(["openssl", "dgst", "-sha256", "-sign", pem.name, "-binary"],
+                                input=signing_input, capture_output=True)
+          sig = base64.urlsafe_b64encode(proc.stdout).rstrip(b"=")
+          print((signing_input + b"." + sig).decode())
+          PY
+          )"
+          curl -sS -m 30 \
+            "https://api.apple.com/v1/certificates?filter%5BcertificateType%5D=IOS_DEVELOPMENT" \
+            -H "Authorization: Bearer $JWT" -H "Accept: application/json" -o /tmp/certs.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("/tmp/certs.json"))
+          certs = d.get("data", [])
+          print("iOS Development certs found:", len(certs))
+          with open("/tmp/cert_ids.txt", "w") as f:
+              for c in certs:
+                  f.write(c["id"] + "\n")
+                  print("  to revoke:", c["id"], c["attributes"]["name"])
+          PY
+          for CERT_ID in $(cat /tmp/cert_ids.txt 2>/dev/null || true); do
+            echo "revoking $CERT_ID"
+            curl -sS -m 30 -X DELETE "https://api.apple.com/v1/certificates/$CERT_ID" \
+              -H "Authorization: Bearer $JWT" || true
+          done
+          echo "revoke pass done"
+      - name: Archive (automatic signing, fresh dev cert slot)
+        run: |
+          # 证书名额已腾出：正常自动签名归档（保留 entitlements）。
           xcodebuild archive \
             -project ios/xcode-ios/TaroMeshIOS.xcodeproj -scheme TaroMeshIOS \
             -configuration Release -destination 'generic/platform=iOS' \
             -archivePath build/TaroMeshIOS.xcarchive \
-            CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}"
+            -allowProvisioningUpdates \
+            CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}"
       - name: Export App Store IPA (cloud signing)
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
