@@ -558,8 +558,17 @@ jobs:
           <plist version="1.0">
           <dict>
               <key>method</key><string>app-store-connect</string>
-              <key>signingStyle</key><string>automatic</string>
+              <key>signingStyle</key><string>manual</string>
               <key>teamID</key><string>${{ secrets.APPLE_TEAM_ID }}</string>
+              <key>signingCertificates</key>
+              <array>
+                  <string>Apple Distribution</string>
+              </array>
+              <key>provisioningProfiles</key>
+              <dict>
+                  <key>com.taromesh.client</key><string>iOS Team Store Provisioning Profile: com.taromesh.client</string>
+                  <key>com.taromesh.client.ne</key><string>iOS Team Store Provisioning Profile: com.taromesh.client.ne</string>
+              </dict>
               <key>uploadSymbols</key><true/>
               <key>destination</key><string>export</string>
           </dict>
@@ -568,14 +577,15 @@ jobs:
       - name: Archive (unsigned; signing deferred to export)
         run: |
           # 不在 Archive 阶段创建 Development 证书（账号 2 张上限已满）。
-          # 未签名归档 + export 阶段云签名：xcodebuild -exportArchive 会用
-          # API Key 创建/使用 Apple Distribution 证书与 Store profile 重签。
+          # 用 ad-hoc（"-"）签名归档：不占证书名额，但**保留 entitlements**
+          # 在签名里（完全未签名会丢失 NE entitlement，导出云签名后会被
+          # App Store 校验拒绝 90525）。导出阶段用 API Key 云签名重签为
+          # Apple Distribution + Store profile。
           xcodebuild archive \
             -project ios/xcode-ios/TaroMeshIOS.xcodeproj -scheme TaroMeshIOS \
             -configuration Release -destination 'generic/platform=iOS' \
             -archivePath build/TaroMeshIOS.xcarchive \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}"
+            CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}"
       - name: Export App Store IPA (cloud signing)
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
