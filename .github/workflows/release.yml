@@ -565,76 +565,26 @@ jobs:
           </dict>
           </plist>
           EOF
-      - name: Revoke stale iOS Development certificates (free slots for cloud signing)
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
-        continue-on-error: true
+      - name: Archive (unsigned; signing deferred to export)
         run: |
-          set -uo pipefail
-          pip3 install --quiet --user --break-system-packages pyjwt cryptography || true
-          for attempt in 1 2 3 4 5; do
-            python3 - <<'PY' && break
-
-          import json, time, urllib.request
-          import jwt
-          from cryptography.hazmat.primitives.serialization import load_pem_private_key
-          import os
-          key_id = os.environ["ASC_KEY_ID"]
-          issuer = os.environ["ASC_ISSUER_ID"]
-          p8 = os.environ["ASC_PRIVATE_KEY"].encode()
-          private_key = load_pem_private_key(p8, password=None)
-          payload = {"iss": issuer, "iat": int(time.time()), "exp": int(time.time()) + 1200, "aud": "appstoreconnect-v1"}
-          token = jwt.encode(payload, private_key, algorithm="ES256", headers={"kid": key_id})
-          h = {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
-          def api(url, data=None, method=None):
-              req = urllib.request.Request(url, headers=h,
-                  data=json.dumps(data).encode() if data else None,
-                  method=method or ("GET" if data is None else "POST"))
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  b = r.read()
-                  return json.loads(b) if b else {}
-          certs = api("https://api.apple.com/v1/certificates?filter%5BcertificateType%5D=IOS_DEVELOPMENT")
-          print("existing iOS Development certs:", len(certs.get("data", [])))
-          for c in certs.get("data", []):
-              print("revoking", c["id"], c["attributes"]["name"])
-              api(f"https://api.apple.com/v1/certificates/{c['id']}", method="DELETE")
-          print("slots freed")
-          PY
-            echo "attempt $attempt done"
-            sleep 10
-          done
-      - name: Archive
-        env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
-        run: |
-          if [ -n "$ASC_PRIVATE_KEY" ]; then
-            mkdir -p "$HOME/private_keys"
-            printf '%s' "$ASC_PRIVATE_KEY" > "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
-            export API_KEY_ARGS="-authenticationKeyPath $HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8 -authenticationKeyID ${ASC_KEY_ID} -authenticationKeyIssuerID ${ASC_ISSUER_ID}"
-          else
-            export API_KEY_ARGS=""
-          fi
+          # 不在 Archive 阶段创建 Development 证书（账号 2 张上限已满）。
+          # 未签名归档 + export 阶段云签名：xcodebuild -exportArchive 会用
+          # API Key 创建/使用 Apple Distribution 证书与 Store profile 重签。
           xcodebuild archive \
             -project ios/xcode-ios/TaroMeshIOS.xcodeproj -scheme TaroMeshIOS \
             -configuration Release -destination 'generic/platform=iOS' \
             -archivePath build/TaroMeshIOS.xcarchive \
-            -allowProvisioningUpdates $API_KEY_ARGS \
-            CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}"
-      - name: Export App Store IPA
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}"
+      - name: Export App Store IPA (cloud signing)
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
         run: |
-          if [ -n "$ASC_PRIVATE_KEY" ]; then
-            export API_KEY_ARGS="-authenticationKeyPath $HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8 -authenticationKeyID ${ASC_KEY_ID} -authenticationKeyIssuerID ${ASC_ISSUER_ID}"
-          else
-            export API_KEY_ARGS=""
-          fi
+          mkdir -p "$HOME/private_keys"
+          printf '%s' "$ASC_PRIVATE_KEY" > "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          export API_KEY_ARGS="-authenticationKeyPath $HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8 -authenticationKeyID ${ASC_KEY_ID} -authenticationKeyIssuerID ${ASC_ISSUER_ID}"
           xcodebuild -exportArchive \
             -archivePath build/TaroMeshIOS.xcarchive \
             -exportOptionsPlist /tmp/exportOptions-appstore.plist \
