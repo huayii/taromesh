@@ -9,7 +9,11 @@ on:
       tag:
         description: "Existing release tag (e.g. v0.1.1)"
         required: true
-        default: "v0.1.1"
+        default: "v0.1.2"
+      upload_asc:
+        description: "iOS 构建后上传 App Store Connect（TestFlight）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -395,8 +399,97 @@ jobs:
           path: release/taromesh-openwrt-${{ matrix.ipk_arch }}-*.ipk
           if-no-files-found: warn
 
+  ios:
+    needs: meta
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Xcode 26.6
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Build iOS static lib (arm64 device)
+        run: |
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          PLATFORM_NAME=iphoneos CURRENT_ARCH=arm64 CONFIGURATION=Release \
+            bash scripts/build-ios-lib.sh
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          (cd ios/xcode-ios && xcodegen generate)
+      - name: Prepare export options
+        run: |
+          cat > /tmp/exportOptions-appstore.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>method</key><string>app-store-connect</string>
+              <key>signingStyle</key><string>automatic</string>
+              <key>teamID</key><string>${{ secrets.APPLE_TEAM_ID }}</string>
+              <key>uploadSymbols</key><true/>
+              <key>destination</key><string>export</string>
+          </dict>
+          </plist>
+          EOF
+      - name: Archive
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          if [ -n "$ASC_PRIVATE_KEY" ]; then
+            mkdir -p "$HOME/private_keys"
+            printf '%s' "$ASC_PRIVATE_KEY" > "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+            export API_KEY_ARGS="-authenticationKeyPath $HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8 -authenticationKeyID ${ASC_KEY_ID} -authenticationKeyIssuerID ${ASC_ISSUER_ID}"
+          else
+            export API_KEY_ARGS=""
+          fi
+          xcodebuild archive \
+            -project ios/xcode-ios/TaroMeshIOS.xcodeproj -scheme TaroMeshIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath build/TaroMeshIOS.xcarchive \
+            -allowProvisioningUpdates $API_KEY_ARGS \
+            CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM="${{ secrets.APPLE_TEAM_ID }}"
+      - name: Export App Store IPA
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          if [ -n "$ASC_PRIVATE_KEY" ]; then
+            export API_KEY_ARGS="-authenticationKeyPath $HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8 -authenticationKeyID ${ASC_KEY_ID} -authenticationKeyIssuerID ${ASC_ISSUER_ID}"
+          else
+            export API_KEY_ARGS=""
+          fi
+          xcodebuild -exportArchive \
+            -archivePath build/TaroMeshIOS.xcarchive \
+            -exportOptionsPlist /tmp/exportOptions-appstore.plist \
+            -exportPath build/export \
+            -allowProvisioningUpdates $API_KEY_ARGS
+          ls -lh build/export
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ios-ipa
+          path: build/export/*.ipa
+          if-no-files-found: error
+      - name: Upload to App Store Connect (TestFlight)
+        if: ${{ inputs.upload_asc == true }}
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          IPA=$(find build/export -name '*.ipa' | head -1)
+          xcrun altool --upload-app -f "$IPA" -t ios \
+            --apiKey "${ASC_KEY_ID}" --apiIssuer "${ASC_ISSUER_ID}"
+
   release:
-    needs: [meta, windows, linux, macos, android, openwrt]
+    needs: [meta, windows, linux, macos, android, openwrt, ios]
     if: always()
     runs-on: ubuntu-latest
     steps:
