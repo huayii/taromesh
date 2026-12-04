@@ -275,6 +275,11 @@ jobs:
           export TAROMESH_NE_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshNE.provisionprofile"
           export TAROMESH_APP_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"
           export TAROMESH_SIGNAL_URL="${{ secrets.MACOS_SIGNAL_URL || 'wss://ws.nindeli.com:8081/ws' }}"
+          # package.macos.sh 默认按 ~/taromesh-macos 布局找产物；CI 里仓库就
+          # 在当前目录，显式指向它，产物也输出到仓库可见的位置。
+          export TAROMESH_SRC="$PWD"
+          export TAROMESH_DIST="$PWD/dist-macos"
+          export TAROMESH_DMG=1
           if [ -n "$TAROMESH_SIGN_IDENTITY" ]; then
             # 公证：用 App 专用密码（secret）现场创建 notarytool keychain profile
             if [ -n "$NOTARY_APP_PASSWORD" ]; then
@@ -299,12 +304,12 @@ jobs:
               hdiutil create -volname "TaroMesh $ver" -srcfolder dmg-root -ov -format UDZO "$out/taromesh-macos-$ver.dmg"
             fi
           fi
-          # 收集产物：package.macos.sh 的输出在 ~/taromesh-dist/
-          if [ -d "$HOME/taromesh-dist" ]; then
-            for d in "$HOME"/taromesh-dist/TaroMesh-*.dmg; do
+          # 收集产物：package.macos.sh 输出到 TAROMESH_DIST（dist-macos/）
+          if [ -d dist-macos ]; then
+            for d in dist-macos/TaroMesh-*.dmg; do
               [ -f "$d" ] && cp "$d" "$out/taromesh-macos-$ver.dmg"
             done
-            for z in "$HOME"/taromesh-dist/TaroMesh-*.zip; do
+            for z in dist-macos/TaroMesh-*.zip; do
               [ -f "$z" ] && cp "$z" "$out/taromesh-macos-$ver.zip"
             done
           fi
