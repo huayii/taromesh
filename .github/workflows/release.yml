@@ -220,45 +220,101 @@ jobs:
           cargo build --release -p service --bins
           cargo build --release -p rdp --features host --bin taromesh-input
           cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
+      - name: Restore Developer ID certificate (secrets)
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          MACOS_NE_PROFILE: ${{ secrets.MACOS_NE_PROFILE }}
+          MACOS_APP_PROFILE: ${{ secrets.MACOS_APP_PROFILE }}
+          MACOS_NOTARY_PROFILE: ${{ secrets.MACOS_NOTARY_PROFILE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/taromesh-profiles" "$HOME/private_keys"
+          if [ -n "$MACOS_NE_PROFILE" ]; then
+            echo "$MACOS_NE_PROFILE" | base64 -d > "$HOME/taromesh-profiles/TaroMeshNE.provisionprofile"
+          fi
+          if [ -n "$MACOS_APP_PROFILE" ]; then
+            echo "$MACOS_APP_PROFILE" | base64 -d > "$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"
+          fi
+          if [ -n "$MACOS_CERT_P12" ]; then
+            echo "$MACOS_CERT_P12" | base64 -d > "$HOME/cert.p12"
+            security create-keychain -p "$MACOS_KEYCHAIN_PASSWORD" build.keychain || true
+            security default-keychain -s build.keychain || true
+            security unlock-keychain -p "$MACOS_KEYCHAIN_PASSWORD" build.keychain
+            security import "$HOME/cert.p12" -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$MACOS_KEYCHAIN_PASSWORD" build.keychain
+            security list-keychain -d user -s build.keychain login.keychain
+            rm -f "$HOME/cert.p12"
+            echo "Developer ID certificate imported"
+          else
+            echo "no certificate secret; package.macos.sh will ad-hoc sign"
+          fi
       - name: Build app bundle (unsigned, best effort)
         continue-on-error: true
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: pnpm --dir client-gui tauri build --bundles app
-      - name: Package (dmg)
+      - name: Package (signed dmg via package.macos.sh)
+        env:
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_APP_PASSWORD: ${{ secrets.NOTARY_APP_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
           ver="${{ needs.meta.outputs.version }}"
           out="release"; mkdir -p "$out"
-          stage="$(mktemp -d)"; mkdir -p "$stage"
-          for b in client clientd client-web web-server taromesh-updater taromesh-tray \
-                   service-installer ipc-probe rdp-probe taromesh-input; do
-            [ -f "target/release/$b" ] && cp "target/release/$b" "$stage/"
-          done
-          [ -f client-gui/src-tauri/target/release/client-gui ] && \
-            cp client-gui/src-tauri/target/release/client-gui "$stage/"
-          cp README.md LICENSE.md config.example.ini config.secure.example.ini "$stage/" 2>/dev/null || true
-          mkdir -p "$stage/certs"; cp certs/dev-ca.crt "$stage/certs/"
-          app="$(find client-gui/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
-          if [ -n "$app" ]; then
-            # dmg 安装包：把 .app 放进挂载目录再转 dmg（参考 scripts/package.macos.sh）。
-            mkdir -p "dmg-root/Applications"
-            cp -R "$app" "dmg-root/TaroMesh.app"
-            cp README.md "dmg-root/README.txt" 2>/dev/null || true
-            hdiutil create -volname "TaroMesh $ver" \
-              -srcfolder dmg-root -ov -format UDZO \
-              "$out/taromesh-macos-$ver.dmg"
-            # zip 兜底（命令行直装目录版）
-            ditto -c -k --keepParent "$app" "$out/taromesh-macos-aarch64-$ver.zip"
-          else
-            zip -qry "$out/taromesh-macos-aarch64-$ver.zip" "$stage"
+          # package.macos.sh 会重新生成 Xcode 工程、编译 NE、签名（有证书时
+          # Developer ID + hardened runtime）、嵌入 profiles、打包 dmg 并公证
+          #（有 NOTARY_PROFILE 时）。没有证书 secrets 时用 ad-hoc 冒烟。
+          export TAROMESH_SIGN_IDENTITY="$(security find-identity -v -p codesigning build.keychain 2>/dev/null | grep 'Developer ID Application' | head -1 | sed 's/.*"\(.*\)"/\1/' || true)"
+          if [ -z "$TAROMESH_SIGN_IDENTITY" ] && security find-identity -v -p codesigning 2>/dev/null | grep -q 'Developer ID Application'; then
+            export TAROMESH_SIGN_IDENTITY="$(security find-identity -v -p codesigning | grep 'Developer ID Application' | head -1 | sed 's/.*"\(.*\)"/\1/')"
           fi
+          export TAROMESH_TEAM_ID="${{ secrets.APPLE_TEAM_ID }}"
+          export TAROMESH_NE_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshNE.provisionprofile"
+          export TAROMESH_APP_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"
+          export TAROMESH_SIGNAL_URL="${{ secrets.MACOS_SIGNAL_URL || 'wss://ws.nindeli.com:8081/ws' }}"
+          if [ -n "$TAROMESH_SIGN_IDENTITY" ]; then
+            # 公证：用 App 专用密码（secret）现场创建 notarytool keychain profile
+            if [ -n "$NOTARY_APP_PASSWORD" ]; then
+              xcrun notarytool store-credentials taromesh-notary \
+                --apple-id "$NOTARY_APPLE_ID" --team-id "$TAROMESH_TEAM_ID" \
+                --password "$NOTARY_APP_PASSWORD" \
+                --keychain build.keychain 2>/dev/null || \
+              xcrun notarytool store-credentials taromesh-notary \
+                --apple-id "$NOTARY_APPLE_ID" --team-id "$TAROMESH_TEAM_ID" \
+                --password "$NOTARY_APP_PASSWORD"
+              export TAROMESH_NOTARY_PROFILE=taromesh-notary
+            fi
+            bash scripts/package.macos.sh
+          else
+            echo "== 无 Developer ID 证书：退化为 ad-hoc 签名冒烟打包 =="
+            TAROMESH_ALLOW_ADHOC=1 TAROMESH_SKIP_GUI_BUILD=1 bash scripts/package.macos.sh || true
+            # 兜底：沿用未签名 Tauri app 出包，保证 job 有产物
+            app="$(find client-gui/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
+            if [ -n "$app" ]; then
+              mkdir -p dmg-root/Applications
+              cp -R "$app" "dmg-root/TaroMesh.app"
+              hdiutil create -volname "TaroMesh $ver" -srcfolder dmg-root -ov -format UDZO "$out/taromesh-macos-$ver.dmg"
+            fi
+          fi
+          # 收集产物：package.macos.sh 的输出在 ~/taromesh-dist/
+          if [ -d "$HOME/taromesh-dist" ]; then
+            for d in "$HOME"/taromesh-dist/TaroMesh-*.dmg; do
+              [ -f "$d" ] && cp "$d" "$out/taromesh-macos-$ver.dmg"
+            done
+            for z in "$HOME"/taromesh-dist/TaroMesh-*.zip; do
+              [ -f "$z" ] && cp "$z" "$out/taromesh-macos-$ver.zip"
+            done
+          fi
+          ls -lh "$out"
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-aarch64
           path: |
             release/taromesh-macos-*.dmg
+            release/taromesh-macos-*.zip
             release/taromesh-macos-aarch64-*.zip
           if-no-files-found: error
 
@@ -293,10 +349,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo-ndk
         run: cargo install cargo-ndk --locked
-      - name: Build APK (debug signing, no keystore in CI)
+      - name: Restore release keystore (secrets)
+        env:
+          ANDROID_KEYSTORE_PROPERTIES: ${{ secrets.ANDROID_KEYSTORE_PROPERTIES }}
+          ANDROID_KEYSTORE_JKS: ${{ secrets.ANDROID_KEYSTORE_JKS }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_KEYSTORE_PROPERTIES" ] && [ -n "$ANDROID_KEYSTORE_JKS" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_PROPERTIES" > android/keystore.properties
+            mkdir -p android/keystore
+            echo "$ANDROID_KEYSTORE_JKS" | base64 -d > android/keystore/taromesh-release.jks
+            chmod 600 android/keystore.properties android/keystore/taromesh-release.jks
+            echo "keystore restored"
+          else
+            echo "keystore secrets not set; falling back to debug APK"
+          fi
+      - name: Build APK (release signing when keystore present)
         run: |
           chmod +x android/gradlew
-          bash scripts/build.android.sh --debug --skip-tests
+          if [ -f android/keystore.properties ]; then
+            bash scripts/build.android.sh --release --skip-tests
+          else
+            bash scripts/build.android.sh --debug --skip-tests
+          fi
       - name: Package
         shell: bash
         run: |
@@ -305,11 +380,12 @@ jobs:
           mkdir -p release
           apk="$(find artifacts/android -name '*.apk' -type f | sort | tail -1)"
           [ -n "$apk" ] || { echo "no APK produced"; exit 1; }
-          cp "$apk" "release/taromesh-android-debug-universal-$ver.apk"
+          mode="debug"; [ -f android/keystore.properties ] && mode="release"
+          cp "$apk" "release/taromesh-android-$mode-universal-$ver.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: release-android
-          path: release/taromesh-android-universal-*.apk
+          path: release/taromesh-android-*-universal-*.apk
           if-no-files-found: warn
 
   openwrt:
