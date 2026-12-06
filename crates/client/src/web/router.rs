@@ -923,6 +923,14 @@ pub async fn wifi_set(input: WifiInput) -> Result<Value, String> {
     }
     uci_commit("wireless").await?;
     let _ = run("wifi", &["reload"], Duration::from_secs(30)).await;
+    // 中继凭据立即落备份：设备可能在下次开机前就被刷机/断电，而开机备份服务
+    // 来不及跑。失败只记录（不影响本次保存结果）。
+    // 先 ensure 再 save：ensure 负责把出口接口并进防火墙 zone（否则 LAN 客户端
+    // 没有 NAT 出不去），save 才会把补齐后的完整定义写进备份。
+    if mode != "ap" {
+        let _ = run("taromesh-sta-backup", &["ensure"], CMD_TIMEOUT).await;
+    }
+    let _ = run("taromesh-sta-backup", &["save"], CMD_TIMEOUT).await;
     Ok(json!({ "ok": true, "radio": radio, "section": section }))
 }
 
@@ -1504,12 +1512,25 @@ fn split_cwd(raw: &str, fallback: &str) -> (String, String) {
 }
 
 /// 执行一条 shell 命令，返回合并后的输出、退出码、是否被截断。
+///
+/// 工作目录**用 cd 在脚本里切**，而不是 Command::current_dir()：
+/// 后者在 Linux 上走 posix_spawn_file_actions_addchdir_np，那是 musl 1.1.24
+/// 才有的扩展，OpenWrt 18.06（musl 1.1.19）没有，静态链接下会 undefined
+/// reference（minibox-v1 / zbt-we1526 实测）。改成脚本内 cd 后，老固件与
+/// 新固件走完全相同的路径，也不需要在 libc 侧做任何特判。
 async fn run_shell(script: &str, cwd: &str) -> Result<(String, Option<i32>, bool), String> {
     use tokio::io::AsyncReadExt;
 
+    // cwd 已由 resolve_cwd 校验为「绝对路径且存在」；这里仍做一次转义，
+    // 避免目录名里的单引号破坏脚本。
+    let script = format!(
+        "cd '{}' 2>/dev/null || cd /\n{}",
+        cwd.replace('\'', ""),
+        script
+    );
+
     let mut child = tokio::process::Command::new("sh")
-        .args(["-c", script])
-        .current_dir(cwd)
+        .args(["-c", &script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         // 标准错误在脚本里 `exec 2>&1` 合并到标准输出，只需读一个管道。

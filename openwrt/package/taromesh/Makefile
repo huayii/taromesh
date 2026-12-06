@@ -99,6 +99,12 @@ define Package/taromesh/install
 	fi
 	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/taromesh $(1)/etc/rc.d
 	$(INSTALL_BIN) $(CURDIR)/files/taromesh.init $(1)/etc/init.d/taromesh
+	# 中继（STA）凭据备份：helper + 每次开机的备份服务。
+	# 密码只落在 /etc/taromesh/sta-backup（0600），不写日志、不回显。
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) $(CURDIR)/files/taromesh-sta-backup $(1)/usr/sbin/taromesh-sta-backup
+	$(INSTALL_BIN) $(CURDIR)/files/taromesh-sta-backup.init $(1)/etc/init.d/taromesh-sta-backup
+	ln -sf ../init.d/taromesh-sta-backup $(1)/etc/rc.d/S96taromesh-sta-backup
 	# 自动更新脚本（查询/下载/校验/opkg 安装），独立于数据面。
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(CURDIR)/files/taromesh-update.sh $(1)/usr/sbin/taromesh-update

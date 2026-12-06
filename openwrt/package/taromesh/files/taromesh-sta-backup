@@ -1,0 +1,358 @@
+#!/bin/sh
+# TaroMesh：中继（STA）凭据的备份、恢复与依赖补齐。
+#
+#   taromesh-sta-backup save       把当前 STA 段及其出口接口导出到 /etc/taromesh/sta-backup
+#   taromesh-sta-backup restore    从备份恢复（仅在没有可用中继时），并补齐依赖
+#   taromesh-sta-backup ensure     不改备份，只补齐「中继已存在但依赖缺失」的部分
+#   taromesh-sta-backup status     打印备份内容、当前 STA 段与依赖状态
+#
+# 为什么需要：
+#   现场大量设备是「中继」用法（上游 SSID + 密码）。这些凭据只在
+#   /etc/config/wireless 里，一旦 sysupgrade -n（不保留配置）就丢，要人工重配。
+#
+# 为什么还要管 network（实测缺陷 4）：
+#   STA 段的 network=wwan 只是「引用」，接口定义在 /etc/config/network。
+#   -n 刷机后只恢复 STA 段、network.wwan 不存在，netifd 报 NO_DEVICE：
+#   wlan0 关联上了上游却拿不到地址、没有默认路由，中继等于没通。
+#   所以 save 时把被引用接口的定义一起写进备份，restore 时补建；
+#   备份里没有（老格式）或用户手工删掉时，ensure 也会补建。
+#   另外接口不被任何 firewall zone 覆盖时，LAN 客户端没有 NAT 出不去，
+#   ensure 会把它并进 wan 区。
+#
+# 触发点（四个，缺一不可）：
+#   1. /etc/init.d/taromesh-sta-backup 每次开机 save 一次
+#      —— 覆盖「用户在 LuCI / 命令行改完无线后重启」的情况；
+#   2. Web 的 WiFi 设置接口（wifi_set）保存成功后立即 ensure + save
+#      —— 覆盖「刚配好就断电/刷机」的情况；
+#   3. /etc/uci-defaults/95-taromesh-rom 首启 restore
+#      —— 新刷的固件把上次的凭据连同依赖一起捡回来；
+#   4. init 与 Web 都会跑的 ensure
+#      —— 老备份、或用户手工删了 network.wwan 时把依赖补回来。
+#   备份文件路径写进 /lib/upgrade/keep.d/taromesh，才会进 sysupgrade 的备份包。
+#
+# 备份文件格式（0600，uci batch 兼容）：先是 wireless 语句，之后每个出口接口
+# 以 "# NET <接口名>" 起一段 network 语句。老版本备份没有 NET 段，restore 照常处理。
+#
+# 注意：**不要**加 "set -u"（/lib/functions.sh 里有未定义变量）。
+
+STA_BACKUP="/etc/taromesh/sta-backup"
+STA_SECTION="taromesh_sta"
+DEFAULT_IFACE="wwan"
+# 备份/补建接口时搬运的标量选项（列表型 dns 单独用 add_list 处理）。
+IFACE_KEYS="proto ipaddr netmask gateway hostname macaddr mtu metric"
+
+uci_get_quiet() { uci -q get "$1" 2>/dev/null; }
+
+uci_has() { uci -q get "$1" >/dev/null 2>&1; }
+
+# 列出所有 sta 模式的 wifi-iface 节名。
+sta_sections() {
+	uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface/\1/p' |
+		while read -r section; do
+			[ "$(uci_get_quiet "wireless.${section}.mode")" = "sta" ] && echo "$section"
+		done
+}
+
+# 列出所有 firewall zone 节名。
+zone_sections() {
+	uci -q show firewall 2>/dev/null | sed -n 's/^firewall\.\([^.=]*\)=zone$/\1/p'
+}
+
+# 按 zone 的 name 找节名。
+find_zone_section() {
+	local section
+	for section in $(zone_sections); do
+		if [ "$(uci_get_quiet "firewall.${section}.name")" = "$1" ]; then
+			echo "$section"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# 接口是否已落在某个 zone 的 network 列表里。
+iface_in_zone() {
+	local iface="$1" section
+	for section in $(zone_sections); do
+		if uci_get_quiet "firewall.${section}.network" | tr ' ' '\n' | grep -qx "$iface"; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# 是否有「可用」的中继：sta 且有 ssid。
+have_usable_sta() {
+	local section
+	for section in $(sta_sections); do
+		[ -n "$(uci_get_quiet "wireless.${section}.ssid")" ] && return 0
+	done
+	return 1
+}
+
+# 把接口定义写成 uci batch 的 set/add_list 语句（只搬标量 + dns 列表）。
+dump_iface() { # $1 = 接口名
+	local iface="$1" key value dns
+	echo "set network.${iface}=interface"
+	for key in $IFACE_KEYS; do
+		value="$(uci_get_quiet "network.${iface}.${key}")"
+		[ -n "$value" ] && echo "set network.${iface}.${key}=$value"
+	done
+	dns="$(uci_get_quiet "network.${iface}.dns")"
+	for value in $dns; do
+		echo "add_list network.${iface}.dns=$value"
+	done
+	return 0
+}
+
+# 取备份里某个接口那一段语句。
+net_block() { # $1=文件  $2=接口名
+	awk -v name="$2" '
+		$0 == "# NET " name { on = 1; next }
+		/^# NET / { on = 0 }
+		on && $0 !~ /^[[:space:]]*$/ { print }
+	' "$1"
+}
+
+# 取备份里 wireless 那一段语句。
+wireless_block() { # $1=文件
+	awk '
+		/^# NET / { exit }
+		/^[[:space:]]*$/ { next }
+		/^#/ { next }
+		{ print }
+	' "$1"
+}
+
+do_save() {
+	local section key value tmp iface seen=""
+
+	tmp="${STA_BACKUP}.new"
+	: > "$tmp" || return 1
+
+	for section in $(sta_sections); do
+		[ -n "$(uci_get_quiet "wireless.${section}.ssid")" ] || continue
+		{
+			echo "delete wireless.${STA_SECTION}"
+			echo "set wireless.${STA_SECTION}=wifi-iface"
+			echo "set wireless.${STA_SECTION}.mode=sta"
+			for key in device network ssid encryption key ieee80211w; do
+				value="$(uci_get_quiet "wireless.${section}.${key}")"
+				[ -n "$value" ] && echo "set wireless.${STA_SECTION}.${key}=$value"
+			done
+		} >> "$tmp"
+	done
+
+	if grep -q "wireless.${STA_SECTION}=" "$tmp"; then
+		# 出口接口（network=<名字>）只是引用，定义在 /etc/config/network 里；
+		# 不一起备份的话，-n 刷机后会得到「有 STA 段、没有接口」的半残状态。
+		for iface in $(sed -n "s/^set wireless\.${STA_SECTION}\.network=//p" "$tmp"); do
+			case " $seen " in *" $iface "*) continue ;; esac
+			seen="$seen $iface"
+			uci_has "network.$iface" || continue
+			{
+				echo "# NET $iface"
+				dump_iface "$iface"
+			} >> "$tmp"
+		done
+		mkdir -p "$(dirname "$STA_BACKUP")"
+		mv "$tmp" "$STA_BACKUP"
+		chmod 0600 "$STA_BACKUP"
+		logger -t taromesh "已备份中继配置到 ${STA_BACKUP}"
+		return 0
+	fi
+
+	rm -f "$tmp"
+	# 没有中继：删掉可能过期的备份，避免下次刷机恢复出用户已经不要的配置。
+	if [ -f "$STA_BACKUP" ]; then
+		rm -f "$STA_BACKUP"
+		logger -t taromesh "当前没有中继配置，已清除 ${STA_BACKUP}"
+	fi
+	return 0
+}
+
+# 网络服务已经起来了么？
+# 首启 uci-defaults 在 /etc/init.d/boot（START=10）里跑，早于 network(20)：
+# 那时主动 reload 没有意义，还可能和随后的 network 启动抢时序。
+# 判据是 netifd 已经加载了 lan 接口——它只在 network 服务跑过之后才成立。
+system_up() {
+	ubus -S list >/dev/null 2>&1 || return 1
+	ubus call network.interface.lan status >/dev/null 2>&1
+}
+
+apply_runtime() { # $1=network 有改动  $2=firewall 有改动
+	system_up || return 0
+	[ "$1" = "1" ] && { ubus call network reload >/dev/null 2>&1 || /etc/init.d/network reload >/dev/null 2>&1; }
+	[ "$2" = "1" ] && /etc/init.d/firewall reload >/dev/null 2>&1
+	return 0
+}
+
+# 让中继的出口接口真正可用：接口定义存在、有 proto、落在某个 zone 里。
+# $1 = 1 表示调用方已经改过 network（例如 restore 刚补建了接口），
+#      此时即使本函数认为「无需改动」也要 reload，否则 netifd 不认识新接口。
+do_ensure() {
+	local section iface changed_net="${1:-0}" changed_fw=0 wan_section=""
+
+	for section in $(sta_sections); do
+		[ -n "$(uci_get_quiet "wireless.${section}.ssid")" ] || continue
+		iface="$(uci_get_quiet "wireless.${section}.network")"
+		if [ -z "$iface" ]; then
+			iface="$DEFAULT_IFACE"
+			uci -q set "wireless.${section}.network=$iface"
+			uci -q commit wireless
+			logger -t taromesh "中继段 ${section} 没指定出口接口，已补为 ${iface}"
+		fi
+
+		if ! uci_has "network.$iface"; then
+			uci -q set "network.$iface=interface"
+			uci -q set "network.$iface.proto=dhcp"
+			uci -q commit network
+			changed_net=1
+			logger -t taromesh "已补建中继出口接口 network.${iface}（proto=dhcp）"
+		elif [ -z "$(uci_get_quiet "network.$iface.proto")" ]; then
+			uci -q set "network.$iface.proto=dhcp"
+			uci -q commit network
+			changed_net=1
+			logger -t taromesh "接口 network.${iface} 没有 proto，已补为 dhcp"
+		fi
+
+		[ -f /etc/config/firewall ] || continue
+		iface_in_zone "$iface" && continue
+		wan_section="$(find_zone_section wan)"
+		if [ -n "$wan_section" ]; then
+			uci -q add_list "firewall.${wan_section}.network=$iface"
+			logger -t taromesh "已把 ${iface} 并入防火墙 wan 区（LAN 客户端可经中继上网）"
+		else
+			# 没有 wan 区（非标准固件）：自建一个带 masq 的出口区。
+			uci -q set "firewall.taromesh_wan=zone"
+			uci -q set "firewall.taromesh_wan.name=taromesh_wan"
+			uci -q set "firewall.taromesh_wan.input=REJECT"
+			uci -q set "firewall.taromesh_wan.output=ACCEPT"
+			uci -q set "firewall.taromesh_wan.forward=REJECT"
+			uci -q set "firewall.taromesh_wan.masq=1"
+			uci -q set "firewall.taromesh_wan.mtu_fix=1"
+			uci -q add_list "firewall.taromesh_wan.network=$iface"
+			if [ -n "$(find_zone_section lan)" ]; then
+				uci -q set "firewall.taromesh_fwd_wan=forwarding"
+				uci -q set "firewall.taromesh_fwd_wan.src=lan"
+				uci -q set "firewall.taromesh_fwd_wan.dest=taromesh_wan"
+			fi
+			logger -t taromesh "没有 wan 区，已自建 taromesh_wan 出口区"
+		fi
+		uci -q commit firewall
+		changed_fw=1
+	done
+
+	apply_runtime "${changed_net}" "${changed_fw}"
+	return 0
+}
+
+do_restore() {
+	local name netfile wirefile restored=0 ssid other section iface
+
+	if have_usable_sta; then
+		logger -t taromesh "中继配置已存在，只补齐依赖的接口"
+		do_ensure
+		return 0
+	fi
+	[ -s "$STA_BACKUP" ] || { logger -t taromesh "没有可用的中继备份"; do_ensure; return 0; }
+
+	netfile="${STA_BACKUP}.net"
+	wirefile="${STA_BACKUP}.wifi"
+
+	# 1) 出口接口：只补缺失的，绝不覆盖设备上已有的同名接口。
+	for name in $(sed -n 's/^# NET \(.*\)$/\1/p' "$STA_BACKUP"); do
+		if uci_has "network.$name"; then
+			logger -t taromesh "接口 network.$name 已存在，保留现有配置"
+			continue
+		fi
+		net_block "$STA_BACKUP" "$name" > "$netfile"
+		if [ -s "$netfile" ] && uci -q batch < "$netfile"; then
+			logger -t taromesh "已从备份补建接口 network.$name"
+			restored=1
+		else
+			logger -t taromesh "补建接口 network.$name 失败，稍后按默认值补"
+		fi
+	done
+	[ "$restored" = "1" ] && uci -q commit network
+
+	# 2) 中继段本身。
+	wireless_block "$STA_BACKUP" > "$wirefile"
+	if [ -s "$wirefile" ] && ! uci -q batch < "$wirefile"; then
+		logger -t taromesh "恢复 $STA_BACKUP 失败，保留当前配置"
+		rm -f "$netfile" "$wirefile"
+		return 0
+	fi
+	uci -q commit wireless
+
+	# 恢复后清掉同 SSID 的其它 sta 段，避免设备上出现两个中继（互相抢连接）。
+	ssid="$(uci_get_quiet "wireless.${STA_SECTION}.ssid")"
+	if [ -n "$ssid" ]; then
+		for other in $(sta_sections); do
+			[ "$other" = "$STA_SECTION" ] && continue
+			[ "$(uci_get_quiet "wireless.${other}.ssid")" = "$ssid" ] || continue
+			uci -q delete "wireless.$other"
+			logger -t taromesh "已移除重复的中继段 $other"
+		done
+		uci -q commit wireless
+	fi
+
+	rm -f "$netfile" "$wirefile"
+	logger -t taromesh "已从 $STA_BACKUP 恢复中继配置（SSID=$ssid）"
+
+	# 3) 依赖必须有：接口定义 + 防火墙区域（老备份没有 NET 段时靠这一步补）。
+	# 传 restored：刚补建过接口时即使 ensure 判定「无需改动」，也要 reload 一次，
+	# 否则 netifd 手里没有这个接口，中继照样拿不到地址（实测缺陷 4 的另一半）。
+	do_ensure "$restored"
+	return 0
+}
+
+do_status() {
+	local section key found=0 iface
+
+	echo "== 备份文件 =="
+	if [ -f "$STA_BACKUP" ]; then
+		ls -l "$STA_BACKUP" | sed 's/^/  /'
+		sed 's/^/    /' "$STA_BACKUP" | sed 's/\(key=\).*/\1***/'
+	else
+		echo "  （不存在）"
+	fi
+	echo ""
+	echo "== 当前 STA 段 =="
+	for section in $(sta_sections); do
+		found=1
+		echo "  wireless.${section}:"
+		for key in device network ssid encryption; do
+			echo "    ${key}=$(uci_get_quiet "wireless.${section}.${key}")"
+		done
+		if [ -n "$(uci_get_quiet "wireless.${section}.key")" ]; then
+			echo "    key=***"
+		else
+			echo "    key=（空）"
+		fi
+		iface="$(uci_get_quiet "wireless.${section}.network")"
+		[ -n "$iface" ] || continue
+		if uci_has "network.$iface"; then
+			echo "    接口 network.$iface: proto=$(uci_get_quiet "network.$iface.proto")"
+		else
+			echo "    接口 network.$iface: 缺失（中继拿不到地址）"
+		fi
+		if [ -f /etc/config/firewall ]; then
+			if iface_in_zone "$iface"; then
+				echo "    防火墙区域: 已覆盖"
+			else
+				echo "    防火墙区域: 未覆盖（LAN 客户端无法经中继上网）"
+			fi
+		fi
+	done
+	[ "$found" = "0" ] && echo "  （没有 sta 段）"
+	return 0
+}
+
+case "${1:-status}" in
+	save) do_save ;;
+	restore) do_restore ;;
+	ensure) do_ensure ;;
+	status) do_status ;;
+	*) echo "用法：$0 [save|restore|ensure|status]"; exit 2 ;;
+esac

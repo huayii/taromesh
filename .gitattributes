@@ -35,6 +35,16 @@
 # readme.txt 是给 Windows 用户直接双击打开的，CRLF + 记事本更友好
 *.txt  text eol=crlf
 
+# ---------------------------------------------------------------- OpenWrt 包
+# openwrt/package/taromesh/files/ 下的 init/config/lua 会原样装到设备
+# （Linux + busybox ash）上执行。Windows 检出时若变成 CRLF，
+# #!/bin/sh /etc/rc.common 会解析失败、rc.common 把 START=95\r 当成 95 以外的
+# 值，服务永远起不来。这里强制 LF。
+openwrt/package/taromesh/files/**  text eol=lf
+openwrt/mips/**                    text eol=lf
+openwrt-rom/**                     text eol=lf
+openwrt-rom/build-rom.sh           text eol=lf
+
 # ---------------------------------------------------------------- 证书
 # PEM 格式的证书是**文本**，必须按文本处理，不能标成 binary，
 # 否则行尾不规范化会让每次克隆都产生整文件差异。

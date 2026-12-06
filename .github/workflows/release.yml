@@ -276,7 +276,7 @@ jobs:
           export TAROMESH_TEAM_ID="${{ secrets.APPLE_TEAM_ID }}"
           export TAROMESH_NE_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshNE.provisionprofile"
           export TAROMESH_APP_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"
-          export TAROMESH_SIGNAL_URL="${{ secrets.MACOS_SIGNAL_URL || 'wss://ws.nindeli.com:8081/ws' }}"
+          export TAROMESH_SIGNAL_URL="${{ secrets.MACOS_SIGNAL_URL || 'wss://signal.example.com:8081/ws' }}"
           # package.macos.sh 默认按 ~/taromesh-macos 布局找产物；CI 里仓库就
           # 在当前目录，显式指向它，产物也输出到仓库可见的位置。
           export TAROMESH_SRC="$PWD"
@@ -533,7 +533,7 @@ jobs:
     timeout-minutes: 90
     env:
       # TestFlight 包内置信令地址：真实社区服务器（脱敏默认值仅在公开源码里）。
-      TAROMESH_SIGNAL_URL: ${{ secrets.IOS_SIGNAL_URL || 'wss://ws.nindeli.com:8081/ws' }}
+      TAROMESH_SIGNAL_URL: ${{ secrets.IOS_SIGNAL_URL || 'wss://signal.example.com:8081/ws' }}
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode 26.6

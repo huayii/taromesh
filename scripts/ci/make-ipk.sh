@@ -47,7 +47,7 @@ cat > "$CONTROL/control" <<CTL
 Package: taromesh
 Version: ${VERSION}-1
 Depends: kmod-tun, libpthread, ip-full
-Source: https://github.com/taromesh/taromesh
+Source: https://github.com/huayii/taromesh
 Section: net
 Priority: optional
 Maintainer: TaroMesh contributors

@@ -52,7 +52,12 @@ $excludePrefixes = @(
     "target/",
     "node_modules/",
     "certs/",
-    "private/"
+    "private/",
+    # 固件（ROM）适配层不开源：构建工具、验证脚本、各机型 overlay 与兼容层
+    # 只服务自研固件产线，不含可复用能力，且写死了构建机路径/账号。
+    # 应用本体的 OpenWrt 安装包（openwrt/package/taromesh/）仍照常发布。
+    "openwrt-rom/",
+    "openwrt/rom-compat/"
 )
 $excludeFiles = @(
     "AGENTS.md",
@@ -61,6 +66,7 @@ $excludeFiles = @(
     "scripts/linux-e2e-secure.sh",
     "scripts/macos-e2e.sh",
     "scripts/deploy.openwrt.sh",
+    "scripts/build.openwrt-rom.ps1",
     "scripts/relay-peer-ctl.sh",
     "scripts/migrate-reburn-to-nodedock.ps1",
     "scripts/migrate-reburn-to-nodedock.sh"
@@ -86,6 +92,23 @@ function Test-Excluded([string]$rel) {
 
 $gitFiles = & git -C $root ls-files --cached --others --exclude-standard
 if ($LASTEXITCODE -ne 0) { throw "git ls-files 失败" }
+
+# 被 .gitignore 忽略、但**必须**发布出去的文件。
+# 这些文件在开发仓库里忽略是对的（本地构建产物/机器相关配置），
+# 但它们是 App Store / 运行期必需的交付物，漏掉会让发布物缺件——
+# 尤其 iOS 隐私清单，缺了会导致上架被拒。
+# 之前靠人工 add -f 补，导出脚本一跑就把它们从发布树里抹掉。
+$forceInclude = @(
+    "ios/TaroMeshNEIOS/PrivacyInfo.xcprivacy"
+)
+foreach ($rel in $forceInclude) {
+    $src = Join-Path $root $rel
+    if (Test-Path -LiteralPath $src -PathType Leaf) {
+        $gitFiles += $rel
+    } else {
+        Write-Warning "强制包含的文件不存在：$rel"
+    }
+}
 
 $copied = 0
 foreach ($f in $gitFiles) {

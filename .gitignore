@@ -231,3 +231,6 @@ taromesh-web/out/
 taromesh-web/.vercel/
 taromesh-web/.env.local
 taromesh-web/.env.*.local
+
+# openwrt-rom 在构建机上产生的中间产物（本机不需要，构建机上才有）
+/openwrt-rom/out/

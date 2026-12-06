@@ -22,7 +22,22 @@ PKG_BUILD_PARALLEL:=1
 
 include $(INCLUDE_DIR)/package.mk
 
-TAROMESH_RUST_TARGET:=mipsel-unknown-linux-musl
+# Rust 目标三元组：默认按 OpenWrt 架构自动推导，可显式覆盖。
+#   mipsel（ramips mt7620/mt7621）→ mipsel-unknown-linux-musl
+#   mips  （ar71xx，大端）        → mips-unknown-linux-musl
+# 大端 ar71xx 设备（minibox-v1 / zbt-we1526）必须用 mips-，用 mipsel- 编出来的
+# 二进制在设备上执行不了（指令字节序相反）。
+# 注意：SDK 的 .config 里 CONFIG_ARCH 是**带引号**存的（CONFIG_ARCH="mips"），
+# 直接 ifeq ($(CONFIG_ARCH),mips) 永远不成立，会静默落到 mipsel 分支，
+# 编出来的小端二进制要到链接期才报 "endianness incompatible"（实测踩过，
+# 一次浪费 12 分钟编译）。必须用 rules.mk 的 qstrip 去掉引号再比。
+ifeq ($(origin TAROMESH_RUST_TARGET), undefined)
+  ifeq ($(call qstrip,$(CONFIG_ARCH)),mips)
+    TAROMESH_RUST_TARGET:=mips-unknown-linux-musl
+  else
+    TAROMESH_RUST_TARGET:=mipsel-unknown-linux-musl
+  endif
+endif
 TAROMESH_RUST_PROFILE:=release-openwrt
 # 默认带内嵌 Web 管理界面（extroot/USB 空间足够）。要纯守护进程可改回 openwrt。
 TAROMESH_FEATURES?=openwrt openwrt-web
@@ -62,14 +77,20 @@ define Build/Prepare
 	cd $(PKG_BUILD_DIR) && find crates -type f -exec touch {} + && touch Cargo.toml
 endef
 
+# 老 musl（OpenWrt 18.06 的 1.1.19）缺 std 需要的两个符号，
+# build-rom.sh 检测到缺失时会编译一个兼容层 .o，并通过这个变量把
+# "-C link-arg=<obj>" 传进来。19.07 及更新的目标该变量为空，行为不变。
+TAROMESH_EXTRA_RUSTFLAGS?=
+
 define Build/Compile
 	( set -e; \
 	  export PATH="$(HOME)/.cargo/bin:$(PATH)"; \
+	  [ -n "$(TAROMESH_EXTRA_RUSTFLAGS)" ] && export RUSTFLAGS="$(TAROMESH_EXTRA_RUSTFLAGS)"; \
 	  export CARGO_BUILD_TARGET=$(TAROMESH_RUST_TARGET); \
 	  export CARGO_TARGET_DIR=$(TAROMESH_CARGO_TARGET_DIR); \
-	  export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="$(TARGET_CC)"; \
-	  export CC_mipsel_unknown_linux_musl="$(TARGET_CC)"; \
-	  export AR_mipsel_unknown_linux_musl="$(TARGET_AR)"; \
+	  export CARGO_TARGET_$(subst -,_,$(subst .,_,$(shell echo $(TAROMESH_RUST_TARGET) | tr a-z A-Z)))_LINKER="$(TARGET_CC)"; \
+	  export CC_$(subst -,_,$(TAROMESH_RUST_TARGET))="$(TARGET_CC)"; \
+	  export AR_$(subst -,_,$(TAROMESH_RUST_TARGET))="$(TARGET_AR)"; \
 	  export STAGING_DIR="$(STAGING_DIR)"; \
 	  export CARGO_PROFILE_RELEASE_OPENWRT_OPT_LEVEL=z; \
 	  export CARGO_PROFILE_RELEASE_OPENWRT_LTO=fat; \
@@ -97,6 +118,12 @@ define Package/taromesh/install
 	fi
 	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/taromesh $(1)/etc/rc.d
 	$(INSTALL_BIN) $(CURDIR)/files/taromesh.init $(1)/etc/init.d/taromesh
+	# 中继（STA）凭据备份：helper + 每次开机的备份服务。
+	# 密码只落在 /etc/taromesh/sta-backup（0600），不写日志、不回显。
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) $(CURDIR)/files/taromesh-sta-backup $(1)/usr/sbin/taromesh-sta-backup
+	$(INSTALL_BIN) $(CURDIR)/files/taromesh-sta-backup.init $(1)/etc/init.d/taromesh-sta-backup
+	ln -sf ../init.d/taromesh-sta-backup $(1)/etc/rc.d/S96taromesh-sta-backup
 	$(INSTALL_CONF) $(CURDIR)/files/config.ini $(1)/etc/taromesh/config.ini
 	ln -sf ../init.d/taromesh $(1)/etc/rc.d/S95taromesh
 	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/controller

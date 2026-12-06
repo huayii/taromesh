@@ -197,9 +197,18 @@ fn openwrt_ensure_zone(iface: &str) -> bool {
             changed = true;
         }
     }
-    let devices = uci(&["-q", "get", "firewall.nodedock.device"]).unwrap_or_default();
+    // 旧版本把设备写到 `firewall.nodedock.device`（改名前的域名残留）。那个节
+    // 不是 zone，接口因此没落进任何区域，入向包被默认策略丢掉（刷机实测）。
+    // 删掉旧节，统一只维护 `firewall.taromesh.device`。
+    if uci(&["-q", "show", "firewall.nodedock"]).is_some() {
+        let _ = uci(&["delete", "firewall.nodedock"]);
+        changed = true;
+    }
+    // 设备必须挂到 **zone 自己** 的 device 列表上：区域建好但没有 list device，
+    // taromeshwg 仍不属于任何区域，fw3/fw4 会按默认 DROP 处理入向流量。
+    let devices = uci(&["-q", "get", "firewall.taromesh.device"]).unwrap_or_default();
     if !devices.split_whitespace().any(|device| device == iface) {
-        let _ = uci(&["add_list", &format!("firewall.nodedock.device={iface}")]);
+        let _ = uci(&["add_list", &format!("firewall.taromesh.device={iface}")]);
         changed = true;
     }
     // 与 LAN 互通的 forwarding：组网「允许网段」要靠本机转发。
