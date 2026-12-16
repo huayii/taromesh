@@ -102,6 +102,9 @@ turn-server = { path = "vendor/turn-server" }
 # apple_targets（含 iOS）下，而 libc 的 iOS 绑定没有这些符号。vendor 里
 # 已把这些项收窄到 macOS-only（见 vendor/nix/PATCH-iOS.md）。
 nix = { path = "vendor/nix" }
+# Windows ARM64：winapi 0.2.8 的 64 位类型/结构只声明了 x86_64；vendor 中
+# 将同一套 64 位定义扩展到 aarch64（仍保留 x86/x86_64 分支不变）。
+winapi = { path = "vendor/winapi" }
 
 # OpenWrt 目标专用 profile：体积优先。opt-level 保持默认 3（不降到 z/s），
 # 避免影响数据面吞吐；靠 LTO + 单 codegen unit + panic=abort + strip 减体积。

@@ -74,9 +74,8 @@ jobs:
         run: |
           pnpm --dir web/app build
           pnpm --dir client-gui build
-          cargo build --release -p client --features server --bin client --bin clientd --bin taromesh-tray
+          cargo build --release -p client --features server --bin client --bin clientd --bin taromesh-tray --bin service-installer
           cargo build --release -p client --features update --bin taromesh-updater
-          cargo build --release -p service --bins
           cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
       - name: Prepare wintun
         shell: pwsh
@@ -168,10 +167,9 @@ jobs:
           pnpm --dir web/app build
           pnpm --dir client-gui build
           cargo build --release -p client --features server,web-ui \
-            --bin client --bin clientd --bin client-web --bin taromesh-tray
+            --bin client --bin clientd --bin client-web --bin taromesh-tray \
+            --bin service-installer --bin ipc-probe
           cargo build --release -p client --features update --bin taromesh-updater
-          cargo build --release -p service --bins
-          cargo build --release -p ipc --bins
           cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
           cargo build --release --target "$target" --no-default-features --features server,web-ui \
             -p client --bin clientd --bin client-web
