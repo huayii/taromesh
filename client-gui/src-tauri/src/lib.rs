@@ -707,6 +707,38 @@ async fn update_apply() -> Result<String, String> {
     if !updater.exists() {
         return Err(format!("缺少更新器: {}", updater.display()));
     }
+    // Windows：优先交给管理员权限的常驻托盘完成下载+应用，不弹 UAC，
+    // 也不会因普通用户无法写 Program Files 而失败。旧版托盘不支持该命令时
+    // 回退到下面的兼容流程（下载到可写目录 + runas 提权应用）。
+    #[cfg(windows)]
+    {
+        let instance = config_path()
+            .map(|path| appconfig::instance_id(&path))
+            .unwrap_or_default();
+        let endpoint = ipc::tray_endpoint_for(&instance);
+        match ipc::client::call_once(
+            &endpoint,
+            IpcCommand::ApplyUpdate,
+            std::time::Duration::from_secs(900),
+        )
+        .await
+        {
+            Ok(_) => {
+                return Ok("管理员托盘正在下载并安装更新，界面将自动重启…".to_owned());
+            }
+            Err(error) => {
+                let text = error.to_string();
+                if text.contains("下载更新失败")
+                    || text.contains("缺少更新器")
+                    || text.contains("创建更新暂存目录")
+                    || text.contains("启动更新器下载失败")
+                {
+                    return Err(text);
+                }
+                // 旧托盘不认识 ApplyUpdate 或托盘未运行：继续走旧流程。
+            }
+        }
+    }
     let root = gui_dir();
     // 安装到 Program Files / /opt 时普通用户不能写安装目录的父目录；
     // 必须回退到同卷且用户可写的运行数据目录（ProgramData\TaroMesh /
