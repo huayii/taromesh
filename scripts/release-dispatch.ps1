@@ -55,9 +55,16 @@ $body = @{
 } | ConvertTo-Json
 
 Write-Host "触发 release.yml（tag=$Tag upload_asc=$([bool]$UploadAsc)）..."
-$resp = Invoke-WebRequest -Uri "https://api.github.com/repos/$Repo/actions/workflows/release.yml/dispatches" \
-    -Method POST -Headers @{ Authorization = "token $GitHubToken"; Accept = "application/vnd.github+json" } \
-    -ContentType "application/json" -Body $body -UseBasicParsing -TimeoutSec 30
-if ($resp.StatusCode -ne 204) { throw "dispatch 失败：HTTP $($resp.StatusCode)" }
+$headers = @{
+    Authorization = "Bearer $GitHubToken"
+    Accept = "application/vnd.github+json"
+    "User-Agent" = "taromesh-release-dispatch"
+}
+try {
+    Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/actions/workflows/release.yml/dispatches" `
+        -Method POST -Headers $headers -ContentType "application/json" -Body $body -TimeoutSec 30 | Out-Null
+} catch {
+    throw "dispatch 失败：$($_.Exception.Message)"
+}
 Write-Host "已触发。查看：https://github.com/$Repo/actions" -ForegroundColor Green
 Write-Host "构建完成后产物在 Releases/$Tag（SHA256SUMS 与 update-artifacts.json 自动生成）。"
