@@ -368,7 +368,7 @@ fn apply(opts: &Options) -> Result<(), String> {
     }
 
     if opts.relaunch_gui {
-        relaunch_gui(root);
+        relaunch_gui(root, config_path.as_deref());
     }
     println!(
         "{}",
@@ -654,8 +654,9 @@ fn kill_tray() {
     }
 }
 
-/// 重启 GUI（绿色目录根下的 client-gui）。
-fn relaunch_gui(root: &Path) {
+/// 重启 GUI（绿色目录根下的 client-gui）；Windows 同时恢复刚被 updater
+/// 结束的管理员托盘，保证升级后托盘常驻（后续自动更新仍可走管理员通道）。
+fn relaunch_gui(root: &Path, config: Option<&Path>) {
     let gui = if cfg!(windows) {
         root.join("client-gui.exe")
     } else {
@@ -663,6 +664,23 @@ fn relaunch_gui(root: &Path) {
     };
     if gui.exists() {
         let _ = std::process::Command::new(&gui).spawn();
+    }
+    #[cfg(windows)]
+    {
+        let service_dir = root.join("service");
+        let tray = service_dir.join("taromesh-tray.exe");
+        if tray.is_file() {
+            let mut command = std::process::Command::new(&tray);
+            command.arg("--dir").arg(&service_dir);
+            if let Some(path) = config {
+                command.arg("--config").arg(path);
+            }
+            let _ = command.spawn();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config;
     }
 }
 
