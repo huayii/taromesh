@@ -62,7 +62,7 @@ jobs:
           cache-dependency-path: |
             web/app/pnpm-lock.yaml
             client-gui/pnpm-lock.yaml
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - name: Frontend dependencies
         shell: pwsh
@@ -135,7 +135,7 @@ jobs:
           cache-dependency-path: |
             web/app/pnpm-lock.yaml
             client-gui/pnpm-lock.yaml
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
@@ -228,7 +228,7 @@ jobs:
           cache-dependency-path: |
             web/app/pnpm-lock.yaml
             client-gui/pnpm-lock.yaml
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
       - uses: Swatinem/rust-cache@v2
       - name: Frontend dependencies
         run: |
@@ -378,7 +378,7 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
           yes | "$SDKM" --licenses >/dev/null || true
           "$SDKM" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
@@ -469,7 +469,8 @@ jobs:
           pnpm --dir client-gui build
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
           if [ "${{ matrix.nightly }}" = "true" ]; then
             rustup toolchain install nightly --profile minimal --component rust-src
           else
@@ -567,7 +568,7 @@ jobs:
         run: |
           sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
           xcodebuild -version
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: aarch64-apple-ios
       - uses: Swatinem/rust-cache@v2

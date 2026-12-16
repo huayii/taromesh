@@ -35,7 +35,7 @@ jobs:
           xcodebuild -showsdks | grep -E "iphoneos"
 
       - name: Install Rust iOS targets
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: aarch64-apple-ios
 
