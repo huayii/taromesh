@@ -402,6 +402,8 @@ async fn handle_command(inner: &Arc<Inner>, command: IpcCommand) -> IpcResult {
         }
         // 托盘控制通道专用：走到守护进程说明没有托盘在跑，如实回一个
         IpcCommand::ShowTray => Ok(serde_json::json!({ "shown": false, "reason": "no_tray" })),
+        // 托盘控制通道专用：守护进程不执行更新。
+        IpcCommand::ApplyUpdate => Err("ApplyUpdate 只能发送给 taromesh-tray".to_owned()),
     }
 }
 
