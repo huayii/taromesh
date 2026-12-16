@@ -259,6 +259,8 @@ pub enum IpcCommand {
     Shutdown,
     /// 重新显示托盘图标（托盘控制通道专用）。
     ShowTray,
+    /// 由管理员权限托盘执行自动更新（托盘控制通道专用，Windows）。
+    ApplyUpdate,
 }
 
 /// GUI → 守护进程的一条请求。
@@ -572,6 +574,7 @@ mod tests {
             IpcCommand::CheckServerPorts,
             IpcCommand::Shutdown,
             IpcCommand::ShowTray,
+            IpcCommand::ApplyUpdate,
         ];
         for command in commands {
             let json = serde_json::to_string(&command).expect("序列化");
@@ -854,6 +857,7 @@ mod tests {
             ("detect_server_address", IpcCommand::DetectServerAddress),
             ("check_server_ports", IpcCommand::CheckServerPorts),
             ("shutdown", IpcCommand::Shutdown),
+            ("apply_update", IpcCommand::ApplyUpdate),
         ];
         for (wire_name, command) in expected {
             let json = serde_json::to_string(&command).expect("序列化");
