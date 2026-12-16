@@ -12,18 +12,13 @@ import type {
 import Served from "./Served";
 import { Card, OnlineDot, Pager, Segmented, StateBadge, usePaged } from "./ui";
 import { t } from "../i18n";
+import { publishProtoOptions, isWebProto, webDefaultPort, type PublishProto } from "../publishProto";
 
 interface Latency {
   peerId: string;
   ms: number | null;
 }
 
-type PublishProto = "tcp" | "udp" | "http" | "https";
-
-/** Web 发布：由 Server 的泛域名入口转发，不再占用公网端口。 */
-function isWebProto(proto: string): boolean {
-  return proto === "http" || proto === "https";
-}
 
 interface PublishForm {
   name: string;
@@ -87,6 +82,8 @@ export default function Publish(props: {
   serverMode: boolean;
   /** `[Publish] enabled`：关闭后模块彻底停用，这里只提示去设置启用。 */
   publishEnabled: boolean;
+  /** `[Publish] show_advanced_protocols`：是否在协议列表里露出 WS/WSS。 */
+  showAdvancedProtocols: boolean;
 }) {
   const [pane, setPane] = useState<"mine" | "served">("mine");
   const [services, setServices] = useState<PublishService[]>([]);
@@ -446,7 +443,7 @@ export default function Publish(props: {
       if (!service.cname || !service.domain) return null;
       // 非 80/443 部署（例如 gzserver 用 8080/8443）必须带上端口。
       const webPort = service.web_port ?? 0;
-      const defaultPort = service.proto === "https" ? 443 : 80;
+      const defaultPort = webDefaultPort(service.proto);
       const suffix = webPort > 0 && webPort !== defaultPort ? `:${webPort}` : "";
       return `${service.proto}://${service.cname}.${service.domain}${suffix}`;
     }
@@ -467,7 +464,7 @@ export default function Publish(props: {
   const customDomainUrls = (service: PublishService): string[] => {
     if (!isWebProto(service.proto)) return [];
     const webPort = service.web_port ?? 0;
-    const defaultPort = service.proto === "https" ? 443 : 80;
+    const defaultPort = webDefaultPort(service.proto);
     const suffix = webPort > 0 && webPort !== defaultPort ? `:${webPort}` : "";
     return (service.custom_domains ?? [])
       .filter(Boolean)
@@ -574,10 +571,21 @@ export default function Publish(props: {
                 setForm({ ...form, proto: event.target.value as PublishProto })
               }
             >
-              <option value="tcp">TCP</option>
-              <option value="udp">UDP</option>
-              <option value="http">{t("HTTP (wildcard domain)")}</option>
-              <option value="https">{t("HTTPS (wildcard domain)")}</option>
+              {publishProtoOptions(props.showAdvancedProtocols, form.proto).map((proto) => {
+                const labels: Record<PublishProto, string> = {
+                  tcp: "TCP",
+                  udp: "UDP",
+                  http: t("HTTP (wildcard domain)"),
+                  https: t("HTTPS (wildcard domain)"),
+                  ws: t("WS (wildcard domain)"),
+                  wss: t("WSS (wildcard domain)"),
+                };
+                return (
+                  <option key={proto} value={proto}>
+                    {labels[proto]}
+                  </option>
+                );
+              })}
             </select>
           </label>
           <label className="field">
@@ -590,7 +598,7 @@ export default function Publish(props: {
             />
           </label>
           <label className="field">
-            <span>{isWebProto(form.proto) ? t("Local service port (HTTP/HTTPS)") : t("Local port")}</span>
+            <span>{isWebProto(form.proto) ? t("Local service port (Web protocols)") : t("Local port")}</span>
             <input
               className="input font-mono"
               inputMode="numeric"

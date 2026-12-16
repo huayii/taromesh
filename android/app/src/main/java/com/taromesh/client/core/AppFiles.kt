@@ -147,21 +147,17 @@ object AppFiles {
         text.length > 512 && text.count { it == '\n' } < 32
 
     /**
-     * 删除本机身份库（连同 SQLite 的 -wal/-shm）。
+     * 请求重置本机身份：在数据目录写下标记文件，守护进程下次启动时清除
+     * 本端 Peer ID（Peer 身份已与业务库合并，不能像以前那样直接删库文件）。
      *
      * 退出登录时**必须**做：服务端把 peer_id 绑在用户名下，只清 token 不清
      * peer_id 会让匿名注册被永久拒绝（"Peer a20013 已绑定用户 …，注册必须
      * 携带该用户的 token"），守护进程卡在启动流程、界面永远显示"正在启动"。
-     * 删除后下次启动会向服务端申请一个全新的匿名 Peer ID。
-     *
-     * 调用前必须先停掉 `:taromesh_vpn` 进程（SQLite 连接仍持有时文件删不掉）。
+     * 标记清除后，下次启动会向服务端申请一个全新的匿名 Peer ID。
      */
-    fun deleteIdentity(context: Context) {
-        val name = ConfigIni.read(configFile(context), "Service", "identity_database")
-            .ifEmpty { "taromesh-identity.db" }
-        val dir = context.filesDir
-        for (suffix in listOf("", "-wal", "-shm")) {
-            runCatching { File(dir, "$name$suffix").delete() }
+    fun requestIdentityReset(context: Context) {
+        runCatching {
+            File(context.filesDir, "taromesh-reset-identity").writeText("")
         }
     }
 

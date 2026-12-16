@@ -14,9 +14,9 @@ import {
   startServiceViaTray,
   type Capabilities,
 } from "./api";
-import { confirmDialog, isTauri } from "./platform";
+import { confirmDialog, invokeTauri, isTauri, openExternalUrl } from "./platform";
 import { t } from "./i18n";
-import About from "./components/About";
+import About, { APP_VERSION } from "./components/About";
 import Account from "./components/Account";
 import Audit from "./components/Audit";
 import Blacklist from "./components/Blacklist";
@@ -29,6 +29,13 @@ import Settings from "./components/Settings";
 import { Icon } from "./components/icons";
 import { visibleNav, type Tab } from "./nav";
 import { PageHeader, ToastStack, formatBytes, useToasts } from "./components/ui";
+import {
+  checkBrowserUpdate,
+  normalizeUpdateCheck,
+  resolveUpdateBaseUrl,
+  resolveWebsiteUrl,
+  type UpdateCheck,
+} from "./update.ts";
 import type {
   AppConfig,
   Branding,
@@ -171,6 +178,12 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
   const brandLogo = branding?.logo_base64
     ? `data:image/png;base64,${branding.logo_base64}`
     : "";
+  const websiteUrl = resolveWebsiteUrl(config?.website_url);
+  const openWebsite = useCallback(() => {
+    void openExternalUrl(websiteUrl).catch(() => {
+      /* 浏览器/系统打不开时忽略，不影响主界面 */
+    });
+  }, [websiteUrl]);
   const { toasts, push } = useToasts();
   const askedRef = useRef(false);
   // 连接异常提示条：同一类错误只保留一条提示，不随每次轮询刷屏。
@@ -284,6 +297,74 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 启动后自动检查更新：发现强制更新（min_version > 当前版本）时，
+  // 桌面端自动在后台下载并应用；OpenWrt 交给设备上的 taromesh-update。
+  const autoUpdateCheckedRef = useRef(false);
+  useEffect(() => {
+    if (autoUpdateCheckedRef.current) return;
+    if (!config) return;
+    if (!isTauri() && caps === null) return;
+    autoUpdateCheckedRef.current = true;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        let started = false;
+        try {
+          let check: UpdateCheck | null;
+          if (isTauri()) {
+            const raw = await invokeTauri<string>("update_check");
+            check = normalizeUpdateCheck(JSON.parse(raw), APP_VERSION);
+          } else {
+            check = await checkBrowserUpdate(
+              resolveUpdateBaseUrl(config.auto_update_url),
+              APP_VERSION,
+            );
+          }
+          if (!check?.update_available) return;
+          const version = check.latest_version ?? "";
+          if (!check.mandatory) {
+            message(
+              "info",
+              t("New version v{version} available; update from About → Software Update", { version }),
+            );
+            return;
+          }
+          if (isTauri()) {
+            started = true;
+            message(
+              "info",
+              t("Mandatory update found; updating automatically to v{version}…", { version }),
+            );
+            await invokeTauri<string>("update_apply");
+            message("ok", t("Restarting to finish the update, please wait…"));
+          } else if (caps?.router) {
+            started = true;
+            message(
+              "info",
+              t("Mandatory update found; starting the background update to v{version}…", { version }),
+            );
+            const response = await fetch("/api/update/apply", { method: "POST" });
+            if (!response.ok) {
+              throw new Error(
+                t("Update check returned HTTP {code}", { code: response.status }),
+              );
+            }
+            message(
+              "ok",
+              t("Background update started; the device will restart the service automatically."),
+            );
+          }
+        } catch (error) {
+          // 检查失败静默（离线/未部署更新站点很常见）；已开始的强制更新失败必须可见。
+          if (started) {
+            message("error", t("Failed to update: {error}", { error: String(error) }));
+          }
+        }
+      })();
+    }, 3000);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config, caps]);
 
   // 后台服务状态（系统服务那一侧）。
   const [service, setService] = useState<ServiceStatus | null>(null);
@@ -535,8 +616,10 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
   const sidebar = (
     <aside className="fixed inset-y-0 left-0 z-30 hidden w-60 flex-col border-r border-line bg-white/90 px-4 py-5 backdrop-blur lg:flex">
       <button
-        className="flex items-center gap-3 px-2"
-        onClick={() => setTab(navItems[0]?.key ?? "settings")}
+        className="flex items-center gap-3 px-2 text-left transition hover:opacity-90"
+        onClick={openWebsite}
+        title={`${t("Open website")}: ${websiteUrl}`}
+        aria-label={t("Open website")}
       >
         {brandLogo ? (
           <img
@@ -629,17 +712,24 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
 
       {/* 移动端顶栏 */}
       <header className="sticky top-0 z-30 flex items-center gap-3 border-b border-line bg-white/90 px-4 py-3 backdrop-blur lg:hidden">
-        {brandLogo ? (
-          <img
-            src={brandLogo}
-            alt={brandName}
-            className="h-9 w-9 rounded-xl border border-line bg-white object-contain p-0.5"
-          />
-        ) : (
-          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-600 text-sm font-bold text-white">
-            {brandName.slice(0, 1).toUpperCase()}
-          </span>
-        )}
+        <button
+          type="button"
+          onClick={openWebsite}
+          title={`${t("Open website")}: ${websiteUrl}`}
+          aria-label={t("Open website")}
+        >
+          {brandLogo ? (
+            <img
+              src={brandLogo}
+              alt={brandName}
+              className="h-9 w-9 rounded-xl border border-line bg-white object-contain p-0.5"
+            />
+          ) : (
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand-600 text-sm font-bold text-white">
+              {brandName.slice(0, 1).toUpperCase()}
+            </span>
+          )}
+        </button>
         <div className="min-w-0">
           <div className="text-sm font-semibold text-ink-900">{brandName}</div>
           <div className="text-[10px] text-ink-400">
@@ -690,6 +780,7 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
           <div className="animate-fade-up">
             {tab === "mesh" ? (
               <Mesh
+                websiteUrl={websiteUrl}
                 token={token}
                 account={account}
                 serverMode={serverMode}
@@ -704,12 +795,14 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
                 onGoAccount={() => setTab("account")}
                 pageSize={pageSize}
                 speedFeedback={speedFeedback}
+                router={caps?.router ?? false}
                 wireguardEnabled={config?.wireguard.enabled ?? true}
                 onMessage={message}
               />
             ) : null}
             {tab === "rdp" && isTauri() ? (
               <RemoteDesktopDashboard
+                websiteUrl={websiteUrl}
                 rdpEnabled={config?.rdp.enabled ?? true}
                 onMessage={message}
               />
@@ -720,6 +813,7 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
                 speedFeedback={speedFeedback}
                 serverMode={serverMode}
                 publishEnabled={config?.publish.enabled ?? true}
+                showAdvancedProtocols={config?.publish.show_advanced_protocols ?? false}
                 onMessage={message}
               />
             ) : null}
@@ -785,7 +879,13 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
                 onMessage={message}
               />
             ) : null}
-            {tab === "about" ? <About branding={branding} config={config} /> : null}
+            {tab === "about" ? (
+              <About
+                branding={branding}
+                config={config}
+                canApplyBrowserUpdate={caps?.router ?? false}
+              />
+            ) : null}
           </div>
         </main>
       </div>

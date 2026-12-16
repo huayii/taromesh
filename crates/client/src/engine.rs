@@ -209,6 +209,14 @@ impl ActivePath {
     }
 }
 
+/// 激活路径的**稳定期**：新路径必须持续存在这么久才被采纳。
+///
+/// 数据面每个报文都会触发一次选路记录，而 ICE 探测/第三方 UDP 杂包（宿主机
+/// NAT、同网段其它进程）也会被当成「对端换了地址」。没有稳定期时激活路径
+/// 会在几十毫秒内反复翻转，上层据此重下发的 WireGuard 端点也跟着翻转，
+/// 握手包一半打到错误地址上（实测表现为组网几十秒到几分钟才通）。
+pub const ACTIVE_PATH_DWELL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// 报文是否携带 ICE 连接建立后的应用数据（DTLS/SCTP），而非 STUN 探测。
 fn carries_data(buf: &[u8]) -> bool {
     buf.len() >= 8 && buf[4..8] != [0x21, 0x12, 0xA4, 0x42]
@@ -265,6 +273,8 @@ pub struct RtcEngine {
     remote_kinds: std::collections::HashMap<SocketAddr, EndpointKind>,
     /// 当前激活路径；首次记录到应用数据收发时确立。
     active_path: Option<ActivePath>,
+    /// 已观察到、但还没熬过 ACTIVE_PATH_DWELL 的候选新路径（路径 + 首次出现时刻）。
+    pending_path: Option<(ActivePath, Instant)>,
     /// 是否已与对端完成过 ICE/DTLS/SCTP 建链。上层据此判断这台引擎是否
     session_started: bool,
 }
@@ -316,6 +326,7 @@ impl RtcEngine {
             relay_addrs: std::collections::HashSet::new(),
             remote_kinds: std::collections::HashMap::new(),
             active_path: None,
+            pending_path: None,
             session_started: false,
         }
     }
@@ -343,6 +354,7 @@ impl RtcEngine {
         self.relay_addrs.clear();
         self.remote_kinds.clear();
         self.active_path = None;
+        self.pending_path = None;
         self.session_started = false;
     }
 
@@ -497,7 +509,8 @@ impl RtcEngine {
     ) -> Result<()> {
         // 连接建立后的应用数据只走选中的候选者对；STUN 连通性检查则持续
         if self.rtc.is_connected() && carries_data(buf) {
-            self.note_active_path(destination, from);
+            // 入站方向只是线索：真正的选路权威是 str0m 的出站路径。
+            self.note_active_path_at(destination, from, false, now);
         }
         self.note_connected();
         let receive = Receive::new(Protocol::Udp, from, destination, buf)?;
@@ -526,7 +539,8 @@ impl RtcEngine {
                 Output::Transmit(packet) => {
                     // 出站方向同样只认应用数据：`source` 是本端实际发出口
                     if self.rtc.is_connected() && carries_data(&packet.contents) {
-                        self.note_active_path(packet.source, packet.destination);
+                        // 出站路径就是 str0m 选中的那一条，可直接采纳。
+                        self.note_active_path_at(packet.source, packet.destination, true, now);
                     }
                     return Ok(Some(packet));
                 }
@@ -898,12 +912,22 @@ impl RtcEngine {
         self.active_path
     }
 
-    /// 记录激活路径；确立或变化（ICE 重新选路）时以醒目前缀播报一次。
+    /// 当前激活路径的对端地址。
     pub fn nominated_remote(&self) -> Option<SocketAddr> {
         self.active_path.as_ref().map(|path| path.remote)
     }
 
-    fn note_active_path(&mut self, local: SocketAddr, remote: SocketAddr) {
+    /// 记录激活路径；确立或变化（ICE 重新选路）时以醒目前缀播报一次。
+    ///
+    /// `authoritative` = 该地址来自 str0m 自己选出的发送路径（[`Self::poll_transmit`]），
+    /// 而不是从某个入站报文里反推出来的。见方法体里的选路规则。
+    fn note_active_path_at(
+        &mut self,
+        local: SocketAddr,
+        remote: SocketAddr,
+        authoritative: bool,
+        now: Instant,
+    ) {
         let path = ActivePath {
             local,
             local_kind: self.classify_local(local),
@@ -911,8 +935,38 @@ impl RtcEngine {
             remote_kind: self.classify_remote(remote),
         };
         if self.active_path == Some(path) {
+            // 现行路径仍在使用：清掉候选，避免陈旧候选在空闲后突然熬满稳定期。
+            self.pending_path = None;
             return;
         }
+        if self.active_path.is_some() {
+            // **入站报文不能单凭自己顶替现行路径。** 这里只排除一类脏数据：
+            // 既不是 str0m 选出的发送路径（authoritative），又没被信令通告过
+            // （remote_kind == Unknown）的地址。宿主机 NAT / 同网段其它进程会往
+            // 本端 UDP 口发非 STUN 报文，`carries_data` 会把它当成对端的数据包，
+            // 于是激活路径每 165ms 翻转一次（实测组网要 5 分钟才通）。
+            // 这类地址必须连续出现满 ACTIVE_PATH_DWELL 才允许被采纳。
+            let untrusted = !authoritative && path.remote_kind == EndpointKind::Unknown;
+            if untrusted {
+                let dwell_met = match self.pending_path {
+                    Some((pending, since)) => {
+                        pending == path && now.saturating_duration_since(since) >= ACTIVE_PATH_DWELL
+                    }
+                    None => false,
+                };
+                if !dwell_met {
+                    self.pending_path = Some((
+                        path,
+                        match self.pending_path {
+                            Some((pending, since)) if pending == path => since,
+                            _ => now,
+                        },
+                    ));
+                    return;
+                }
+            }
+        }
+        self.pending_path = None;
         let established = self.active_path.is_none();
         self.active_path = Some(path);
         // 需求指定的固定格式：一行看清模式（P2P 直连/TURN 中继）与两端端点。
@@ -1189,11 +1243,74 @@ mod tests {
 
         // 记录一次激活路径：Host ↔ Srflx 判为 P2P；同路径重复记录幂等。
         let remote: SocketAddr = "115.231.1.1:34567".parse()?;
-        engine.note_active_path(local, remote);
+        engine.note_active_path_at(local, remote, true, Instant::now());
         let path = engine.active_path().expect("应已记录激活路径");
         assert_eq!(path.mode(), "[P2P DIRECT]");
-        engine.note_active_path(local, remote);
+        engine.note_active_path_at(local, remote, true, Instant::now());
         assert_eq!(engine.active_path(), Some(path));
+        Ok(())
+    }
+
+    /// **组网迟迟不通的回归**：宿主机 NAT / 同网段杂包的源地址会被当成
+    /// 「对端换了地址」，没有稳定期时激活路径每几百毫秒翻转一次，上层跟着
+    /// 重下发 WireGuard 端点，握手包一半打到错误地址（实测 5 分钟后才通）。
+    ///
+    /// 规则：未随信令通告、且不是 str0m 自己选出的发送路径的地址，必须连续
+    /// 出现满 `ACTIVE_PATH_DWELL` 才允许顶替现行路径；通告过的候选者立即采纳。
+    #[tokio::test]
+    async fn unknown_remote_cannot_displace_established_path() -> Result<()> {
+        let mut engine = RtcEngine::new(Vec::<String>::new());
+        let local: SocketAddr = "198.18.18.5:57335".parse()?;
+        engine.set_local_addr(local)?;
+        let good: SocketAddr = "198.18.243.174:40513".parse()?;
+        engine.add_remote_candidate("candidate:1 1 udp 1694906367 198.18.243.174 40513 typ host")?;
+        let now = Instant::now();
+        engine.note_active_path_at(local, good, true, now);
+        let established = engine.active_path().expect("应已确立激活路径");
+        assert_eq!(established.remote, good);
+
+        // 杂包地址（vmnat.exe 之类）反复出现，但没熬满稳定期：路径必须不动。
+        let noise: SocketAddr = "198.18.18.5:57670".parse()?;
+        for tick in 1u64..ACTIVE_PATH_DWELL.as_millis() as u64 / 100 {
+            let at = now + std::time::Duration::from_millis(tick * 100);
+            engine.note_active_path_at(local, noise, false, at);
+            assert_eq!(
+                engine.active_path().map(|path| path.remote),
+                Some(good),
+                "未熬满稳定期的未知地址不得顶替现行路径（第 {tick} 次）"
+            );
+        }
+
+        // 熬满稳定期后，如果它确实一直在发数据，才允许切换。
+        let later = now + ACTIVE_PATH_DWELL + std::time::Duration::from_millis(100);
+        engine.note_active_path_at(local, noise, false, later);
+        assert_eq!(
+            engine.active_path().map(|path| path.remote),
+            Some(noise),
+            "熬满稳定期后应允许切换"
+        );
+        Ok(())
+    }
+
+    /// 信令通告过的候选者（典型：TURN relay、公网 srflx）变化属于正常 ICE 重选路，
+    /// 必须立即采纳，不能被稳定期拖延。
+    #[tokio::test]
+    async fn signaled_candidate_switches_immediately() -> Result<()> {
+        let mut engine = RtcEngine::new(Vec::<String>::new());
+        let local: SocketAddr = "198.18.18.5:57335".parse()?;
+        engine.set_local_addr(local)?;
+        engine.add_remote_candidate("candidate:1 1 udp 1694906367 115.231.1.1 34567 typ srflx")?;
+        engine.add_remote_candidate("candidate:2 1 udp 1694906367 198.18.243.149 49152 typ relay")?;
+        let now = Instant::now();
+        let srflx: SocketAddr = "115.231.1.1:34567".parse()?;
+        let relay: SocketAddr = "198.18.243.149:49152".parse()?;
+        engine.note_active_path_at(local, srflx, true, now);
+        engine.note_active_path_at(local, relay, false, now);
+        assert_eq!(
+            engine.active_path().map(|path| path.remote),
+            Some(relay),
+            "通告过的候选者应立即生效"
+        );
         Ok(())
     }
 

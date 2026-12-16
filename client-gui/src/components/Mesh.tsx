@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { api } from "../api";
-import { confirmDialog } from "../platform";
+import { confirmDialog, openExternalUrl } from "../platform";
 import Home from "./Home";
 import type { AccessService, MeshPeer, UserPeer } from "../types";
 import { Card, OnlineDot, Pager, StateBadge, usePaged } from "./ui";
 import { t } from "../i18n";
 import { formatNineDigitId } from "../ids";
+import { downloadClientUrl } from "../update.ts";
 
 /** 当前仍在参与组网的访问服务状态（其余归入历史）。 */
 const ACTIVE_STATES = new Set(["Connected", "Connecting"]);
@@ -72,6 +73,8 @@ function formatRate(value: number): string {
  * 所有列表分页（页大小来自 `[Gui] page_size`）。
  */
 export default function Mesh(props: {
+  /** 官方网站地址（下载客户端链接跳转用）。 */
+  websiteUrl: string;
   token: string;
   account: string | null;
   serverMode: boolean;
@@ -83,6 +86,8 @@ export default function Mesh(props: {
   pageSize: number;
   /** 顶栏"速度反馈"开关：开启时才显示速率列并轮询实时速率。 */
   speedFeedback: boolean;
+  /** OpenWrt 版本（能力位 router）：首页默认允许网段额外提供 LAN/WAN 快捷勾选。 */
+  router?: boolean;
   /** `[Wireguard] enabled`：关闭后组网模块彻底停用，这里只提示去设置启用。 */
   wireguardEnabled: boolean;
   onMessage: (kind: "ok" | "error" | "info", text: string) => void;
@@ -357,8 +362,22 @@ export default function Mesh(props: {
     }
   };
 
+  const downloadUrl = downloadClientUrl(props.websiteUrl);
+
   return (
     <div className="space-y-4">
+      <div className="flex items-center justify-end">
+        <a
+          href={downloadUrl}
+          onClick={(event) => {
+            event.preventDefault();
+            void openExternalUrl(downloadUrl).catch(() => {});
+          }}
+          className="inline-flex items-center gap-1 rounded-full border border-line bg-white px-3 py-1 text-xs font-medium text-brand-600 shadow-sm transition hover:bg-brand-50"
+        >
+          {t("Download client")}
+        </a>
+      </div>
       {props.wireguardEnabled ? null : (
         <div className="rounded-xl border border-bad/30 bg-bad-soft px-4 py-3 text-sm text-bad">
           {t("Mesh (WireGuard) is disabled in Settings → Core Modules; enable it and restart the backend service before you can join/manage mesh here.")}
@@ -371,6 +390,7 @@ export default function Mesh(props: {
         onTokenBound={props.onTokenBound}
         onMessage={props.onMessage}
         onGoAccount={props.onGoAccount}
+        router={props.router}
       />
       <Card
         title={t("Join Mesh")}

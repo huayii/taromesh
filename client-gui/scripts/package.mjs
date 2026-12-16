@@ -146,7 +146,7 @@ function copyWintunDll(targetDir) {
 // —— 2) 可选：产出/更新绿色包 dist/taromesh ——
 //
 // **就地更新，绝不 rmSync 整个目录**：dist/taromesh 可能就是用户正在运行的
-// 部署实例（身份库 taromesh-*.db、用户改过的 config.ini、运行中的服务）——
+// 部署实例（SQLite 库 taromesh-*.db、用户改过的 config.ini、运行中的服务）——
 // 先删后拷会在服务运行时删一半崩掉，静默时则直接吞掉用户身份与配置。
 // 文件被占用（服务/GUI 正在运行）且内容已一致时跳过；内容不同时才报错
 // 提示先停服务，避免"以为更新了其实没有"。
@@ -255,9 +255,9 @@ if (process.argv.includes("--dist")) {
       : []),
     "",
     "整个目录可以拷到别的机器直接用（需要相同架构的操作系统）。",
-    "复制目录再跑一个实例时，必须先删除/移走 service 下的 taromesh.db 与",
-    "taromesh-identity.db（以及 config.ini 里的 node_id/user_token），否则会继承",
-    "原实例的 Peer ID、9 位组网 ID 和 WireGuard 私钥，出现两台机器同一个组网 ID。",
+    "复制目录再跑一个实例时，必须先删除/移走 service 下的 taromesh.db",
+    "（以及 config.ini 里的 node_id/user_token），否则会继承原实例的 Peer ID、",
+    "9 位组网 ID 和 WireGuard 私钥，出现两台机器同一个组网 ID。",
     "只复制程序与 config.ini，首次启动会自动申请新的 Peer ID 与组网 ID。",
   ].join("\n");
   writeFileSync(join(dist, "使用说明.txt"), readme, "utf8");

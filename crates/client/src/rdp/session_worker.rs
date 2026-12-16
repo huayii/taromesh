@@ -54,7 +54,9 @@ fn spawn_process(config: &crate::rdp::worker::WorkerConfig) -> Result<u32> {
 
     let mut user_token: HANDLE = ptr::null_mut();
     if unsafe { WTSQueryUserToken(active_session, &mut user_token) } == 0 {
-        anyhow::bail!("WTSQueryUserToken 失败（需要 SYSTEM 权限）");
+        anyhow::bail!(
+            "WTSQueryUserToken 失败（需要 SYSTEM 权限；请以 Windows 服务方式运行，或在交互式会话启动客户端）"
+        );
     }
     let mut primary_token: HANDLE = ptr::null_mut();
     let duplicated = unsafe {
@@ -150,6 +152,24 @@ pub async fn spawn(_config: &crate::rdp::worker::WorkerConfig) -> Result<(Socket
 #[cfg(not(windows))]
 pub fn kill(_pid: u32) {}
 
+/// 把 Worker 启动失败翻译成可执行的处置提示。
+///
+/// Session 0 里直接以管理员（非 SYSTEM）启动客户端时，`WTSQueryUserToken`
+/// 必然被拒绝；此前只在 debug 级别打一行原文，用户看到的现象是控制端
+/// 握手超时，完全不知道要改用服务方式。这里按错误归类给出明确指引，
+/// 由 `monitor` 在错误变化时以 WARN 输出（不刷屏、不涉及数据面）。
+pub fn spawn_failure_hint(error: &str) -> &'static str {
+    if error.contains("WTSQueryUserToken") || error.contains("SYSTEM") {
+        "远程桌面被控端运行在 Session 0 且没有 SYSTEM 权限：请以 Windows 服务方式运行客户端，或在已登录的交互式桌面中启动"
+    } else if error.contains("没有活动的控制台用户会话") {
+        "当前没有已登录的交互式桌面会话：远程桌面被控端暂不可用，登录桌面后再连接"
+    } else if error.contains("当前已在交互式会话") {
+        "当前进程已在交互式会话，直接采集即可（不应再拉 Worker）"
+    } else {
+        "远程桌面用户会话 Worker 启动失败：检查服务是否以 LocalSystem 运行，以及桌面会话是否已登录"
+    }
+}
+
 /// Pick a loopback port for the worker listener.
 pub fn pick_port() -> Result<u16> {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
@@ -206,6 +226,8 @@ pub async fn monitor(
     demand: std::sync::Arc<rdp::host::WorkerDemand>,
 ) {
     let mut pid: Option<u32> = None;
+    // 同一失败原因只告警一次：monitor 每秒重试，逐条 WARN 会把日志刷爆。
+    let mut last_spawn_error: Option<String> = None;
     const IDLE: std::time::Duration = std::time::Duration::from_secs(30);
     loop {
         // Password changed: the worker process owns a copy of the old value,
@@ -249,10 +271,19 @@ pub async fn monitor(
                                 .write()
                                 .unwrap_or_else(|poison| poison.into_inner()) = Some(address);
                             pid = Some(child_pid);
+                            last_spawn_error = None;
                             tracing::info!(%address, %child_pid, "远程桌面用户会话 Worker 已就绪");
                         }
                         Err(error) => {
-                            tracing::debug!(%error, "等待活动用户会话以启动远程桌面 Worker");
+                            let message = error.to_string();
+                            if last_spawn_error.as_deref() != Some(message.as_str()) {
+                                tracing::warn!(
+                                    %error,
+                                    hint = spawn_failure_hint(&message),
+                                    "无法启动远程桌面用户会话 Worker"
+                                );
+                                last_spawn_error = Some(message);
+                            }
                         }
                     }
                 }
@@ -300,5 +331,21 @@ mod tests {
     fn pick_port_returns_loopback_port() {
         let port = pick_port().expect("port");
         assert!(port > 0);
+    }
+
+    /// 回归：Session 0 非 SYSTEM 启动时，必须给出"改用服务/交互式会话"的
+    /// 明确提示，而不是静默等待到控制端握手超时。
+    #[test]
+    fn spawn_failure_hint_classifies_privilege_and_session_errors() {
+        let privilege = spawn_failure_hint(
+            "WTSQueryUserToken 失败（需要 SYSTEM 权限；请以 Windows 服务方式运行，或在交互式会话启动客户端）",
+        );
+        assert!(privilege.contains("Windows 服务"), "hint={privilege}");
+
+        let no_session = spawn_failure_hint("没有活动的控制台用户会话");
+        assert!(no_session.contains("登录"), "hint={no_session}");
+
+        let other = spawn_failure_hint("CreateProcessAsUserW 启动用户会话 Worker 失败");
+        assert!(other.contains("LocalSystem"), "hint={other}");
     }
 }

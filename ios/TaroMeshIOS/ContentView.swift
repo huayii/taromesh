@@ -9,6 +9,9 @@ struct ContentView: View {
     @State private var wireguardEnabled = ConfigBootstrap.isEnabled("Wireguard")
     @State private var rdpEnabled = ConfigBootstrap.isEnabled("Rdp")
     @State private var selection = 0
+    @State private var pendingUpdate: UpdateManager.CheckResult?
+    @State private var showUpdateAlert = false
+    @State private var updateChecked = false
 
     var body: some View {
         TabView(selection: $selection) {
@@ -41,7 +44,56 @@ struct ContentView: View {
             rdpEnabled = ConfigBootstrap.isEnabled("Rdp")
             if !wireguardEnabled && selection == 0 { selection = rdpEnabled ? 1 : 2 }
             if !rdpEnabled && selection == 1 { selection = wireguardEnabled ? 0 : 2 }
+            if !updateChecked {
+                updateChecked = true
+                Task {
+                    let result = await UpdateManager.check()
+                    if result.available {
+                        pendingUpdate = result
+                        showUpdateAlert = true
+                    }
+                }
+            }
         }
+        .alert(isPresented: $showUpdateAlert) {
+            updateAlert()
+        }
+    }
+
+    private func updateAlert() -> Alert {
+        guard let info = pendingUpdate else {
+            return Alert(title: Text("TaroMesh"))
+        }
+        let version = info.version ?? ""
+        var lines: [String] = [
+            L10n.t("Please update to the latest version ({version}).", ["version": version])
+        ]
+        if let notes = info.notes, !notes.isEmpty { lines.append(notes) }
+        if info.mandatory {
+            lines.append(L10n.t("This update is mandatory to continue using the app."))
+        }
+        let title = info.mandatory
+            ? L10n.t("Update required")
+            : L10n.t("New version available: {version}", ["version": version])
+        let updateButton = Alert.Button.default(Text(L10n.t("Update now"))) {
+            _ = UpdateManager.openURL(UpdateManager.updateTargetURL(info))
+        }
+        if info.mandatory {
+            return Alert(
+                title: Text(title),
+                message: Text(lines.joined(separator: "\n\n")),
+                primaryButton: updateButton,
+                secondaryButton: .default(Text(L10n.t("Open download page"))) {
+                    _ = UpdateManager.openDownloadPage()
+                }
+            )
+        }
+        return Alert(
+            title: Text(title),
+            message: Text(lines.joined(separator: "\n\n")),
+            primaryButton: updateButton,
+            secondaryButton: .cancel(Text(L10n.t("Later")))
+        )
     }
 }
 
@@ -57,6 +109,13 @@ private struct MeshView: View {
             ScrollView {
                 VStack(spacing: 14) {
                     statusCard
+                    HStack {
+                        Spacer()
+                        Button(L10n.t("Download client")) {
+                            _ = UpdateManager.openDownloadPage()
+                        }
+                        .font(.footnote)
+                    }
                     if !mesh.localId.isEmpty || mesh.ipcReady {
                         localCard
                     }

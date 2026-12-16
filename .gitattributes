@@ -65,6 +65,11 @@ openwrt-rom/build-rom.sh           text eol=lf
 # macOS/Xcode 侧编译，统一 LF。
 *.sh    text eol=lf
 *.swift text eol=lf
+# codesign / AMFI 不接受 CRLF 的 entitlements（报
+# "AMFIUnserializeXML: syntax error near line 1"）。Windows 工作区
+# core.autocrlf=true 会把这些文件检出成 CRLF，而 build.macos.sh 是直接
+# 打包工作区文件同步到 Mac 的，所以必须在检出阶段就固定为 LF。
+*.entitlements text eol=lf
 
 # ---------------------------------------------------------------- 开源导出排除
 # 供 `git archive` / 部分托管平台的源码包使用；正式发布仍以

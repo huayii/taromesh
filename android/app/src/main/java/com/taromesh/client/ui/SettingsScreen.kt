@@ -5,6 +5,8 @@ import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,6 +14,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -28,8 +33,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import com.taromesh.client.R
 import com.taromesh.client.core.AppSettings
 import com.taromesh.client.core.I18n
 import com.taromesh.client.core.UpdateInfo
@@ -174,13 +182,45 @@ fun SettingsScreen(viewModel: AppViewModel, onOpenDiagnostics: () -> Unit) {
 
         item {
             SectionCard(I18n.t("About")) {
-                InfoRow(I18n.t("Version"), "0.1.1")
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Image(
+                        painter = painterResource(R.mipmap.ic_launcher),
+                        contentDescription = I18n.t("Open website"),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { UpdateManager.openWebsite(context) },
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = "TaroMesh",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            text = "v0.1.2",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                InfoRow(I18n.t("Version"), "0.1.2")
                 InfoRow(I18n.t("Positioning"), I18n.t("Remote controller + mesh + intranet tunneling"))
                 Text(
                     text = I18n.t("Android {release} (API {sdk})", "release" to Build.VERSION.RELEASE, "sdk" to Build.VERSION.SDK_INT),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { UpdateManager.openWebsite(context) }) {
+                        Text(I18n.t("Open website"))
+                    }
+                    OutlinedButton(onClick = { UpdateManager.openDownloadPage(context) }) {
+                        Text(I18n.t("Download client"))
+                    }
+                }
             }
         }
 
@@ -197,6 +237,26 @@ fun SettingsScreen(viewModel: AppViewModel, onOpenDiagnostics: () -> Unit) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                val pendingInfo = update
+                if (pendingInfo != null) {
+                    if (pendingInfo.mandatory) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = I18n.t("Mandatory update"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (!pendingInfo.notes.isNullOrBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = pendingInfo.notes,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         enabled = !checking,

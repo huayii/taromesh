@@ -42,6 +42,14 @@ export interface Environment {
   preferClear?: boolean;
   /** 往返延迟中位数（毫秒），未知为 null。 */
   rttMs: number | null;
+  /**
+   * 用户手动锁定的编码；`null`/缺省 = 自动（由自动档位按链路与解码能力选择）。
+   *
+   * 锁定后自动档位只调画质/分辨率/帧率，不得改编码——否则用户选的
+   * 「H.264」会在下一个测量周期被自动档位切回 JPEG（这正是需求里
+   * 「只有自动模式、无法手动切换」的成因）。
+   */
+  lockedCodec?: Codec | null;
 }
 
 /** 一个测量窗口（约 2 秒）内观测到的结果。 */
@@ -99,6 +107,14 @@ function canUseH264(env: Environment): boolean {
   return env.canDecodeH264 && !env.forceJpeg && env.hostCodecs.includes("h264");
 }
 
+/// 用户手动锁定的编码；`null` = 自动。锁到本机/对端不支持的编码时退回自动。
+function pinnedCodec(env: Environment): Codec | null {
+  const lock = env.lockedCodec ?? null;
+  if (lock === "jpeg") return "jpeg";
+  if (lock === "h264") return canUseH264(env) ? "h264" : null;
+  return null;
+}
+
 /** 连接刚建立时的初始档位。 */
 export function initialProfile(env: Environment): Profile {
   // 延迟越高越要省带宽；局域网（≤5ms）保持高画质，文字边缘最清晰。
@@ -122,7 +138,8 @@ export function initialProfile(env: Environment): Profile {
     : !canUseH264(env) || quality >= 90 || (preferClear && quality >= 85)
       ? "jpeg"
       : "h264";
-  return { maxWidth, quality, fps: 30, codec };
+  // 手动锁定优先于自动选择。
+  return { maxWidth, quality, fps: 30, codec: pinnedCodec(env) ?? codec };
 }
 
 export function createController(profile: Profile): Controller {
@@ -204,7 +221,7 @@ function downgrade(
       const fps = Math.max(FLOOR_FPS, profile.fps - 6);
       return { profile: { ...profile, fps }, reason: t("Frame rate too low; frame rate lowered to {fps}", { fps }) };
     }
-    if (profile.codec === "jpeg" && canUseH264(env)) {
+    if (profile.codec === "jpeg" && canUseH264(env) && !pinnedCodec(env)) {
       return { profile: { ...profile, codec: "h264" }, reason: t("Switching to H.264 to reduce CPU usage") };
     }
     return null;
@@ -225,8 +242,8 @@ function downgrade(
     const fps = Math.max(FLOOR_FPS, profile.fps - 6);
     return { profile: { ...profile, fps }, reason: t("Display cannot keep up; frame rate lowered to {fps}", { fps }) };
   }
-  // 4. 编码：JPEG 对 CPU 压力最大，有硬解时改用 H.264。
-  if (profile.codec === "jpeg" && canUseH264(env)) {
+  // 4. 编码：JPEG 对 CPU 压力最大，有硬解时改用 H.264（用户锁定时不动）。
+  if (profile.codec === "jpeg" && canUseH264(env) && !pinnedCodec(env)) {
     return { profile: { ...profile, codec: "h264" }, reason: t("Switching to H.264 to reduce CPU usage") };
   }
   return null;
@@ -259,7 +276,7 @@ function upgrade(profile: Profile, env: Environment): { profile: Profile; reason
     };
   }
   // 4. 编码：清晰优先时，链路持续健康就把 H.264 切回 RGB JPEG，消除单向滞回
-  if (profile.codec === "h264" && (env.preferClear ?? true)) {
+  if (profile.codec === "h264" && (env.preferClear ?? true) && !pinnedCodec(env)) {
     const fps = Math.min(profile.fps, MAX_FPS_JPEG);
     return {
       profile: { ...profile, codec: "jpeg", fps },

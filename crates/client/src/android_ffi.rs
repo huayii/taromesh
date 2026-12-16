@@ -1,7 +1,6 @@
 //! Android 的 JNI 入口（cdylib，`System.loadLibrary("client")`）。
 #![cfg(target_os = "android")]
 
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Once;
 
@@ -15,13 +14,8 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 /// 把一行诊断写入日志文件（Android 的 stderr 不进 logcat，panic 只能落盘）。
 fn append_log(text: &str) {
     if let Ok(path) = std::env::var("TAROMESH_LOG_FILE") {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = writeln!(file, "{text}");
-        }
+        let line = format!("{text}\n");
+        let _ = common::log_rotate::append(std::path::Path::new(&path), line.as_bytes());
     }
 }
 

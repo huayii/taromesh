@@ -427,7 +427,8 @@ impl Database {
                 assigned_at INTEGER NOT NULL DEFAULT 0
             )
             "#,
-            // 本端 Peer 身份（与业务服务表分开存放：业务库文件名跟着 Peer ID 走，
+            // 本端 Peer 身份（与业务表同库：库文件名不随 Peer ID 变化，
+            // 身份行随库一起持久化）。
             r#"
             CREATE TABLE IF NOT EXISTS peer_identity (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1097,6 +1098,37 @@ impl Database {
         Ok(())
     }
 
+    /// 清除本端 Peer ID：退出登录/重置身份时用，下次启动向服务端申请新 ID。
+    pub async fn clear_peer_identity(&self) -> Result<()> {
+        sqlx::query("DELETE FROM peer_identity").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// 从旧版独立身份库迁移 Peer ID 到本库（升级路径：旧版本把身份单独存
+    /// 一个 `taromesh-identity.db`）。本库已有身份或旧库不存在/为空时不动。
+    pub async fn migrate_legacy_identity(&self, legacy_path: &str) -> Result<bool> {
+        if self.peer_identity().await?.is_some() {
+            return Ok(false);
+        }
+        // 旧库不存在时直接跳过：`Database::init` 会凭空建一个空库，
+        // 不能让每次全新安装都留下一个无意义的遗留文件。
+        if !std::path::Path::new(legacy_path).exists() {
+            return Ok(false);
+        }
+        let Ok(legacy) = Database::init(legacy_path).await else {
+            return Ok(false);
+        };
+        let Some(node_id) = legacy.peer_identity().await? else {
+            return Ok(false);
+        };
+        let updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or_default();
+        self.set_peer_identity(&node_id, updated_at).await?;
+        Ok(true)
+    }
+
     // ---------- server_node（本端作为 Server 节点的对外信息） ----------
 
     /// 读取本端作为 Server 节点的登记信息；未以 Server 模式启动过则
@@ -1206,13 +1238,13 @@ impl Database {
         .execute(&self.pool)
         .await?;
 
-        // 自定义域名只对 HTTP/HTTPS 发布有意义；其它协议清空残留映射。
+        // 自定义域名只对泛域名入口的发布有意义（HTTP/HTTPS/WS/WSS）；其余协议清空残留映射。
         sqlx::query("DELETE FROM served_custom_domains WHERE peer_id = ? AND service_id = ?")
             .bind(peer_id)
             .bind(service_id)
             .execute(&self.pool)
             .await?;
-        if matches!(proto, "http" | "https") {
+        if common::is_web_publish_proto(proto) {
             for domain in custom_domains {
                 sqlx::query(
                     "INSERT INTO served_custom_domains (domain, peer_id, service_id, remote_port) \
@@ -1229,7 +1261,7 @@ impl Database {
             }
         }
 
-        if !matches!(proto, "http" | "https") {
+        if !common::is_web_publish_proto(proto) {
             return Ok(None);
         }
         let existing: String = sqlx::query_scalar(
@@ -1932,6 +1964,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn peer_identity_clear_and_legacy_migration() -> Result<()> {
+        let path = temp_db_path("identity");
+        {
+            let database = Database::init(&path).await?;
+            database.set_peer_identity("a20001", 1).await?;
+            assert_eq!(database.peer_identity().await?.as_deref(), Some("a20001"));
+            database.clear_peer_identity().await?;
+            assert_eq!(database.peer_identity().await?, None);
+        }
+
+        // 升级路径：旧独立身份库里的 ID 要搬进合并后的新库，且不重复搬。
+        let legacy = temp_db_path("identity-legacy");
+        {
+            let legacy_db = Database::init(&legacy).await?;
+            legacy_db.set_peer_identity("a20002", 2).await?;
+        }
+        let migrated = Database::init(&path).await?;
+        assert!(migrated.migrate_legacy_identity(&legacy).await?);
+        assert_eq!(migrated.peer_identity().await?.as_deref(), Some("a20002"));
+        assert!(!migrated.migrate_legacy_identity(&legacy).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn passive_and_publish_services_crud_roundtrip() -> Result<()> {
         let path = temp_db_path("crud");
         let database = Database::init(&path).await?;
@@ -2548,6 +2604,61 @@ mod tests {
         db.remove_served_publish("peer-a", "svc-1").await?;
         assert!(db
             .served_publish_by_custom_domain("www.example.com")
+            .await?
+            .is_none());
+        Ok(())
+    }
+
+    /// WS/WSS 与 HTTP/HTTPS 一样走泛域名入口：允许自定义域名、分配短码；
+    /// 非 Web 协议不分配短码，自定义域名映射被清空。
+    #[tokio::test]
+    async fn websocket_publish_records_domains_and_cname() -> Result<()> {
+        let db = Database::init(":memory:").await?;
+        for proto in ["ws", "wss"] {
+            let cname = db
+                .record_served_publish(
+                    "peer-w",
+                    format!("svc-{proto}").as_str(),
+                    "chat",
+                    proto,
+                    9090,
+                    "",
+                    &["chat.example.com".to_owned()],
+                    10,
+                )
+                .await?
+                .expect("web 发布必须分配短码");
+            assert!(!cname.is_empty(), "{proto} 应拿到短码");
+            assert_eq!(
+                db.served_publish_by_custom_domain("chat.example.com")
+                    .await?,
+                Some(9090),
+                "{proto} 自定义域名应映射到回环端口",
+            );
+            assert_eq!(
+                db.served_publish_by_cname(&cname)
+                    .await?
+                    .map(|row| row.proto),
+                Some(proto.to_owned()),
+            );
+        }
+
+        // 非 Web 协议：不分配短码，自定义域名一律清空。
+        assert!(db
+            .record_served_publish(
+                "peer-t",
+                "svc-t",
+                "ssh",
+                "tcp",
+                20001,
+                "",
+                &["x.example.com".to_owned()],
+                10
+            )
+            .await?
+            .is_none());
+        assert!(db
+            .served_publish_by_custom_domain("x.example.com")
             .await?
             .is_none());
         Ok(())

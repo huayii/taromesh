@@ -18,7 +18,7 @@ enum TaroMeshAppGroup {
         container()?.appendingPathComponent("taromesh-ipc.sock").path
     }
 
-    /// 共享数据目录（SQLite / 身份库 / 日志）。
+    /// 共享数据目录（SQLite 库 / 日志）。
     static var dataDir: URL? {
         container()?.appendingPathComponent("data", isDirectory: true)
     }

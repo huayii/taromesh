@@ -131,7 +131,8 @@ export const ZH: Record<string, string> = {
   "Max connections (0 = unlimited)": "最大连接数（0 = 不限）",
   "Max publish ports (official Server only; 0 = unlimited)":
     "最大发布端口（仅官方 Server 生效，0 = 不限）",
-  "All roles are unmetered (fixed policy).": "所有角色均不限速（需求固定策略）。",
+  "Rate limit (kbps; blank = unlimited, 0 = blocked)": "限速（kbps；留空 = 不限速，0 = 禁止上网）",
+  Unlimited: "不限",
   "Relay Servers (TURN / TURNS)": "Relay Servers（TURN / TURNS 中继）",
   "+ Add relay": "+ 添加中继",
   "URL (turn:host:3478?transport=udp)": "URL（turn:host:3478?transport=udp）",

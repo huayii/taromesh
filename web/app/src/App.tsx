@@ -43,7 +43,7 @@ type AuthState =
   | { status: 'anonymous'; notice: string }
   | { status: 'authenticated'; session: AuthSession; warning: string }
 
-// 需求 #1：所有角色不限速；no_user 100 连接、free_user 200、vip_user 0=不限。
+// 出厂默认不限速（rate_limit_kbps=null）；no_user 100 连接、free_user 200、vip_user 0=不限。
 const DEFAULT_POLICIES: Record<PolicyKind, PolicyState> = {
   no_user: { max_connections: 100, max_publish_ports: 1, rate_limit_kbps: null, relays: [], stuns: [] },
   free_user: { max_connections: 200, max_publish_ports: 2, rate_limit_kbps: null, relays: [], stuns: [] },
@@ -253,7 +253,7 @@ export default function App() {
         user_type: kind,
         max_connections: Number(policies[kind].max_connections) || 0,
         max_publish_ports: Number(policies[kind].max_publish_ports) || 0,
-        rate_limit_kbps: null,
+        rate_limit_kbps: policies[kind].rate_limit_kbps,
         relays: policies[kind].relays,
         stuns: policies[kind].stuns,
       })

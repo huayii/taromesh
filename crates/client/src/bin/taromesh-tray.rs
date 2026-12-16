@@ -281,6 +281,9 @@ mod win {
     struct State {
         spec: Arc<ServiceSpec>,
         dir: PathBuf,
+        /// 安装器传进来的配置路径（绿色包目录里 config.ini 与 service/ 同级，
+        /// 不能假设它一定在 dir 下）。
+        config: Option<PathBuf>,
         hwnd: HWND,
         icon: NOTIFYICONDATAW,
         /// 图标当前是否在通知区里（`NIM_ADD` 成功过且没被删除）。
@@ -489,7 +492,7 @@ mod win {
         let now = std::time::Instant::now();
         if now.duration_since(state.last_probe) >= std::time::Duration::from_secs(2) {
             state.last_probe = now;
-            let config = Some(state.dir.join("config.ini"));
+            let config = state.config.clone();
             let next = match crate::icon_state::inspect_config(&state.dir, &config) {
                 Err(problem) => crate::icon_state::TrayState::Grayed(problem),
                 Ok(()) => match crate::icon_state::probe_online(instance) {
@@ -634,6 +637,7 @@ mod win {
 
     pub fn run() {
         let (dir, config) = parse_args();
+        crate::configure_tray_log(&config);
         let spec = Arc::new(service_spec(&dir, &config));
 
         // 单实例：安装器每次重启服务都会拉起托盘。安装器先 `taskkill` 旧
@@ -729,6 +733,7 @@ mod win {
         let state = Box::new(State {
             spec,
             dir,
+            config: config.clone(),
             hwnd,
             icon: nid,
             icon_added: false,
@@ -776,6 +781,24 @@ mod win {
     }
 }
 
+/// 从 config.ini 同步日志滚动策略（托盘日志与守护进程共用同一套配置）。
+#[cfg(any(
+    windows,
+    target_os = "macos",
+    all(target_os = "linux", feature = "tray-linux")
+))]
+fn configure_tray_log(config: &Option<std::path::PathBuf>) {
+    let Some(path) = config.as_deref() else {
+        return;
+    };
+    if let Ok(loaded) = appconfig::Config::load(path) {
+        common::log_rotate::configure(common::log_rotate::RotationPolicy {
+            max_size_bytes: loaded.service.log_max_size,
+            max_backups: loaded.service.log_max_backups,
+        });
+    }
+}
+
 /// 托盘控制 IPC：client-gui 保存配置后请求“重启后台服务”。
 #[cfg(any(
     windows,
@@ -783,19 +806,13 @@ mod win {
     all(target_os = "linux", feature = "tray-linux")
 ))]
 fn tray_log(dir: &std::path::Path, message: &str) {
-    use std::io::Write;
     let path = dir.join("taromesh-tray.log");
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default();
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "[{stamp}] {message}");
-    }
+    let line = format!("[{stamp}] {message}\n");
+    let _ = common::log_rotate::append(&path, line.as_bytes());
 }
 
 /// 停止/重启后台服务：托盘菜单与 GUI 控制通道共用。
@@ -1165,24 +1182,91 @@ mod icon_state {
             cell.set(TrayState::Grayed(TrayProblem::NoServer));
             assert_eq!(cell.get(), TrayState::Grayed(TrayProblem::NoServer));
         }
+
+        /// 回归：`probe_online` 必须真的把 Status 发出去。
+        ///
+        /// 旧实现用 `IpcClient::call_with_timeout`，而请求只有靠 `client.spawn()`
+        /// 起的后台会话任务才会被发送；托盘从不 spawn，于是请求永远排在队列里
+        /// 直到超时 —— `probe_online` 恒为 None，图标永久闪烁（用户看到的
+        /// 「应用已正常连接但图标一直闪」）。
+        ///
+        /// 这里在本机起一个真实 IpcServer（unix socket/TCP 端点），断言
+        /// `probe_online` 能拿到 public_ip 并判定成"已连上"。
+        #[test]
+        fn probe_online_observes_daemon_status() {
+            let Some(dir) = temp_dir("probe") else {
+                return;
+            };
+            // 端点的实例后缀由 `endpoints_for` 拼出；测试里用唯一实例名避免和
+            // 本机真实守护进程抢同一个 socket。
+            let instance = format!("t{}", std::process::id());
+            let endpoints = ipc::transport::endpoints_for(&instance, 0);
+            let Some(endpoint) = endpoints.first().cloned() else {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            };
+            struct StatusOnly;
+            impl ipc::IpcHandler for StatusOnly {
+                fn handle(&self, _request: ipc::protocol::IpcRequest) -> ipc::HandlerFuture {
+                    Box::pin(async move {
+                        Ok(serde_json::json!({ "public_ip": "203.0.113.9" }))
+                    })
+                }
+            }
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(_) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+            };
+            let server = match runtime.block_on(async {
+                ipc::IpcServer::bind(&endpoint, Arc::new(StatusOnly)).await
+            }) {
+                Ok(server) => server,
+                Err(error) => {
+                    // 沙箱里可能建不了 socket：跳过而不是把环境限制当缺陷。
+                    eprintln!("跳过：无法绑定 IPC 端点（{error}）");
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+            };
+            // 同样的实例名 → 同样的 unix socket，正是这里监听的端点。
+            let online = probe_online(&instance);
+            assert_eq!(online, Some(true), "probe_online 必须看到 public_ip");
+            drop(server);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
     /// 探测后台服务的连接状态（短超时 IPC，失败即视为「还在连」）。
     ///
     /// 返回 Some(true) 已连上、Some(false) 未连上、None 服务未运行。
-    pub fn probe_online(_instance: &str) -> Option<bool> {
+    pub fn probe_online(instance: &str) -> Option<bool> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .ok()?;
         runtime.block_on(async move {
-            let client = ipc::IpcClient::new();
-            let reply = client
-                .call_with_timeout(
-                    ipc::IpcCommand::Status,
-                    std::time::Duration::from_millis(800),
-                )
-                .await
-                .ok()?;
+            // 必须按实例取端点：守护进程监听的是 ~/.taromesh-<实例>.sock，
+            // 用默认端点（实例为空）永远连不上，图标就会一直"正在连接"。
+            let endpoints =
+                ipc::transport::endpoints_for(instance, ipc::transport::DEFAULT_TCP_PORT);
+            // **必须用 call_once**：`IpcClient::call_with_timeout` 只是把请求塞进
+            // 发送队列，真正发出去要靠 `client.spawn()` 起的后台会话任务；托盘
+            // 从来不 spawn，于是请求永远排在队列里直到超时，`probe_online` 恒为
+            // None，图标就永久闪烁。
+            let timeout = std::time::Duration::from_millis(800);
+            let mut reply = None;
+            for endpoint in &endpoints {
+                if let Ok(value) = ipc::client::call_once(endpoint, ipc::IpcCommand::Status, timeout).await {
+                    reply = Some(value);
+                    break;
+                }
+            }
+            let reply = reply?;
             // wireguard.running 只能说明本机网卡在，不代表控制面可达；
             // 用 public_ip（注册回执带回的出口地址）判断是否真的连上过服务器。
             let public_ip = reply
@@ -1293,21 +1377,74 @@ mod unix_common {
     }
 
     /// 绿色包/安装包里的 GUI 可执行文件或 .app。
+    ///
+    /// **`dir` 自身必须排在最前**：Linux 安装包与绿色包都把客户端二进制
+    /// （clientd / client-gui / taromesh-tray）放在同一个目录里，而托盘默认
+    /// `dir` 就是自己的可执行文件所在目录。原实现只看 `dir` 的父目录，于是
+    /// 「打开」永远找不到 client-gui，点了没有任何反应。
     pub fn gui_candidates(dir: &Path) -> Vec<PathBuf> {
         let parent = dir.parent().unwrap_or(dir);
-        vec![
-            parent.join("client-gui.exe"),
-            parent.join("client-gui"),
-            parent.join("TaroMesh.app"),
-        ]
+        let mut candidates = Vec::with_capacity(6);
+        for base in [dir, parent] {
+            candidates.push(base.join("client-gui.exe"));
+            candidates.push(base.join("client-gui"));
+            candidates.push(base.join("TaroMesh.app"));
+        }
+        candidates
     }
 
     pub fn gui_running() -> bool {
-        Command::new("pgrep")
-            .args(["-x", "client-gui"])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+        #[cfg(target_os = "linux")]
+        {
+            // pgrep 会把已退出、尚未被父进程回收的僵尸进程也算作"在运行"，
+            // 于是 GUI 已经死了却仍走"激活"分支，"打开"永远打不开窗口。
+            // 逐个 PID 读 /proc/<pid>/stat，排除 state=Z 的僵尸。
+            let Ok(output) = Command::new("pgrep").args(["-x", "client-gui"]).output() else {
+                return false;
+            };
+            String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+                let Ok(pid) = line.trim().parse::<u32>() else {
+                    return false;
+                };
+                match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    // 第三个字段是状态；命令名可能含空格，从最后一个 ')' 之后取。
+                    Ok(stat) => match stat.rsplit_once(')') {
+                        Some((_, rest)) => rest.split_whitespace().next() != Some("Z"),
+                        None => false,
+                    },
+                    Err(_) => false,
+                }
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Command::new("pgrep")
+                .args(["-x", "client-gui"])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+        }
+    }
+
+    /// 启动子进程并**回收**它。
+    ///
+    /// 托盘不 wait 的话，GUI 退出后就变成挂在托盘名下的 `<defunct>` 僵尸。
+    /// `pgrep -x client-gui` 仍然看得见僵尸，于是 `gui_running()` 判成「已运行」，
+    /// 「打开」永远走「激活已有窗口」分支——窗口早就没了，点了没有任何反应。
+    /// 这里用一条等待线程回收，交付后进程表里不会留残余。
+    pub fn spawn_reaped(exe: &Path) -> bool {
+        match Command::new(exe).spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                true
+            }
+            Err(error) => {
+                eprintln!("启动 {} 失败: {error}", exe.display());
+                false
+            }
+        }
     }
 
     /// 启动 GUI（若还没运行）；已运行则尽力激活到前台。
@@ -1341,7 +1478,7 @@ mod unix_common {
             if !opened {
                 // 回退：从运行目录附近找 client-gui（绿色包直接运行形态）。
                 if let Some(gui) = gui_candidates(dir).into_iter().find(|path| path.exists()) {
-                    let _ = Command::new(&gui).spawn();
+                    spawn_reaped(&gui);
                     return;
                 }
                 eprintln!("打开 TaroMesh GUI 失败：找不到 App 包或 client-gui");
@@ -1354,7 +1491,7 @@ mod unix_common {
                 eprintln!("未找到 client-gui 可执行文件");
                 return;
             };
-            let _ = Command::new(&gui).spawn();
+            spawn_reaped(&gui);
         }
     }
 
@@ -1610,6 +1747,7 @@ mod linux {
             return;
         }
         let (dir, config) = unix_common::parse_args();
+        crate::configure_tray_log(&config);
         let spec = Arc::new(unix_common::service_spec(&dir, &config));
         let instance =
             appconfig::instance_id(&config.clone().unwrap_or_else(|| dir.join("config.ini")));
@@ -1748,6 +1886,7 @@ mod macos {
 
     pub fn run() {
         let (dir, config) = unix_common::parse_args();
+        crate::configure_tray_log(&config);
         let spec = Arc::new(unix_common::service_spec(&dir, &config));
         let instance =
             appconfig::instance_id(&config.clone().unwrap_or_else(|| dir.join("config.ini")));

@@ -61,6 +61,7 @@ struct RemoteDesktopView: View {
             }
             Section {
                 Picker(L10n.t("Codec"), selection: $rdp.codecPreference) {
+                    Text(L10n.t("Auto")).tag("auto")
                     Text(L10n.t("Clarity first (JPEG)")).tag("jpeg")
                     Text(L10n.t("Smoothness first (H.264)")).tag("h264")
                 }
@@ -152,6 +153,11 @@ struct RemoteDesktopView: View {
                 )
             } footer: {
                 Text(L10n.t("Connect the VPN on the Mesh tab first; the peer must have remote desktop enabled and stay online."))
+            }
+            Section {
+                Button(L10n.t("Download client")) {
+                    _ = UpdateManager.openDownloadPage()
+                }
             }
         }
         .overlay {

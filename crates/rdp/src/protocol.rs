@@ -525,6 +525,35 @@ pub enum ControlServerEvent {
     },
 }
 
+/// 控制事件的丢弃优先级。
+///
+/// Host 侧出站队列与 Controller 侧读取循环共用同一套分类：下游慢时
+/// 按同一优先级决定丢/等，避免控制 TCP 通道被反压堵死。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlPriority {
+    /// 最新值有效或可重发：光标、Pong、剪贴板"变化通知"、白板笔迹。
+    Lossy,
+    /// 丢了会让 UI 挂起或白板状态错位：剪贴板响应、错误、白板状态事件。
+    Critical,
+}
+
+/// 分类穷尽全部变体：以后新增事件时编译器会强制作者先想清楚能不能丢。
+pub fn control_priority(event: &ControlServerEvent) -> ControlPriority {
+    match event {
+        ControlServerEvent::CursorShape { .. }
+        | ControlServerEvent::Pong { .. }
+        | ControlServerEvent::ClipboardFilesChanged { .. }
+        | ControlServerEvent::WhiteboardStroke { .. } => ControlPriority::Lossy,
+        ControlServerEvent::ClipboardText { .. }
+        | ControlServerEvent::ClipboardFiles { .. }
+        | ControlServerEvent::ClipboardFilesStaged { .. }
+        | ControlServerEvent::Error { .. }
+        | ControlServerEvent::WhiteboardClear
+        | ControlServerEvent::WhiteboardUndo
+        | ControlServerEvent::WhiteboardVisible { .. } => ControlPriority::Critical,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseButton {

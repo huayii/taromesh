@@ -29,10 +29,11 @@ use client::{
     },
     service_manager::{ServiceEvent, ServiceManager},
     session::{
-        EndpointHelloState, SessionEnv, SessionManager, SessionUdpRegistry, TaggedUdpInbound,
+        EndpointHelloState, PeerSession, SessionEnv, SessionManager, SessionUdpRegistry,
+        TaggedUdpInbound,
     },
     storage::{service_state, AccessService, Database},
-    turn::{connect_first_working, TurnPacket, TURN_ALLOCATE_TIMEOUT},
+    turn::{connect_first_working, TurnClient, TurnPacket, TURN_ALLOCATE_TIMEOUT},
     udp_proxy::{RoutedUdp, UdpProxyListener, UdpProxyTarget},
 };
 use common::StunServer;
@@ -182,8 +183,6 @@ pub struct AppState {
     pub wireguard: Arc<client::wireguard::runtime::WireGuardRuntime>,
     /// 带宽统计监管器（阶段一）：数据面按服务计数，这里管开关与定时反馈。
     pub bandwidth: Arc<client::bandwidth::BandwidthSupervisor>,
-    /// Peer 身份库：只存本端 Peer ID（`TAROMESH_IDENTITY_DB`）。
-    pub peer_identity_db: Arc<Database>,
     /// 服务状态事件通道（与 `main.rs` 的 `service_event_rx` 同一条）。
     pub service_event_tx: mpsc::Sender<ServiceEvent>,
     /// 配置文件路径：被服务商移除时用它持久化清除 `[Service] user_token`。
@@ -271,8 +270,6 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
         refresh_tx,
 
         publish_target_peers: _,
-        // 运行期不再因 ID 冲突而换号，身份库只由启动阶段维护。
-        peer_identity_db: _,
         service_event_tx,
         config_path,
     } = app;
@@ -396,123 +393,153 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                 }
             }
             // ── QUIC：在**该会话已打通的 ICE 路径**上起数据面 ──
+            // ── ICE 路径：原始 WG 发送 socket 与 QUIC 数据面解耦 ──
+            //
+            // `quic_socket` 同时被 WireGuard 原始 UDP 传输使用。它以前只能
+            // 在 QUIC 端点创建分支里被赋值，于是 TAROMESH_TRANSPORT=sctp、
+            // relay-only、或 offerer 的 QuicHello 缺失时 WG 对端拿不到
+            // endpoint（gotatun: No endpoint，组网 100% 丢包）。
+            let active_path = session.rtc.active_path();
+            if let Some(path) = active_path {
+                let key = (path.local_kind, path.remote_kind);
+                // **ICE 路径可能在建链过程中改选**（例如 host 对失败后
+                if session.quic_path != Some(key) {
+                    // 路径抖动保护：同一会话最多重建 4 次，避免
+                    let had_endpoint = session.quic_socket.is_some();
+                    if !had_endpoint || session.quic_rebuilds < 2 {
+                        if let Some(task) = session.quic_accept_task.take() {
+                            task.abort();
+                        }
+                        if had_endpoint {
+                            session.quic_rebuilds += 1;
+                            debug!(
+                                peer = %peer,
+                                old = ?session.quic_path,
+                                new = ?key,
+                                rebuilds = session.quic_rebuilds,
+                                "ICE 路径已变化，重建 QUIC 端点"
+                            );
+                        }
+                        session.quic_endpoint = None;
+                        session.quic_socket = None;
+                        session.quic_relay_attempts = 0;
+                        session.quic_relay_next_at = None;
+                    } else {
+                        warn!(
+                            peer = %peer,
+                            old = ?session.quic_path,
+                            new = ?key,
+                            "ICE 路径反复变化，不再重建 QUIC 端点（保持当前链路）"
+                        );
+                    }
+                    session.quic_path = Some(key);
+                }
+                // 原始 WG socket：不依赖 hub / is_offerer / QuicHello。
+                if session.quic_socket.is_none() {
+                    match client::quic::hub::build_ice_socket(
+                        &path,
+                        &session.local_sockets,
+                        session.turn_client.as_ref(),
+                    ) {
+                        Ok(socket) => session.quic_socket = Some(socket),
+                        Err(error) => debug!(
+                            %error,
+                            %peer,
+                            "原始 ICE 发送 socket 尚未就绪（等待 TURN 分配/候选）"
+                        ),
+                    }
+                }
+            }
+            // ── QUIC 数据面：只在中继/直连允许的路径上创建 ──
             if let Some(hub) = quic_hub.as_ref() {
                 if session.quic.is_none() {
-                    let is_offerer = offers_sent.contains(peer);
-                    if let Some(path) = session.rtc.active_path() {
-                        // 只按**路径类型**判断（direct/relay），不按原始地址：
+                    if let Some(path) = active_path {
                         let key = (path.local_kind, path.remote_kind);
-                        // **ICE 路径可能在建链过程中改选**（例如 host 对失败后
-                        if session.quic_path != Some(key) {
-                            // 路径抖动保护：同一会话最多重建 4 次，避免
-                            let had_endpoint = session.quic_socket.is_some();
-                            if !had_endpoint || session.quic_rebuilds < 2 {
-                                if let Some(task) = session.quic_accept_task.take() {
-                                    task.abort();
+                        // 中继路径保持 SCTP：只建原始 socket 给 WG 用，不建
+                        // QUIC 端点/accept 任务（否则会留下一个入站继续喂帧、
+                        // 出站却没挂到会话上的孤儿连接）。
+                        if client::quic::hub::quic_allowed_on_path(
+                            client::engine::relay_only(),
+                            Some(key),
+                        ) {
+                            let is_offerer = offers_sent.contains(peer);
+                            let latest = pending_quic.get(peer);
+                            // 指纹必须属于当前会话（对端进程重启会换证书）；
+                            // **能力位不按时间过滤**：rebuild 后迟到的 QuicHello
+                            // 也要能启用控制流，否则发布应答只能等 SCTP。
+                            let fingerprint = latest
+                                .filter(|quic| quic.received_at >= session.quic_started_at)
+                                .map(|quic| quic.fingerprint.clone());
+                            let caps = latest.map(PeerQuic::caps).unwrap_or_default();
+                            // 1) 首次创建端点（等到 ICE 提名出路径）。
+                            if session.quic_endpoint.is_none()
+                                && (!is_offerer || fingerprint.is_some())
+                            {
+                                if let Some(socket) = session.quic_socket.clone() {
+                                    match hub.build_endpoint_on(socket) {
+                                        Ok(endpoint) => {
+                                            debug!(
+                                                peer = %peer,
+                                                local = %path.local,
+                                                remote = %path.remote,
+                                                local_kind = ?path.local_kind,
+                                                "QUIC 端点已挂到该会话的 ICE 路径"
+                                            );
+                                            session.quic_endpoint = Some(endpoint.clone());
+                                            if !is_offerer {
+                                                // 接受端只起一次；内部的 accept 循环会
+                                                session.quic_accept_task = Some(hub.start_accept(
+                                                    peer.clone(),
+                                                    endpoint,
+                                                    caps,
+                                                ));
+                                                session.quic_relay_attempts = 6;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            let fallbacks = client::quic::note_sctp_fallback();
+                                            if client::quic::strict_mode() {
+                                                tracing::error!(
+                                                    %error,
+                                                    peer = %peer,
+                                                    fallbacks,
+                                                    "严格 QUIC 模式：端点创建失败（该会话改走 SCTP）"
+                                                );
+                                            } else {
+                                                warn!(%error, peer = %peer, "QUIC 端点创建失败（该会话走 SCTP）");
+                                            }
+                                            session.quic_relay_attempts = 6;
+                                        }
+                                    }
                                 }
-                                if had_endpoint {
-                                    session.quic_rebuilds += 1;
-                                    debug!(
-                                        peer = %peer,
-                                        old = ?session.quic_path,
-                                        new = ?key,
-                                        rebuilds = session.quic_rebuilds,
-                                        "ICE 路径已变化，重建 QUIC 端点"
-                                    );
-                                }
-                                session.quic_endpoint = None;
-                                session.quic_socket = None;
-                                session.quic_relay_attempts = 0;
-                                session.quic_relay_next_at = None;
-                            } else {
-                                warn!(
-                                    peer = %peer,
-                                    old = ?session.quic_path,
-                                    new = ?key,
-                                    "ICE 路径反复变化，不再重建 QUIC 端点（保持当前链路）"
-                                );
                             }
-                            session.quic_path = Some(key);
-                        }
-                        // 只接受**当前会话**通告的指纹。对端进程重启后证书会换，
-                        let peer_quic = pending_quic
-                            .get(peer)
-                            .filter(|quic| quic.received_at >= session.quic_started_at)
-                            .cloned();
-                        let fingerprint = peer_quic.as_ref().map(|quic| quic.fingerprint.clone());
-                        let caps = peer_quic.as_ref().map(PeerQuic::caps).unwrap_or_default();
-                        // 1) 首次创建端点（等到 ICE 提名出路径）。
-                        if session.quic_socket.is_none() {
-                            // 拨号端还需要本会话的对端指纹；accept 端不需要。
-                            if !is_offerer || fingerprint.is_some() {
-                                match hub.build_endpoint(
-                                    &path,
-                                    &session.local_sockets,
-                                    session.turn_client.as_ref(),
-                                ) {
-                                    Ok((endpoint, socket)) => {
+                            // 2) 拨号端按节拍重试（对端可能还没建好端点）。
+                            if is_offerer && session.quic_relay_attempts < 6 {
+                                let due = session
+                                    .quic_relay_next_at
+                                    .map_or(true, |at| Instant::now() >= at);
+                                if due {
+                                    if let (Some(endpoint), Some(fingerprint)) =
+                                        (session.quic_endpoint.clone(), fingerprint)
+                                    {
+                                        session.quic_relay_attempts += 1;
+                                        session.quic_relay_next_at =
+                                            Some(Instant::now() + Duration::from_secs(6));
                                         debug!(
                                             peer = %peer,
                                             local = %path.local,
                                             remote = %path.remote,
-                                            local_kind = ?path.local_kind,
-                                            "QUIC 端点已挂到该会话的 ICE 路径"
+                                            attempt = session.quic_relay_attempts,
+                                            "QUIC 拨号（走该会话的 ICE 路径）"
                                         );
-                                        session.quic_endpoint = Some(endpoint.clone());
-                                        session.quic_socket = Some(socket);
-                                        if !is_offerer {
-                                            // 接受端只起一次；内部的 accept 循环会
-                                            session.quic_accept_task = Some(hub.start_accept(
-                                                peer.clone(),
-                                                endpoint,
-                                                caps,
-                                            ));
-                                            session.quic_relay_attempts = 6;
-                                        }
+                                        hub.start_dial(
+                                            peer.clone(),
+                                            endpoint,
+                                            path.remote,
+                                            fingerprint,
+                                            caps,
+                                        );
                                     }
-                                    Err(error) => {
-                                        let fallbacks = client::quic::note_sctp_fallback();
-                                        if client::quic::strict_mode() {
-                                            tracing::error!(
-                                                %error,
-                                                peer = %peer,
-                                                fallbacks,
-                                                "严格 QUIC 模式：端点创建失败（该会话改走 SCTP）"
-                                            );
-                                        } else {
-                                            warn!(%error, peer = %peer, "QUIC 端点创建失败（该会话走 SCTP）");
-                                        }
-                                        session.quic_relay_attempts = 6;
-                                    }
-                                }
-                            }
-                        }
-                        // 2) 拨号端按节拍重试（对端可能还没建好端点）。
-                        if is_offerer && session.quic_relay_attempts < 6 {
-                            let due = session
-                                .quic_relay_next_at
-                                .map_or(true, |at| Instant::now() >= at);
-                            if due {
-                                if let (Some(endpoint), Some(fingerprint)) =
-                                    (session.quic_endpoint.clone(), fingerprint)
-                                {
-                                    session.quic_relay_attempts += 1;
-                                    session.quic_relay_next_at =
-                                        Some(Instant::now() + Duration::from_secs(6));
-                                    debug!(
-                                        peer = %peer,
-                                        local = %path.local,
-                                        remote = %path.remote,
-                                        attempt = session.quic_relay_attempts,
-                                        "QUIC 拨号（走该会话的 ICE 路径）"
-                                    );
-                                    hub.start_dial(
-                                        peer.clone(),
-                                        endpoint,
-                                        path.remote,
-                                        fingerprint,
-                                        caps,
-                                    );
                                 }
                             }
                         }
@@ -534,23 +561,50 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                 (session.wg_peer.clone(), session.quic_socket.clone())
             {
                 // 不能把这段挂在 session.quic.is_some() 上：QUIC 握手失败
-                if let Some(path) = session.rtc.active_path() {
-                    wireguard.set_ice_route(path.remote, ice);
-                    if session.wg_endpoint != Some(path.remote) {
+                if let Some(path) = active_path {
+                    // 地址不变但 socket 被重建（路径抖动/QUIC 端点刷新/TURN
+                    // 重新分配）时也必须重登记，否则 ice_routes 仍指向旧
+                    // socket，出站包打到已关闭的发送器上。
+                    let socket_changed = !session
+                        .wg_socket
+                        .as_ref()
+                        .is_some_and(|previous| std::sync::Arc::ptr_eq(previous, &ice));
+                    if session.wg_endpoint != Some(path.remote) || socket_changed {
+                        let first = session.wg_endpoint.is_none();
+                        // 远端地址变了：先删旧键，避免路由表随路径抖动增长。
+                        if let Some(previous) = session.wg_endpoint {
+                            if previous != path.remote {
+                                wireguard.remove_ice_route(previous);
+                            }
+                        }
                         session.wg_endpoint = Some(path.remote);
+                        session.wg_socket = Some(ice.clone());
+                        // 只在路径真正变化时改路由表：每次重插会留下旧地址的键，
+                        // 路径抖动时既泄漏内存又让出站包打到过期地址上。
+                        wireguard.set_ice_route(path.remote, ice);
                         if let Err(error) = wireguard
                             .apply_peer(&public_key, &virtual_ip, Some(path.remote), &[])
                             .await
                         {
                             warn!(%error, %peer, "WireGuard 专用端点下发失败");
                         }
-                        // 原始 UDP 不受 QUIC DATAGRAM 1200/1452 限制；
-                        wireguard.set_mtu(1400).await;
+                        // **MTU 只在首次下发时设置一次**：`set_mtu` 走 netsh/
+                        // PowerShell 子进程，路径抖动时反复调用会拖住整个事件
+                        // 循环（实测每 165ms 一次，组网要几分钟才通）。
+                        // 原始 UDP 不受 QUIC DATAGRAM 1200/1452 限制。
+                        if first {
+                            wireguard.set_mtu(1400).await;
+                        }
                     }
                 }
             }
             // **每轮都喂一次待发队列**，不再只等 100ms 定时器。
-            if session.proxy_channel_open && !session.pending_proxy_frames.is_empty() {
+            // QUIC 数据面挂上后 SCTP 的 "proxy" DataChannel 可能已关闭/重建，
+            // 只看 `proxy_channel_open` 会让无会话归属的控制帧（发布请求/
+            // 应答、Hello）永远停在队首——发布就永远 Connected 不了。
+            if (session.quic.is_some() || session.proxy_channel_open)
+                && !session.pending_proxy_frames.is_empty()
+            {
                 session.flush_pending_proxy(flush_budget, backlog_hwm);
             }
             let stage = std::time::Instant::now();
@@ -983,61 +1037,72 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
             }
             // A：入站 UDP（已按 socket 归属打标）→ 交给正确会话推进 str0m，
             inbound = udp_in_rx.recv() => {
-                match inbound {
-                    Some(packet) => {
-                        drive_tagged_udp(&mut sessions, Some(&wireguard), packet);
-                        // 批量排空：QUIC/组网流量每秒上万包，每包一次
-                        for _ in 0..UDP_INBOUND_BATCH - 1 {
-                            match udp_in_rx.try_recv() {
-                                Ok(packet) => {
-                                    drive_tagged_udp(&mut sessions, Some(&wireguard), packet)
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    // 通道关闭 = 所有发送端已被丢弃，于是本分支永远 ready、每次都被
-                    None => {
+                let mut fed: Vec<String> = Vec::new();
+                let mut processed = 0usize;
+                let mut pending = inbound;
+                loop {
+                    let Some(packet) = pending else {
+                        // 通道关闭 = 所有发送端已被丢弃，于是本分支永远 ready、每次都被
                         return Err(anyhow::anyhow!(
                             "UDP 入站汇聚通道已关闭：所有发送端已被丢弃，事件循环退出"
                         ));
+                    };
+                    let peer = packet.peer_id.clone();
+                    if drive_tagged_udp(&mut sessions, Some(&wireguard), packet)
+                        && !fed.contains(&peer)
+                    {
+                        fed.push(peer);
+                    }
+                    processed += 1;
+                    // 每 8 条就排空一次 str0m 输出：dimpl 接收队列只有 30 条，
+                    // 批量喂包后不 poll_output 会丢记录并让 SCTP cwnd 塌缩。
+                    if processed % INBOUND_FLUSH_EVERY == 0 {
+                        flush_fed_sessions(&mut sessions, &mut fed).await;
+                    }
+                    if processed >= UDP_INBOUND_BATCH {
+                        break;
+                    }
+                    match udp_in_rx.try_recv() {
+                        Ok(next) => pending = Some(next),
+                        Err(_) => break,
                     }
                 }
+                flush_fed_sessions(&mut sessions, &mut fed).await;
             }
             // A2：经 TURN Relay 转发回来的报文（已按 TURN 控制连接归属打标），
             turn_inbound = turn_in_rx.recv() => {
-                match turn_inbound {
-                    Some((peer, packet)) => {
-                        // QUIC-over-TURN：同一份 TURN 分配上，QUIC 报文与
-                        let looks_quic =
-                            packet.data.first().is_some_and(|byte| byte & 0x40 != 0);
-                        if looks_quic {
-                            // QUIC 数据面复用 ICE 路径：中继报文交给该会话的
-                            if let Some(socket) = sessions
-                                .get(&peer)
-                                .and_then(|session| session.quic_socket.clone())
-                            {
-                                socket.deliver(packet.data, packet.peer_addr);
-                                continue;
-                            }
-                        }
-                        if looks_like_wireguard(&packet.data)
-                            && wireguard.deliver_wg(packet.peer_addr, &packet.data)
-                        {
-                            continue;
-                        }
-                        match sessions.get_mut(&peer) {
-                            Some(session) => session.handle_turn_input(&packet.data, packet.peer_addr),
-                            None => warn!(peer = %peer, "TURN 入站报文所属会话已不存在"),
-                        }
-                    }
+                // 与 UDP 入站一致：一次最多排空 64 个，避免每包一次 select
+                // 轮转把中继吞吐卡在“每轮 1 包”。中继大流量（RDP/发布）
+                // 的接收侧主要瓶颈就在这里。
+                let Some((peer, packet)) = turn_inbound else {
                     // 通道关闭 = 所有发送端已被丢弃，于是本分支永远 ready、每次都被
-                    None => {
-                        return Err(anyhow::anyhow!(
-                            "TURN 控制入站汇聚通道已关闭：所有发送端已被丢弃，事件循环退出"
-                        ));
+                    return Err(anyhow::anyhow!(
+                        "TURN 控制入站汇聚通道已关闭：所有发送端已被丢弃，事件循环退出"
+                    ));
+                };
+                let mut fed: Vec<String> = Vec::new();
+                let mut processed = 0usize;
+                let mut pending = Some((peer, packet));
+                loop {
+                    let Some((peer, packet)) = pending else { break };
+                    if route_turn_inbound(&mut sessions, wireguard.as_ref(), peer.clone(), packet)
+                        && !fed.contains(&peer)
+                    {
+                        fed.push(peer);
+                    }
+                    processed += 1;
+                    if processed % INBOUND_FLUSH_EVERY == 0 {
+                        flush_fed_sessions(&mut sessions, &mut fed).await;
+                    }
+                    if processed >= TURN_INBOUND_BATCH {
+                        break;
+                    }
+                    match turn_in_rx.try_recv() {
+                        Ok(next) => pending = Some(next),
+                        Err(_) => break,
                     }
                 }
+                flush_fed_sessions(&mut sessions, &mut fed).await;
             }
             // B：信令消息可能更改会话状态，也可能需要立即回送 SDP Answer。
             frame = async {
@@ -1095,6 +1160,14 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                     %from,
                                                     "TURN 控制连接已断开，移除会话以便重新分配中继"
                                                 );
+                                                // 必须先把依赖该通道的服务置回
+                                                // Disconnected：否则 access 行停在
+                                                // CONNECTED，不会进入候选集，重建
+                                                // 后的 ConnectRequest 永远不会发。
+                                                service_manager
+                                                    .mark_services_channel_down_for(&from)
+                                                    .await;
+                                                service_manager.handle_visitor_gone(&from).await;
                                                 sessions.remove(&from);
                                                 offers_sent.remove(&from);
                                             }
@@ -1109,15 +1182,39 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                     .await;
                                                 let is_initiator =
                                                     sessions.get(&from).expect("会话存在").is_initiator;
+                                                // 对端重启后重新 Offer：同样按对端 host 候选
+                                                // 收敛本端网卡（与首次新建会话一致）。
+                                                let rebuild_local = {
+                                                    let remote_hosts =
+                                                        client::transport::remote_host_ips_from_sdp(&offer);
+                                                    let refined = client::transport::refine_local_ips_for_remote(
+                                                        &host.env.local_ips,
+                                                        &remote_hosts,
+                                                    );
+                                                    (refined != host.env.local_ips).then_some(refined)
+                                                };
                                                 sessions
                                                     .get_mut(&from)
                                                     .expect("会话存在")
-                                                    .rebuild(&host.env, is_initiator)?;
+                                                    .rebuild(&host.env, is_initiator, rebuild_local.as_deref())?;
                                                 offers_sent.remove(&from);
                                             }
                                             // 首次收到该 Peer 的 Offer：按"该 Peer 是否
                                             if !sessions.contains(&from) {
                                                 let is_initiator = offer_targets.contains(&from);
+                                                // 响应方：按对端 Offer 的 host 候选把本端组网
+                                                // 网卡收敛到能直达对端的那块（避免 WLAN NAT
+                                                // 回环/无关虚拟网卡）。发起方此时尚不知道对端
+                                                // 网段，走配置 local_ip 或自动。
+                                                let local_ips_override = {
+                                                    let remote_hosts =
+                                                        client::transport::remote_host_ips_from_sdp(&offer);
+                                                    let refined = client::transport::refine_local_ips_for_remote(
+                                                        &host.env.local_ips,
+                                                        &remote_hosts,
+                                                    );
+                                                    (refined != host.env.local_ips).then_some(refined)
+                                                };
                                                 host
                                                     .ensure(
                                                         &mut sessions,
@@ -1125,7 +1222,22 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                         &mut udp_in_rx,
                                                         &from,
                                                         is_initiator,
+                                                        local_ips_override,
                                                     )
+                                                    .await?;
+                                            }
+                                            // 应答端：把 TURN 分配对齐到 Offer 里
+                                            // 发起端的 Relay 服务器，否则两端跨服
+                                            // 务器时 CreatePermission 必然 443。
+                                            let align_ip = sessions.get(&from).and_then(|session| {
+                                                crate::turn::relay_alignment_target(
+                                                    &offer,
+                                                    session.is_initiator,
+                                                    session.turn_aligned,
+                                                )
+                                            });
+                                            if let Some(relay_ip) = align_ip {
+                                                host.align_relay_to(&mut sessions, &from, relay_ip)
                                                     .await?;
                                             }
                                             match sessions.get_mut(&from) {
@@ -1149,20 +1261,56 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                     if let Err(error) = session.rtc.accept_answer(&answer) {
                                                         warn!(%error, peer = %from, "无法处理远端 SDP Answer");
                                                     }
+                                                    // 发起方：发出 Offer 时不知道对端网段；拿到 Answer
+                                                    // 后若存在能直达对端 host 候选的更优本端网卡，就
+                                                    // 标记一次重协商（由主循环重建并按新网卡重新 Offer）。
+                                                    // 每个 Peer 只做一次，且失败后走"自动"回退，避免抖动。
+                                                    if session.is_initiator && !session.renegotiated {
+                                                        let remote_hosts =
+                                                            client::transport::remote_host_ips_from_sdp(&answer);
+                                                        let refined = client::transport::refine_local_ips_for_remote(
+                                                            &host.env.local_ips,
+                                                            &remote_hosts,
+                                                        );
+                                                        if refined != host.env.local_ips {
+                                                            info!(
+                                                                peer = %from,
+                                                                local_ip_count = refined.len(),
+                                                                "发起方按对端 host 候选触发一次网卡重协商"
+                                                            );
+                                                            session.renegotiate_to = Some(refined);
+                                                        }
+                                                    }
                                                 }
                                                 None => warn!(%from, "收到无会话 Peer 的 SDP Answer，已忽略"),
                                             }
                                         }
                                         SignalMessage::IceCandidate { from, candidate, .. } => {
-                                            match sessions.get_mut(&from) {
-                                                Some(session) => {
-                                                    if let Err(error) =
-                                                        session.rtc.add_remote_candidate(&candidate)
-                                                    {
-                                                        warn!(%error, peer = %from, "无法处理远端 ICE Candidate");
+                                            let our_relay_ip = sessions
+                                                .get(&from)
+                                                .and_then(|session| session.turn_relayed)
+                                                .map(|addr| addr.ip());
+                                            if !crate::turn::relay_candidate_matches(
+                                                &candidate,
+                                                our_relay_ip,
+                                            ) {
+                                                debug!(
+                                                    peer = %from,
+                                                    %candidate,
+                                                    "忽略跨 TURN 服务器的 relay 候选（权限必然 443）"
+                                                );
+                                            } else {
+                                                match sessions.get_mut(&from) {
+                                                    Some(session) => {
+                                                        if let Err(error) = session
+                                                            .rtc
+                                                            .add_remote_candidate(&candidate)
+                                                        {
+                                                            warn!(%error, peer = %from, "无法处理远端 ICE Candidate");
+                                                        }
                                                     }
+                                                    None => warn!(%from, "收到无会话 Peer 的 ICE Candidate，已忽略"),
                                                 }
-                                                None => warn!(%from, "收到无会话 Peer 的 ICE Candidate，已忽略"),
                                             }
                                         }
                                         SignalMessage::QuicHello { from, fingerprint, control, datagram, .. } => {
@@ -1176,6 +1324,19 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                     datagram,
                                                 },
                                             );
+                                            // 会话可能已经挂好 QUIC：迟到的 hello
+                                            // 必须能启用控制流/DATAGRAM，不能只
+                                            // 存在 pending 表里等下一次重建。
+                                            if let Some(session) = sessions.get(&from) {
+                                                if let Some(quic) = session.quic.as_ref() {
+                                                    quic.update_caps(
+                                                        client::quic::hub::QuicCaps {
+                                                            control,
+                                                            datagram,
+                                                        },
+                                                    );
+                                                }
+                                            }
                                             debug!(
                                                 peer = %from,
                                                 control,
@@ -1753,7 +1914,7 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                 }
                             }
                             if let Some((proto, port)) = dynamic_entries.remove(service_id) {
-                                if !matches!(proto.as_str(), "http" | "https") {
+                                if !common::is_web_publish_proto(&proto) {
                                     client::wireguard::firewall::remove_publish_port(
                                         &proto, port,
                                     );
@@ -1923,63 +2084,88 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                             &peer_id,
                         );
                         // 会话对端已离线/被拉黑，或底层连接已断开/从未建立
-                        let stale: Vec<(String, bool, bool)> = sessions
+                        let stale: Vec<(String, bool, bool, bool, bool, bool)> = sessions
                             .iter()
-                            .filter(|(peer, session)| {
+                            .filter_map(|(peer, session)| {
                                 // `queried` 门控：精准查询只覆盖与本端服务
                                 let peer_gone = queried.contains(peer.as_str())
                                     && !online.contains(peer.as_str());
                                 let peer_gone =
                                     peer_gone || blacklisted.contains(peer.as_str());
                                 // 只看完整建链会在中继链路上误杀：ICE 刚完成、
-                                let link_dead = !session.session_connected()
-                                    && !session.link_progressing();
-                                peer_gone || link_dead || session.turn_relay_lost()
-                            })
-                            .map(|(peer, session)| {
-                                (
-                                    peer.clone(),
-                                    session.is_initiator,
-                                    session.turn_relay_lost(),
-                                )
+                                let connected = session.session_connected();
+                                let link_dead = !connected && !session.link_progressing();
+                                let relay_lost = session.turn_relay_lost();
+                                let forced = forced_peers.contains(peer.as_str());
+                                // 对端离线且连接已断开：会话保留（待其上线后
+                                // 复用/重建），但绝不能每轮刷新都重建一次——
+                                // 那会每 5 秒销毁重建 WebRTC 会话并刷屏告警。
+                                let stale = relay_lost
+                                    || forced
+                                    || (peer_gone && !connected)
+                                    || (!peer_gone && link_dead);
+                                stale.then(|| {
+                                    (
+                                        peer.clone(),
+                                        session.is_initiator,
+                                        relay_lost,
+                                        forced,
+                                        peer_gone,
+                                        link_dead,
+                                    )
+                                })
                             })
                             .collect();
-                        for (peer, is_initiator, relay_lost) in stale {
+                        for (peer, is_initiator, relay_lost, forced, peer_gone, link_dead) in stale
+                        {
                             service_manager.mark_services_channel_down_for(&peer).await;
                             // 该 Peer 的会话已失效（离线/链路断开）或被用户主动
                             service_manager.handle_visitor_gone(&peer).await;
-                            if relay_lost {
-                                // TURN 控制连接已断开：分配被服务器释放，
-                                sessions.remove(&peer);
-                                offers_sent.remove(&peer);
-                                warn!(
-                                    peer = %peer,
-                                    "TURN 控制连接已断开，丢弃会话以便重新分配中继并重新协商"
-                                );
-                                continue;
+                            match stale_session_action(relay_lost, forced, peer_gone, link_dead) {
+                                StaleSessionAction::DropRelay => {
+                                    // TURN 控制连接已断开：分配被服务器释放，
+                                    sessions.remove(&peer);
+                                    offers_sent.remove(&peer);
+                                    warn!(
+                                        peer = %peer,
+                                        "TURN 控制连接已断开，丢弃会话以便重新分配中继并重新协商"
+                                    );
+                                }
+                                StaleSessionAction::DropForced => {
+                                    // 用户点“断开”：直接移除会话，让对端也观察到
+                                    sessions.remove(&peer);
+                                    offers_sent.remove(&peer);
+                                    ever_connected.remove(&peer);
+                                    let _ = service_event_tx.try_send(ServiceEvent::Audit(
+                                        shared_control::commercial::AuditEvent {
+                                            kind: "p2p.disconnect".to_owned(),
+                                            peer_id: peer.clone(),
+                                            detail: "user requested disconnect".to_owned(),
+                                            occurred_at: shared_control::models::now_secs(),
+                                        },
+                                    ));
+                                    info!(peer = %peer, "已按用户请求断开 Peer 会话");
+                                }
+                                StaleSessionAction::Rebuild => {
+                                    warn!(
+                                        peer = %peer,
+                                        "会话已失效，销毁重建该 Peer 的 WebRTC 会话"
+                                    );
+                                    sessions
+                                        .get_mut(&peer)
+                                        .expect("遍历得到的会话仍在")
+                                        .rebuild(&host.env, is_initiator, None)?;
+                                    offers_sent.remove(&peer);
+                                }
+                                StaleSessionAction::Keep => {
+                                    // 对端离线：保留会话等待其重新上线；只有
+                                    // 在线但链路确实僵死时才重建（由上分支处理）。
+                                    debug!(
+                                        peer = %peer,
+                                        "对端离线，保留 WebRTC 会话待其上线后再处理"
+                                    );
+                                }
                             }
-                            if forced_peers.contains(&peer) {
-                                // 用户点“断开”：直接移除会话，让对端也观察到
-                                sessions.remove(&peer);
-                                offers_sent.remove(&peer);
-                                ever_connected.remove(&peer);
-                                let _ = service_event_tx.try_send(ServiceEvent::Audit(
-                                    shared_control::commercial::AuditEvent {
-                                        kind: "p2p.disconnect".to_owned(),
-                                        peer_id: peer.clone(),
-                                        detail: "user requested disconnect".to_owned(),
-                                        occurred_at: shared_control::models::now_secs(),
-                                    },
-                                ));
-                                info!(peer = %peer, "已按用户请求断开 Peer 会话");
-                                continue;
-                            }
-                            warn!(peer = %peer, "会话已失效，销毁重建该 Peer 的 WebRTC 会话");
-                            sessions
-                                .get_mut(&peer)
-                                .expect("遍历得到的会话仍在")
-                                .rebuild(&host.env, is_initiator)?;
-                            offers_sent.remove(&peer);
                         }
                         // 中转路由自愈（每 60 秒）：
                         if last_transit_resync.elapsed() >= Duration::from_secs(60) {
@@ -2044,10 +2230,62 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                             quic_hub.as_ref(),
                         )
                         .await?;
+                        // 发起方按对端网卡重协商：拿到 Answer 后若存在能直达对端的
+                        // 更优本端网卡，重建会话（用收敛后的网卡）并按新候选重新 Offer。
+                        let renegotiate: Vec<(String, Vec<std::net::IpAddr>)> = sessions
+                            .iter()
+                            .filter_map(|(peer, session)| {
+                                session.renegotiate_to.clone().map(|ips| (peer.clone(), ips))
+                            })
+                            .collect();
+                        for (target, ips) in renegotiate {
+                            let offer = match sessions.get_mut(&target) {
+                                Some(session) => {
+                                    session.renegotiate_to = None;
+                                    if let Err(error) = session.rebuild(&host.env, true, Some(ips.as_slice())) {
+                                        warn!(%error, target = %target, "按对端网卡重建会话失败，放弃重协商");
+                                        None
+                                    } else {
+                                        // rebuild 会重置"已重协商"旗标；成功发起后置回，
+                                        // 防止新 Answer 再次触发（重协商死循环）。而后续
+                                        // 因断线做的普通 rebuild 会再清零，从而重启后可自愈。
+                                        session.renegotiated = true;
+                                        let _ = session.rtc.create_data_channel("proxy");
+                                        session.is_initiator = true;
+                                        match session.rtc.create_offer() {
+                                            Ok(offer) => Some(offer),
+                                            Err(error) => {
+                                                warn!(%error, target = %target, "创建重协商 SDP Offer 失败");
+                                                None
+                                            }
+                                        }
+                                    }
+                                }
+                                None => None,
+                            };
+                            let Some(offer) = offer else { continue };
+                            if let Err(error) = send_signal(
+                                &mut ws,
+                                &SignalMessage::SdpOffer {
+                                    from: peer_id.clone(),
+                                    to: target.clone(),
+                                    offer,
+                                },
+                            )
+                            .await
+                            {
+                                warn!(%error, target = %target, "发送重协商 SDP Offer 失败");
+                            } else {
+                                offers_sent.insert(target.clone());
+                                let _ = advertise_quic_params(&mut ws, &peer_id, &target, quic_hub.as_ref()).await;
+                            }
+                        }
                         // 通道已打开的会话补发发布请求（帧按目标分组路由到
                         let open_peers: Vec<String> = sessions
                             .iter()
-                            .filter(|(_, session)| session.proxy_channel_open)
+                            .filter(|(_, session)| {
+                                session.quic.is_some() || session.proxy_channel_open
+                            })
                             .map(|(peer, _)| peer.clone())
                             .collect();
                         if !open_peers.is_empty() {
@@ -2200,57 +2438,67 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                 if !local_bridge.overflow_above_high_water()
                     && !target_bridge.overflow_above_high_water() =>
             {
-                match inbound {
-                    Some((sender, _channel_id, data)) => {
-                        // 数据面帧的解码与分发独立成 `frames` 模块：授权门、
-                        let data_len = data.len();
-                        let stage = std::time::Instant::now();
-                        let sender_log = sender.clone();
-                        let result = frames::handle_channel_data(
-                            frames::FrameCtx {
-                                sessions: &mut sessions,
-                                service_manager: &service_manager,
-                                tcp_session_owner: &mut tcp_session_owner,
-                                tcp_session_service: &mut tcp_session_service,
-                                dynamic_entries: &mut dynamic_entries,
-                                served_listeners: &served_listeners,
-                                access_listeners: &mut access_listeners,
-                                udp_proxy_listeners: &mut udp_proxy_listeners,
-                                own_hello: &mut own_hello,
-                                access_routes: &access_routes,
-                                local_bridge: &local_bridge,
-                                target_bridge: &target_bridge,
-                                proxy_target: &proxy_target,
-                                udp_proxy_target: &udp_proxy_target,
-                                proxy_out_tx: &control_out,
-                                udp_out_tx: &udp_out_tx,
-                                policy_manager: &policy_manager,
-                                verify_token: &verify_token,
-                                wireguard: &wireguard,
-                                bandwidth: &bandwidth,
-                                latency_probes: &latency_probes,
-                            },
-                            sender,
-                            data,
-                        )
-                        .await;
-                        let stage_ms = stage.elapsed().as_millis();
-                        if stage_ms as u64 >= client::session::PeerSession::STAGE_WARN_MS {
-                            warn!(
-                                ms = stage_ms,
-                                peer = %sender_log,
-                                bytes = data_len,
-                                "[LoopStage] handle_channel_data 耗时过长"
-                            );
+                // 与 UDP 入站一致：一次最多排空 64 帧再回到 select。
+                // 每轮只处理 1 帧会把 SCTP 数据面的接收速率卡在
+                // “循环次数 × 帧长”，发布/RDP 文件通道因此只有几百 KB/s。
+                let mut next = inbound;
+                for _ in 0..64 {
+                    match next {
+                        Some((sender, _channel_id, data)) => {
+                            // 数据面帧的解码与分发独立成 `frames` 模块：授权门、
+                            let data_len = data.len();
+                            let stage = std::time::Instant::now();
+                            let sender_log = sender.clone();
+                            let result = frames::handle_channel_data(
+                                frames::FrameCtx {
+                                    sessions: &mut sessions,
+                                    service_manager: &service_manager,
+                                    tcp_session_owner: &mut tcp_session_owner,
+                                    tcp_session_service: &mut tcp_session_service,
+                                    dynamic_entries: &mut dynamic_entries,
+                                    served_listeners: &served_listeners,
+                                    access_listeners: &mut access_listeners,
+                                    udp_proxy_listeners: &mut udp_proxy_listeners,
+                                    own_hello: &mut own_hello,
+                                    access_routes: &access_routes,
+                                    local_bridge: &local_bridge,
+                                    target_bridge: &target_bridge,
+                                    proxy_target: &proxy_target,
+                                    udp_proxy_target: &udp_proxy_target,
+                                    proxy_out_tx: &control_out,
+                                    udp_out_tx: &udp_out_tx,
+                                    policy_manager: &policy_manager,
+                                    verify_token: &verify_token,
+                                    wireguard: &wireguard,
+                                    bandwidth: &bandwidth,
+                                    latency_probes: &latency_probes,
+                                },
+                                sender,
+                                data,
+                            )
+                            .await;
+                            let stage_ms = stage.elapsed().as_millis();
+                            if stage_ms as u64 >= client::session::PeerSession::STAGE_WARN_MS {
+                                warn!(
+                                    ms = stage_ms,
+                                    peer = %sender_log,
+                                    bytes = data_len,
+                                    "[LoopStage] handle_channel_data 耗时过长"
+                                );
+                            }
+                            result?;
                         }
-                        result?;
+                        // 主循环持有 channel_data_tx，正常不会关闭；真关了就说明有
+                        None => {
+                            return Err(anyhow::anyhow!(
+                                "TCP 代理 DataChannel 帧通道已关闭：所有发送端已被丢弃，事件循环退出"
+                            ));
+                        }
                     }
-                    // 主循环持有 channel_data_tx，正常不会关闭；真关了就说明有
-                    None => {
-                        return Err(anyhow::anyhow!(
-                            "TCP 代理 DataChannel 帧通道已关闭：所有发送端已被丢弃，事件循环退出"
-                        ));
-                    }
+                    next = match channel_data_rx.try_recv() {
+                        Ok(item) => Some(item),
+                        Err(_) => break,
+                    };
                 }
             }
             // 桥接产出的代理帧经共享通道送出：按路由目标分发到对应 Peer
@@ -2313,6 +2561,7 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                         route_routed_frame(
                             &mut sessions,
                             &mut tcp_session_owner,
+                            &mut tcp_session_service,
                             &mut dropped_unknown,
                             routed,
                         )
@@ -2346,7 +2595,7 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                     last_publish_retry = tokio::time::Instant::now();
                     let any_open = sessions
                         .iter()
-                        .any(|(_, session)| session.proxy_channel_open);
+                        .any(|(_, session)| session.quic.is_some() || session.proxy_channel_open);
                     if any_open {
                         send_pending_publishes(
                             &service_manager,
@@ -2360,7 +2609,9 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                 }
                 let mut any_pending = false;
                 for (peer, session) in sessions.iter_mut() {
-                    if session.proxy_channel_open && !session.pending_proxy_frames.is_empty() {
+                    if (session.quic.is_some() || session.proxy_channel_open)
+                        && !session.pending_proxy_frames.is_empty()
+                    {
                         any_pending = true;
                         session.flush_pending_proxy(flush_budget, backlog_hwm);
                     }
@@ -2457,6 +2708,15 @@ pub const PROXY_STATS_LOG_EVERY: u64 = 50;
 
 /// 主循环每轮最多排空的**入站 UDP 报文**数。
 pub const UDP_INBOUND_BATCH: usize = 64;
+
+/// TURN 入站每轮最多喂给 str0m 的包数。
+///
+/// **必须小于 dimpl 的 DTLS 接收队列上限**（`max_queue_rx = 30`；
+/// dimpl 0.7.5 默认值，`str0m-wincrypto` 未暴露配置入口）。超过上限的
+/// 记录会在 `handle_input` 里被丢弃（`Receive queue full`），SCTP 重传 +
+/// 拥塞塌窗，中继大文件吞吐会掉到 0.6 MB/s 量级，随后会话被判定失效重建。
+/// 16 给乱序/重传留了余量，同时保留批量摊薄循环开销的收益。
+pub const TURN_INBOUND_BATCH: usize = 16;
 
 /// 被动 RDP 接入后多久没有任何通道建立就视为握手失败（秒）。
 pub const PASSIVE_RDP_HANDSHAKE_TIMEOUT_SECS: i64 = 60;
@@ -2716,6 +2976,105 @@ pub struct SessionHost {
 }
 
 impl SessionHost {
+    /// 把一个已分配好的 TURN 客户端装进会话：登记 Relay 候选者、转发
+    /// 入站数据。调用方保证会话此前没有有效 TURN 客户端。
+    fn install_turn_client(&self, session: &mut PeerSession, peer_id: &str, mut client: TurnClient) {
+        let relayed = client.relayed_addr;
+        let base = client.local_addr;
+        let inbound = client.take_inbound();
+        session.turn_client = Some(client);
+        session.turn_relayed = Some(relayed);
+        session.relay_announced = false;
+        if let Err(error) = session.rtc.add_relayed_candidate(base, relayed) {
+            warn!(%error, peer = %peer_id, "Relay 候选者注册失败");
+        }
+        let tx = self.turn_in_tx.clone();
+        let tag = peer_id.to_owned();
+        tokio::spawn(async move {
+            let mut inbound = inbound;
+            while let Some(packet) = inbound.recv().await {
+                if tx.send((tag.clone(), packet)).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// 应答端把本会话的 TURN 分配对齐到发起端的 Relay 服务器。
+    ///
+    /// TURN 的 CreatePermission 只允许同一台服务器上的 Relay 地址，跨服务器
+    /// 的候选会得到 443。Offer 里已经带了对端的 Relay 地址，因此在
+    /// `accept_remote_offer` 之前把本端也分配过去，双方就落在同一台 TURN 上。
+    /// 只对**非发起方**调用；每个会话最多对齐一次。
+    async fn align_relay_to(
+        &self,
+        sessions: &mut SessionManager,
+        peer_id: &str,
+        target: IpAddr,
+    ) -> Result<()> {
+        let Some(session) = sessions.get(peer_id) else {
+            return Ok(());
+        };
+        if session.turn_aligned {
+            return Ok(());
+        }
+        if session.turn_relayed.is_some_and(|addr| addr.ip() == target) {
+            if let Some(session) = sessions.get_mut(peer_id) {
+                session.turn_aligned = true;
+            }
+            return Ok(());
+        }
+        let turn_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        let Some(client) = crate::turn::connect_relay_for_ip(
+            &self.env.relays,
+            target,
+            turn_bind,
+            crate::turn::TURN_ALLOCATE_TIMEOUT,
+        )
+        .await
+        else {
+            debug!(
+                peer = %peer_id,
+                target = %target,
+                "对端 Relay 服务器不在本端中继列表里，保留当前 TURN 分配"
+            );
+            return Ok(());
+        };
+        let relayed = client.relayed_addr;
+        let old = {
+            let Some(session) = sessions.get_mut(peer_id) else {
+                let _ = client.close().await;
+                return Ok(());
+            };
+            // 应答端在 ensure 阶段不分配 TURN；这里正常是第一次安装。
+            // 若已有旧客户端（角色切换等边角情况），先摘掉再装新的。
+            let old = session.turn_client.take();
+            let had_old = old.is_some();
+            session.turn_relayed = None;
+            session.relay_announced = false;
+            self.install_turn_client(session, peer_id, client);
+            session.turn_aligned = true;
+            if had_old {
+                // 旧 Relay 候选者还在 RtcEngine 里；重建一次，只保留新候选。
+                // 此刻尚未 accept_remote_offer，重建是安全的。
+                let is_initiator = session.is_initiator;
+                session.rebuild(&self.env, is_initiator, None)?;
+                session.turn_aligned = true;
+            }
+            old
+        };
+        if let Some(old) = old {
+            let _ = old.close().await;
+        }
+        info!(
+            peer = %peer_id,
+            relayed = %relayed,
+            target = %target,
+            "应答端已对齐到发起端的 TURN 服务器"
+        );
+        Ok(())
+    }
+
     /// 确保 `peer_id` 有一条就绪会话：不存在则创建（独立 socket + 引擎 +
     #[allow(clippy::too_many_arguments)]
     async fn ensure(
@@ -2725,10 +3084,24 @@ impl SessionHost {
         udp_in_rx: &mut mpsc::Receiver<TaggedUdpInbound>,
         peer_id: &str,
         is_initiator: bool,
+        local_ips_override: Option<Vec<std::net::IpAddr>>,
     ) -> Result<()> {
         if sessions.contains(peer_id) {
             return Ok(());
         }
+        // 响应方：已从对端 Offer 推断出应使用的本端网卡；其余情况沿用全局列表。
+        let env_owned;
+        let env = if let Some(ips) = local_ips_override {
+            info!(peer = %peer_id, local_ip_count = ips.len(), "按对端 host 候选收敛本端组网网卡");
+            env_owned = SessionEnv {
+                local_ips: ips,
+                relays: self.env.relays.clone(),
+                stuns: self.env.stuns.clone(),
+            };
+            &env_owned
+        } else {
+            &self.env
+        };
         // 会话通道 → 共享打标通道的转发任务：帧先打上归属 Peer 再进共享
         let (sess_tx, mut sess_rx) = mpsc::channel::<(ChannelId, Vec<u8>)>(64);
         let tag = peer_id.to_owned();
@@ -2753,7 +3126,7 @@ impl SessionHost {
 
         let sent = {
             let session = sessions
-                .get_or_create(peer_id, &self.env, sess_tx, sess_udp_tx, is_initiator)
+                .get_or_create(peer_id, env, sess_tx, sess_udp_tx, is_initiator)
                 .await?;
             // 每条会话的 socket 各配一个接收任务，入站报文打上归属标签。
             udp_registry.register_and_spawn(
@@ -2761,12 +3134,12 @@ impl SessionHost {
                 &session.local_sockets,
                 self.udp_in_tx.clone(),
             );
-            session.send_stun_probes(&self.env.stuns).await
+            session.send_stun_probes(&env.stuns).await
         };
         info!(
             peer = %peer_id,
             sent,
-            stuns = self.env.stuns.len(),
+            stuns = env.stuns.len(),
             "已为该 Peer 建立独立 WebRTC 会话（STUN 探测已发出）"
         );
         let _ = self.audit_tx.try_send(ServiceEvent::Audit(
@@ -2784,59 +3157,61 @@ impl SessionHost {
 
         // STUN 首轮收集与 TURN 分配并行：探测响应经共享打标通道回来，pump
         let stun_deadline = Instant::now() + STUN_FIRST_ROUND_TIMEOUT;
-        // TURN 控制 socket 用通配源地址：源地址交给路由表决定，不能钉死到
-        let turn_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-        let turn_fut = connect_first_working(&self.env.relays, turn_bind, TURN_ALLOCATE_TIMEOUT);
-        tokio::pin!(turn_fut);
-        let mut turn_done = false;
         let mut turn_client = None;
-        while Instant::now() < stun_deadline
-            && sessions
-                .get(peer_id)
-                .is_some_and(|session| !session.stun_probe.is_empty())
-        {
-            tokio::select! {
-                client = &mut turn_fut, if !turn_done => {
-                    turn_client = client;
-                    turn_done = true;
+        if is_initiator {
+            // TURN 控制 socket 用通配源地址：源地址交给路由表决定，不能钉死到
+            let turn_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+            let turn_fut = connect_first_working(&self.env.relays, turn_bind, TURN_ALLOCATE_TIMEOUT);
+            tokio::pin!(turn_fut);
+            let mut turn_done = false;
+            while Instant::now() < stun_deadline
+                && sessions
+                    .get(peer_id)
+                    .is_some_and(|session| !session.stun_probe.is_empty())
+            {
+                tokio::select! {
+                    client = &mut turn_fut, if !turn_done => {
+                        turn_client = client;
+                        turn_done = true;
+                    }
+                    packet = udp_in_rx.recv() => match packet {
+                        Some(packet) => {
+                            let _ = drive_tagged_udp(sessions, None, packet);
+                        }
+                        // 所有接收任务都已退出（不应发生：转发器持有发送端）。
+                        None => break,
+                    },
+                    _ = sleep_until(tokio::time::Instant::from_std(stun_deadline)) => break,
                 }
-                packet = udp_in_rx.recv() => match packet {
-                    Some(packet) => drive_tagged_udp(sessions, None, packet),
-                    // 所有接收任务都已退出（不应发生：转发器持有发送端）。
-                    None => break,
-                },
-                _ = sleep_until(tokio::time::Instant::from_std(stun_deadline)) => break,
             }
-        }
-        // TURN 若在 STUN 等待期间尚未完成，这里补等（自带每中继超时上限）。
-        if !turn_done {
-            turn_client = (&mut turn_fut).await;
+            // TURN 若在 STUN 等待期间尚未完成，这里补等（自带每中继超时上限）。
+            if !turn_done {
+                turn_client = (&mut turn_fut).await;
+            }
+        } else {
+            // 应答端不在本地先分配 TURN：TURN 权限跨服务器不可用，等收到
+            // Offer 后按发起端的 Relay 服务器对齐（见 align_relay_to）。
+            // 这里只等首轮 STUN 响应，保持与发起端一致的建链时序。
+            while Instant::now() < stun_deadline
+                && sessions
+                    .get(peer_id)
+                    .is_some_and(|session| !session.stun_probe.is_empty())
+            {
+                tokio::select! {
+                    packet = udp_in_rx.recv() => match packet {
+                        Some(packet) => {
+                            let _ = drive_tagged_udp(sessions, None, packet);
+                        }
+                        None => break,
+                    },
+                    _ = sleep_until(tokio::time::Instant::from_std(stun_deadline)) => break,
+                }
+            }
         }
 
-        if let Some(mut client) = turn_client {
-            let relayed = client.relayed_addr;
-            // str0m 0.24 的 Relay 候选者必须带 related-address：即发起
-            let base = client.local_addr;
-            info!(peer = %peer_id, relayed = %relayed, base = %base, "Relay 候选者已注册");
-            // 先取走入站接收端再移动 client：会话持有 client 只是为了
-            let inbound = client.take_inbound();
-            if let Some(session) = sessions.get_mut(peer_id) {
-                if let Err(error) = session.rtc.add_relayed_candidate(base, relayed) {
-                    warn!(%error, peer = %peer_id, "Relay 候选者注册失败");
-                }
-                session.turn_relayed = Some(relayed);
-                session.turn_client = Some(client);
-            }
-            let tx = self.turn_in_tx.clone();
-            let tag = peer_id.to_owned();
-            tokio::spawn(async move {
-                let mut inbound = inbound;
-                while let Some(packet) = inbound.recv().await {
-                    if tx.send((tag.clone(), packet)).await.is_err() {
-                        break;
-                    }
-                }
-            });
+        if let (Some(client), Some(session)) = (turn_client, sessions.get_mut(peer_id)) {
+            info!(peer = %peer_id, relayed = %client.relayed_addr, "Relay 候选者已注册");
+            self.install_turn_client(session, peer_id, client);
         }
         Ok(())
     }
@@ -2848,11 +3223,15 @@ fn looks_like_wireguard(data: &[u8]) -> bool {
     data.len() >= 32 && matches!(data[0], 1..=4) && data[1] == 0 && data[2] == 0 && data[3] == 0
 }
 
+/// 返回值 = 这条报文是否被喂进了 str0m（DTLS/SCTP）。
+///
+/// 调用方（事件循环的批量入站分支）据此决定要不要立刻排空输出：
+/// QUIC/WireGuard/STUN 报文不经过 dimpl，无需为它们付 `flush_transmit` 的开销。
 fn drive_tagged_udp(
     sessions: &mut SessionManager,
     wireguard: Option<&client::wireguard::runtime::WireGuardRuntime>,
     packet: TaggedUdpInbound,
-) {
+) -> bool {
     let TaggedUdpInbound { peer_id, inner } = packet;
     // QUIC 数据面复用 ICE 路径：按 QUIC 固定位（首字节 0x40）解复用，
     if inner.data.first().is_some_and(|byte| byte & 0x40 != 0) {
@@ -2861,23 +3240,87 @@ fn drive_tagged_udp(
             .and_then(|session| session.quic_socket.clone())
         {
             socket.deliver(inner.data, inner.from);
-            return;
+            return false;
         }
     }
     // WireGuard 专用传输：原始 UDP 包（WG 类型字节）直接投给 gotatun。
     if looks_like_wireguard(&inner.data)
         && wireguard.is_some_and(|wg| wg.deliver_wg(inner.from, &inner.data))
     {
-        return;
+        return false;
     }
     if let Some((owner, base, public)) = sessions.accept_stun_response(inner.from, &inner.data) {
         sessions.register_srflx(&owner, base, public);
-        return;
+        return false;
     }
     match sessions.get_mut(&peer_id) {
-        Some(session) => session.handle_input(&inner.data, inner.from, inner.destination),
-        None => debug!(peer = %peer_id, "会话已不存在，丢弃入站 UDP 报文"),
+        Some(session) => {
+            session.handle_input(&inner.data, inner.from, inner.destination);
+            true
+        }
+        None => {
+            debug!(peer = %peer_id, "会话已不存在，丢弃入站 UDP 报文");
+            false
+        }
     }
+}
+
+/// 每喂进 str0m 这么多条报文就排空一次输出。
+///
+/// dimpl 的 DTLS 解密接收队列只有 **30 条**（`max_queue_rx`）：批量喂包后
+/// 迟迟不 `poll_output` 会让它溢出并**丢弃记录**（日志
+/// `Receive queue full (max 30)`），SCTP 于是把丢包当拥塞，快速重传 +
+/// cwnd 塌缩，发布/RDP 文件等大流量会卡在几百 KB/s。8 条远低于 30，
+/// 且排空时不再接收新输入，队列长度有上界。
+pub const INBOUND_FLUSH_EVERY: usize = 8;
+
+/// 排空本轮已经喂过 str0m 的 Peer 的输出（发送 SACK/重传，并把解密后的
+/// DataChannel 数据派发出去）。`fed` 会被清空。
+async fn flush_fed_sessions(sessions: &mut SessionManager, fed: &mut Vec<String>) {
+    if fed.is_empty() {
+        return;
+    }
+    for peer in fed.iter() {
+        if let Some(session) = sessions.get_mut(peer) {
+            session.flush_transmit().await;
+        }
+    }
+    fed.clear();
+}
+
+/// 失效会话的处理方式：决定刷新轮次里对该 Peer 的 WebRTC 会话该做什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StaleSessionAction {
+    /// 不重建、不移除（对端离线，保留会话待其上线）。
+    Keep,
+    /// 销毁重建会话（对端在线但链路僵死）。
+    Rebuild,
+    /// TURN 分配已失效：移除会话。
+    DropRelay,
+    /// 用户主动断开：移除会话。
+    DropForced,
+}
+
+/// 失效会话决策（纯函数，便于穷举测试）。
+///
+/// 关键约束：**对端离线时绝不能重建**。历史 bug 会把离线 Peer 的会话在
+/// 每个刷新周期（5 秒）销毁重建一次，日志刷屏且持续分配 TURN/STUN。
+fn stale_session_action(
+    relay_lost: bool,
+    forced: bool,
+    peer_gone: bool,
+    link_dead: bool,
+) -> StaleSessionAction {
+    if relay_lost {
+        return StaleSessionAction::DropRelay;
+    }
+    if forced {
+        return StaleSessionAction::DropForced;
+    }
+    if !peer_gone && link_dead {
+        return StaleSessionAction::Rebuild;
+    }
+    StaleSessionAction::Keep
 }
 
 /// 把**所有**会话销毁重建（各自沿用原角色），供信令断线重连后清空
@@ -2894,7 +3337,7 @@ fn rebuild_all_sessions(sessions: &mut SessionManager, env: &SessionEnv) -> Resu
     }
     for (peer, session) in sessions.iter_mut() {
         let is_initiator = session.is_initiator;
-        session.rebuild(env, is_initiator)?;
+        session.rebuild(env, is_initiator, None)?;
         debug!(peer = %peer, "信令断线重建会话");
     }
     Ok(())
@@ -2929,6 +3372,8 @@ pub async fn offer_to_all_online_targets(
             target,
             // 本端主动补发 Offer：会话不存在时按发起方预建 "proxy" 通道；
             true,
+            // 发起方尚未拿到对端候选，走自动/配置 local_ip。
+            None,
         )
         .await?;
         let session = sessions.get_mut(target).expect("会话已建");
@@ -2939,6 +3384,16 @@ pub async fn offer_to_all_online_targets(
                 continue;
             }
             session.is_initiator = true;
+        }
+        // 角色切换：被动会话创建时没有分配 TURN；现在要主动发 Offer，
+        // 必须先拿到自己的 Relay 候选者，否则 relay-only 下没有可通告地址。
+        if session.turn_client.is_none() && !host.env.relays.is_empty() {
+            let turn_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+            if let Some(client) =
+                connect_first_working(&host.env.relays, turn_bind, TURN_ALLOCATE_TIMEOUT).await
+            {
+                host.install_turn_client(session, target, client);
+            }
         }
         let offer = match session.rtc.create_offer() {
             Ok(offer) => offer,
@@ -3049,10 +3504,48 @@ async fn send_pending_connect_requests(
     }
 }
 
+/// 处理一条经 TURN 中继回来的报文：QUIC / WireGuard 原始 UDP / DTLS-SCTP
+/// 三类载荷分流到对应会话或组网运行时。
+fn route_turn_inbound(
+    sessions: &mut SessionManager,
+    wireguard: &client::wireguard::runtime::WireGuardRuntime,
+    peer: String,
+    packet: client::turn::TurnPacket,
+) -> bool {
+    // QUIC-over-TURN：同一份 TURN 分配上，QUIC 报文与
+    let looks_quic = packet.data.first().is_some_and(|byte| byte & 0x40 != 0);
+    if looks_quic {
+        // QUIC 数据面复用 ICE 路径：中继报文交给该会话的
+        if let Some(socket) = sessions
+            .get(&peer)
+            .and_then(|session| session.quic_socket.clone())
+        {
+            socket.deliver(packet.data, packet.peer_addr);
+            return false;
+        }
+    }
+    if looks_like_wireguard(&packet.data)
+        && wireguard.deliver_wg(packet.peer_addr, &packet.data)
+    {
+        return false;
+    }
+    match sessions.get_mut(&peer) {
+        Some(session) => {
+            session.handle_turn_input(&packet.data, packet.peer_addr);
+            true
+        }
+        None => {
+            warn!(peer = %peer, "TURN 入站报文所属会话已不存在");
+            false
+        }
+    }
+}
+
 /// 一帧共享桥接产出的代理帧按路由目标分发到对应会话的代理通道（通道
 fn route_routed_frame(
     sessions: &mut SessionManager,
     owner: &mut HashMap<String, String>,
+    service: &mut HashMap<String, String>,
     dropped_unknown: &mut HashMap<String, u64>,
     routed: RoutedFrame,
 ) {
@@ -3060,12 +3553,23 @@ fn route_routed_frame(
     match target {
         RouteTarget::Peer(peer) => {
             // 出站 OpenSession：监听器知道自己服务哪个 Peer，据此登记归属；
+            // 被动访问会话还携带 service_id，把它与归属一并记账，供对端
+            // CloseSession 回程时把本端访问行重置、触发重新握手。
             match &frame {
-                ProxyFrame::OpenSession { session_id, .. } => {
+                ProxyFrame::OpenSession { session_id, service_id, .. } => {
                     owner.insert(session_id.clone(), peer.clone());
+                    match service_id {
+                        Some(service_id) => {
+                            service.insert(session_id.clone(), service_id.clone());
+                        }
+                        None => {
+                            service.remove(session_id);
+                        }
+                    }
                 }
                 ProxyFrame::CloseSession { session_id } => {
                     owner.remove(session_id);
+                    service.remove(session_id);
                 }
                 _ => {}
             }
@@ -3080,6 +3584,7 @@ fn route_routed_frame(
                 Some(peer) => {
                     if matches!(frame, ProxyFrame::CloseSession { .. }) {
                         owner.remove(&session_id);
+                        service.remove(&session_id);
                     }
                     enqueue_frame(sessions, &peer, frame);
                 }
@@ -3105,7 +3610,7 @@ fn route_routed_frame(
             // 端点自述：只送给代理通道已打开的会话；一条都没有时丢弃
             let peers: Vec<String> = sessions
                 .iter()
-                .filter(|(_, session)| session.proxy_channel_open)
+                .filter(|(_, session)| session.quic.is_some() || session.proxy_channel_open)
                 .map(|(peer, _)| peer.clone())
                 .collect();
             if peers.is_empty() {
@@ -3334,6 +3839,44 @@ const STUN_FIRST_ROUND_TIMEOUT: Duration = Duration::from_millis(1200);
 mod tests {
     use super::*;
 
+    /// 回归：TURN 入站批量必须给 dimpl 的 DTLS 接收队列留出余量。
+    ///
+    /// dimpl 0.7.5 的 `max_queue_rx` 默认是 30，且 `str0m-wincrypto` 没暴露
+    /// 配置入口。一次喂超过上限会在 `handle_input` 里丢包，中继大文件因此
+    /// 只跑到 0.6 MB/s 并在 30s 后截断。
+    #[test]
+    fn turn_inbound_batch_fits_dtls_rx_queue() {
+        const DIMPL_MAX_QUEUE_RX: usize = 30;
+        assert!(
+            TURN_INBOUND_BATCH > 1,
+            "批量必须 >1，否则回到每轮 1 包的吞吐瓶颈"
+        );
+        assert!(
+            TURN_INBOUND_BATCH < DIMPL_MAX_QUEUE_RX,
+            "TURN 入站批量 {} 必须小于 dimpl DTLS 接收队列上限 {}",
+            TURN_INBOUND_BATCH,
+            DIMPL_MAX_QUEUE_RX
+        );
+    }
+
+    /// 回归（中继发布/RDP 大流量卡在几百 KB/s，服务端日志刷屏
+    /// `Receive queue full (max 30)`）：批量入站必须**边喂边排空**，
+    /// 而不是把一整批（最多 64/16 条）都塞进 dimpl 之后才 poll_output。
+    #[test]
+    fn inbound_batches_flush_outputs_before_dtls_queue_overflows() {
+        const DIMPL_MAX_QUEUE_RX: usize = 30;
+        assert!(INBOUND_FLUSH_EVERY > 0);
+        assert!(
+            INBOUND_FLUSH_EVERY < DIMPL_MAX_QUEUE_RX,
+            "排空间隔 {} 必须小于 dimpl DTLS 接收队列上限 {}",
+            INBOUND_FLUSH_EVERY,
+            DIMPL_MAX_QUEUE_RX
+        );
+        // 批内至少有一次排空；否则这条路径又退化成“整批后才排空”。
+        assert!(INBOUND_FLUSH_EVERY <= UDP_INBOUND_BATCH);
+        assert!(INBOUND_FLUSH_EVERY <= TURN_INBOUND_BATCH);
+    }
+
     #[test]
     fn stage_names_are_stable_for_logs() {
         assert_eq!(stage_name(STAGE_FEED), "flush_pending_proxy(喂待发队列)");
@@ -3375,5 +3918,94 @@ mod tests {
         }
         assert_eq!(channel_id_label(FakeChannel(3)), "3");
         assert_eq!(channel_id_label(7u32), "7");
+    }
+
+    /// 出站 `OpenSession` 携带的 service_id 必须记入 `tcp_session_service`，
+    /// 并在出站 `CloseSession` 时清除。访客侧正是靠这张表把对端回程的
+    /// CloseSession 映射回本地的访问行、触发代次过期的重新握手。
+    #[test]
+    fn outbound_open_session_records_service_id_for_close_recycle() {
+        let mut sessions = SessionManager::new();
+        let mut owner = HashMap::new();
+        let mut service = HashMap::new();
+        let mut dropped = HashMap::new();
+
+        route_routed_frame(
+            &mut sessions,
+            &mut owner,
+            &mut service,
+            &mut dropped,
+            RoutedFrame {
+                target: RouteTarget::Peer("peer_a".into()),
+                frame: ProxyFrame::OpenSession {
+                    session_id: "s1".into(),
+                    target_port: 39001,
+                    service_id: Some("svc-1".into()),
+                },
+            },
+        );
+        assert_eq!(owner.get("s1").map(String::as_str), Some("peer_a"));
+        assert_eq!(service.get("s1").map(String::as_str), Some("svc-1"));
+
+        route_routed_frame(
+            &mut sessions,
+            &mut owner,
+            &mut service,
+            &mut dropped,
+            RoutedFrame {
+                target: RouteTarget::Peer("peer_a".into()),
+                frame: ProxyFrame::CloseSession {
+                    session_id: "s1".into(),
+                },
+            },
+        );
+        assert!(!owner.contains_key("s1"), "出站 CloseSession 后归属必须清除");
+        assert!(!service.contains_key("s1"), "出站 CloseSession 后 service 归属必须清除");
+
+        // 发布链路（service_id = None）不应留下 service 归属。
+        route_routed_frame(
+            &mut sessions,
+            &mut owner,
+            &mut service,
+            &mut dropped,
+            RoutedFrame {
+                target: RouteTarget::Peer("peer_a".into()),
+                frame: ProxyFrame::OpenSession {
+                    session_id: "s2".into(),
+                    target_port: 8080,
+                    service_id: None,
+                },
+            },
+        );
+        assert_eq!(owner.get("s2").map(String::as_str), Some("peer_a"));
+        assert!(!service.contains_key("s2"), "无 service_id 的发布会话不得记账");
+    }
+
+    /// 回归：对端离线时后续每轮刷新都触发“会话已失效，销毁重建”并刷屏。
+    /// 离线会话必须保留，等对端重新上线后才允许因链路僵死重建一次。
+    #[test]
+    fn offline_peer_session_is_kept_not_rebuilt() {
+        use StaleSessionAction::*;
+        assert_eq!(stale_session_action(false, false, true, true), Keep);
+        assert_eq!(stale_session_action(false, false, true, false), Keep);
+        // 对端在线 + 链路僵死 → 重建。
+        assert_eq!(stale_session_action(false, false, false, true), Rebuild);
+        // 在线且仍在推进 → 不动。
+        assert_eq!(stale_session_action(false, false, false, false), Keep);
+        // TURN 失效 / 用户断开优先于其他条件。
+        assert_eq!(stale_session_action(true, true, true, true), DropRelay);
+        assert_eq!(stale_session_action(false, true, true, true), DropForced);
+        // 穷举：只要对端离线，任何组合都不得选择 Rebuild。
+        for relay_lost in [false, true] {
+            for forced in [false, true] {
+                for link_dead in [false, true] {
+                    assert_ne!(
+                        stale_session_action(relay_lost, forced, true, link_dead),
+                        Rebuild,
+                        "对端离线不得重建（relay_lost={relay_lost} forced={forced} link_dead={link_dead}）"
+                    );
+                }
+            }
+        }
     }
 }

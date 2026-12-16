@@ -1,4 +1,4 @@
-//! SQLite model shared by the SaaS Web Server and the standalone control plane.
+//! Models shared by the SaaS Web Server and the standalone control plane.
 
 use anyhow::Result;
 use common::{stun_servers_from_env, UserPolicy};
@@ -10,8 +10,8 @@ pub const SCHEMA_SQL: &[&str] = &[
     r#"CREATE TABLE IF NOT EXISTS peers_meta (
         peer_id TEXT PRIMARY KEY,
         remote_ip TEXT NOT NULL DEFAULT '',
-        is_online INTEGER NOT NULL DEFAULT 0,
-        last_seen INTEGER NOT NULL DEFAULT 0,
+        is_online BIGINT NOT NULL DEFAULT 0,
+        last_seen BIGINT NOT NULL DEFAULT 0,
         role TEXT NOT NULL DEFAULT 'node',
         user_type TEXT NOT NULL DEFAULT 'no_user',
         policy TEXT NOT NULL DEFAULT 'no_user',
@@ -19,41 +19,41 @@ pub const SCHEMA_SQL: &[&str] = &[
     )"#,
     r#"CREATE TABLE IF NOT EXISTS policies (
         user_type TEXT PRIMARY KEY,
-        max_connections INTEGER NOT NULL,
-        max_publish_ports INTEGER NOT NULL,
-        rate_limit_kbps INTEGER,
+        max_connections BIGINT NOT NULL,
+        max_publish_ports BIGINT NOT NULL,
+        rate_limit_kbps BIGINT,
         relays TEXT NOT NULL DEFAULT '[]',
         stuns TEXT NOT NULL DEFAULT '[]',
-        updated_at INTEGER NOT NULL DEFAULT 0
+        updated_at BIGINT NOT NULL DEFAULT 0
     )"#,
     r#"CREATE TABLE IF NOT EXISTS signal_nodes (
         id TEXT PRIMARY KEY,
         address TEXT NOT NULL DEFAULT '',
         status TEXT NOT NULL DEFAULT 'Offline',
-        last_sync_at INTEGER NOT NULL DEFAULT 0
+        last_sync_at BIGINT NOT NULL DEFAULT 0
     )"#,
     r#"CREATE TABLE IF NOT EXISTS password_resets (
         email TEXT PRIMARY KEY,
         account TEXT NOT NULL,
         code_hash TEXT NOT NULL,
-        expires_at INTEGER NOT NULL DEFAULT 0,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        sent_at INTEGER NOT NULL DEFAULT 0
+        expires_at BIGINT NOT NULL DEFAULT 0,
+        attempts BIGINT NOT NULL DEFAULT 0,
+        sent_at BIGINT NOT NULL DEFAULT 0
     )"#,
     r#"CREATE TABLE IF NOT EXISTS users (
         account TEXT PRIMARY KEY,
         email TEXT NOT NULL DEFAULT '',
         phone TEXT NOT NULL DEFAULT '',
         role TEXT NOT NULL DEFAULT 'Free',
-        vip_level INTEGER NOT NULL DEFAULT 0,
+        vip_level BIGINT NOT NULL DEFAULT 0,
         token TEXT NOT NULL DEFAULT '',
         password_hash TEXT NOT NULL DEFAULT '',
-        created_at INTEGER NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL DEFAULT 0,
         -- VIP 到期时间（Unix 秒）。0 = 无到期时间（非 VIP 或永久）。
-        vip_expires_at INTEGER NOT NULL DEFAULT 0,
+        vip_expires_at BIGINT NOT NULL DEFAULT 0,
         -- 该用户最近一次「设置变更」的时间。客户端启动时用它判断
         -- 是否需要重新加载策略/品牌等设置（见需求 #7）。
-        settings_updated_at INTEGER NOT NULL DEFAULT 0
+        settings_updated_at BIGINT NOT NULL DEFAULT 0
     )"#,
     // 每个 VIP 用户的自定义品牌信息。非 VIP 一律读系统默认（config.ini）。
     r#"CREATE TABLE IF NOT EXISTS user_branding (
@@ -63,48 +63,48 @@ pub const SCHEMA_SQL: &[&str] = &[
         phone TEXT NOT NULL DEFAULT '',
         text TEXT NOT NULL DEFAULT '',
         logo_file TEXT NOT NULL DEFAULT '',
-        updated_at INTEGER NOT NULL DEFAULT 0
+        updated_at BIGINT NOT NULL DEFAULT 0
     )"#,
     // 每个用户自己的 Relay / STUN 覆盖。角色配额（连接数/发布端口/限速）
     r#"CREATE TABLE IF NOT EXISTS user_policies (
         account TEXT PRIMARY KEY,
         relays TEXT NOT NULL DEFAULT '[]',
         stuns TEXT NOT NULL DEFAULT '[]',
-        updated_at INTEGER NOT NULL DEFAULT 0
+        updated_at BIGINT NOT NULL DEFAULT 0
     )"#,
     r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_users_token
         ON users(token) WHERE token <> ''"#,
     r#"CREATE TABLE IF NOT EXISTS peer_bindings (
         peer_id TEXT PRIMARY KEY,
         account TEXT NOT NULL,
-        bound_at INTEGER NOT NULL DEFAULT 0
+        bound_at BIGINT NOT NULL DEFAULT 0
     )"#,
     r#"CREATE TABLE IF NOT EXISTS peer_services (
         id TEXT PRIMARY KEY,
         peer_id TEXT NOT NULL,
         name TEXT NOT NULL DEFAULT '',
-        created_at INTEGER NOT NULL DEFAULT 0
+        created_at BIGINT NOT NULL DEFAULT 0
     )"#,
     r#"CREATE TABLE IF NOT EXISTS peer_virtual_ips (
         peer_id TEXT PRIMARY KEY,
         virtual_ip TEXT NOT NULL,
-        assigned_at INTEGER NOT NULL DEFAULT 0
+        assigned_at BIGINT NOT NULL DEFAULT 0
     )"#,
     r#"CREATE TABLE IF NOT EXISTS server_nodes (
         peer_id TEXT PRIMARY KEY,
         addr4 TEXT NOT NULL DEFAULT '',
         addr6 TEXT NOT NULL DEFAULT '',
         domain TEXT NOT NULL DEFAULT '',
-        port_range_begin INTEGER NOT NULL DEFAULT 0,
-        port_range_end INTEGER NOT NULL DEFAULT 0,
+        port_range_begin BIGINT NOT NULL DEFAULT 0,
+        port_range_end BIGINT NOT NULL DEFAULT 0,
         token_account TEXT NOT NULL DEFAULT '',
-        updated_at INTEGER NOT NULL DEFAULT 0
+        updated_at BIGINT NOT NULL DEFAULT 0
     )"#,
     r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_virtual_ips_ip
         ON peer_virtual_ips(virtual_ip)"#,
     r#"CREATE TABLE IF NOT EXISTS audit_logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        timestamp INTEGER NOT NULL,
+        timestamp BIGINT NOT NULL,
         actor_id TEXT NOT NULL DEFAULT '',
         actor_ip TEXT NOT NULL DEFAULT '',
         event_category TEXT NOT NULL DEFAULT '',
@@ -127,16 +127,16 @@ pub const SCHEMA_SQL: &[&str] = &[
         arch TEXT NOT NULL DEFAULT '',
         channel TEXT NOT NULL DEFAULT 'stable',
         version TEXT NOT NULL,
-        version_code INTEGER NOT NULL DEFAULT 0,
+        version_code BIGINT NOT NULL DEFAULT 0,
         url_type TEXT NOT NULL DEFAULT 'local',
         file_name TEXT NOT NULL DEFAULT '',
         url TEXT NOT NULL DEFAULT '',
         sha256 TEXT NOT NULL,
-        size INTEGER NOT NULL DEFAULT 0,
+        size BIGINT NOT NULL DEFAULT 0,
         notes TEXT NOT NULL DEFAULT '',
         min_version TEXT NOT NULL DEFAULT '',
-        published INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL DEFAULT 0
+        published BIGINT NOT NULL DEFAULT 0,
+        created_at BIGINT NOT NULL DEFAULT 0
     )"#,
     r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_update_artifacts_unique
         ON update_artifacts(platform, arch, channel, version)"#,
@@ -146,18 +146,18 @@ pub const SCHEMA_SQL: &[&str] = &[
     r#"CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL DEFAULT '',
-        updated_at INTEGER NOT NULL DEFAULT 0
+        updated_at BIGINT NOT NULL DEFAULT 0
     )"#,
     // 账单/订单：VIP 与独立部署购买的订单记录，聚合支付回调后落 paid。
     r#"CREATE TABLE IF NOT EXISTS billing_orders (
         id TEXT PRIMARY KEY,
         account TEXT NOT NULL,
         plan TEXT NOT NULL,
-        amount INTEGER NOT NULL DEFAULT 0,
+        amount BIGINT NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'pending',
         provider_trade_no TEXT NOT NULL DEFAULT '',
-        created_at INTEGER NOT NULL DEFAULT 0,
-        paid_at INTEGER NOT NULL DEFAULT 0
+        created_at BIGINT NOT NULL DEFAULT 0,
+        paid_at BIGINT NOT NULL DEFAULT 0
     )"#,
     r#"CREATE INDEX IF NOT EXISTS idx_billing_orders_account
         ON billing_orders(account)"#,
@@ -176,6 +176,8 @@ pub async fn init_schema(pool: &SqlitePool) -> Result<()> {
 pub struct PeerMetaRecord {
     pub peer_id: String,
     pub remote_ip: String,
+    // 库里是整数（SQLite/Postgres 通用），读出时转 bool。
+    #[sqlx(try_from = "i64")]
     pub is_online: bool,
     pub last_seen: i64,
 }
@@ -220,6 +222,7 @@ pub struct UpdateArtifactRow {
     pub size: i64,
     pub notes: String,
     pub min_version: String,
+    #[sqlx(try_from = "i64")]
     pub published: bool,
     pub created_at: i64,
 }
@@ -250,31 +253,30 @@ pub struct NewUpdateArtifact {
 }
 
 /// `policies` row. The primary key is supplied by the caller's WHERE clause.
+///
+/// `sqlx::Any` 在 0.7 里把 NULL 判成非 NULL（`AnyTypeInfo::is_null` 恒为 false），
+/// `Option<T>` 解不出 NULL，所以这里用哨兵值：`rate_limit_kbps = -1` 表示 NULL（不限速）。
 #[derive(Debug, Clone, FromRow)]
 pub struct PolicyRow {
     pub max_connections: i64,
     pub max_publish_ports: i64,
-    pub rate_limit_kbps: Option<i64>,
+    pub rate_limit_kbps: i64,
     pub relays: String,
-    pub stuns: Option<String>,
+    pub stuns: String,
 }
 
 impl PolicyRow {
     /// Convert a stored row into the public policy type used by peers.
     pub fn to_user_policy(&self) -> UserPolicy {
         let relays = serde_json::from_str(&self.relays).unwrap_or_default();
-        let stuns = self
-            .stuns
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Vec<common::StunServer>>(raw).ok())
+        let stuns = serde_json::from_str::<Vec<common::StunServer>>(&self.stuns)
+            .ok()
             .filter(|stuns| !stuns.is_empty())
             .unwrap_or_else(stun_servers_from_env);
         UserPolicy {
             max_connections: u32::try_from(self.max_connections).unwrap_or_default(),
             max_publish_ports: u32::try_from(self.max_publish_ports).unwrap_or_default(),
-            rate_limit_kbps: self
-                .rate_limit_kbps
-                .and_then(|value| u32::try_from(value).ok()),
+            rate_limit_kbps: u32::try_from(self.rate_limit_kbps).ok(),
             relays,
             stuns,
         }

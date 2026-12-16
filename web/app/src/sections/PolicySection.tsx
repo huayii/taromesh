@@ -36,6 +36,12 @@ export default function PolicySection({
     patchPolicy({ [field]: toNumberish(raw) } as Partial<PolicyState>)
   }
 
+  /** 限速：空 = 不限速（下发 null，落库 NULL），0 = 封禁，其它为正的 kbps。 */
+  function setRateLimit(raw: string) {
+    const trimmed = raw.trim()
+    patchPolicy({ rate_limit_kbps: trimmed === '' ? null : Math.max(0, Math.floor(Number(trimmed) || 0)) })
+  }
+
   function addRelay() {
     onSetPolicies(prev => ({
       ...prev,
@@ -133,9 +139,18 @@ export default function PolicySection({
             className="rounded-md bg-zinc-800 border border-zinc-700 p-2 outline-none disabled:opacity-50"
           />
         </label>
-        <div className="flex items-end text-xs text-zinc-500">
-          {t('All roles are unmetered (fixed policy).')}
-        </div>
+        <label className="flex flex-col gap-1 text-sm">
+          {t('Rate limit (kbps; blank = unlimited, 0 = blocked)')}
+          <input
+            value={policy.rate_limit_kbps == null ? '' : String(policy.rate_limit_kbps)}
+            onChange={e => setRateLimit(e.target.value)}
+            type="number"
+            min={0}
+            placeholder={t('Unlimited')}
+            disabled={!canWrite}
+            className="rounded-md bg-zinc-800 border border-zinc-700 p-2 outline-none disabled:opacity-50"
+          />
+        </label>
 
         {/* Relay Servers：TURN/TURNS 中继，UDP 打洞失败时的降级通道。 */}
         <div className="md:col-span-3 border-t border-zinc-800 pt-4">

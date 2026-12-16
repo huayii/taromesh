@@ -50,6 +50,9 @@ export const ZH: Record<string, string> = {
   "WAN/LAN/WiFi, port forwarding, diagnostics and software management": "WAN/LAN/WiFi、端口转发、诊断与软件管理",
   "Interface, remote desktop, server and relay settings": "界面、远程桌面、服务端与中继配置",
   "Product name, version and contact": "软件名称、版本与联系方式",
+  "Download client": "下载客户端",
+  "Open website": "打开官网",
+  "Website": "官网",
 
   // App 外壳 / 状态
   "Checking sign-in status…": "正在检查登录状态…",
@@ -181,6 +184,26 @@ export const ZH: Record<string, string> = {
 
   // UpdatePanel
   "You are on the latest version": "已是最新版本",
+  "Update check request failed: {error}": "更新检查请求失败: {error}",
+  "Update check returned HTTP {code}": "更新检查返回 HTTP {code}",
+  "Failed to parse the update manifest: {error}": "解析更新清单失败: {error}",
+  "Failed to check for updates: {error}": "检查更新失败: {error}",
+  "No update source available": "没有可用的更新源",
+  "Failed: {error}": "失败: {error}",
+  "Failed to update: {error}": "更新失败: {error}",
+  "Starting the background update, please wait…": "正在启动后台更新，请稍候…",
+  "Background update started; the device will restart the service automatically.":
+    "已开始后台更新，设备会自动重启服务。",
+  "Failed to start the background update: {error}": "启动后台更新失败：{error}",
+  "An update is already in progress": "已有更新正在进行",
+  "Supported on this device: the backend downloads, verifies and installs the update, then restarts the service.":
+    "当前设备支持自动更新：后台会下载、校验并安装更新，然后重启服务。",
+  "New version v{version} available; update from About → Software Update":
+    "发现新版本 v{version}，可在「关于 → 软件更新」中更新",
+  "Mandatory update found; updating automatically to v{version}…":
+    "发现强制更新，正在自动更新到 v{version}…",
+  "Mandatory update found; starting the background update to v{version}…":
+    "发现强制更新，正在后台更新到 v{version}…",
   "Downloading the update, please wait…": "正在下载更新，请稍候…",
   "Restarting to finish the update, please wait…": "正在重启以完成更新，请稍候…",
   "Software Update": "软件更新",
@@ -590,6 +613,9 @@ export const ZH: Record<string, string> = {
   "198.18.10.0/24, 198.18.11.0/24 (empty = push no defaults)": "198.18.10.0/24, 198.18.11.0/24（留空 = 不推送默认值）",
   "Nodes that actively connect to this machine automatically apply these allowed ranges as defaults on first connection; the peer can still change them freely in its own mesh entry. Saving validates CIDR; overlaps with existing peers or directly connected virtual IPs are flagged (but do not block saving).":
     "主动接入本机的节点，首次接入时自动套用这里的允许网段作为默认值；对方仍可在自己的组网条目里自由修改。保存时会做 CIDR 合法性校验，与已有对端设置或直连虚拟 IP 重叠会给出提示（不阻止保存）。",
+  "Add this router's own network:": "快速添加本机网段：",
+  "LAN subnet": "LAN 口网段",
+  "WAN subnet": "WAN 口网段",
   "Local Peer ID": "本端 Peer ID",
   "Fetching external IP…": "外网 IP 获取中…",
   "Virtual IP not ready": "虚拟 IP 未就绪",
@@ -652,6 +678,10 @@ export const ZH: Record<string, string> = {
   "Camera": "摄像头",
   "Display scale": "画面显示比例",
   "Remote encoding resolution (switches to manual after selection)": "远端编码分辨率（选择后切换为手动）",
+  "Video codec (Auto follows the link and both ends' decoding capability)": "视频编码（自动：按链路与两端解码能力选择）",
+  "Codec · Auto": "编码 · 自动",
+  "Codec locked to {codec}": "编码已锁定为 {codec}",
+  "Codec back to auto": "编码已切回自动",
   "Quality (switches to manual after selection)": "画质（选择后切换为手动）",
   "Frame rate (switches to manual after selection)": "帧率（选择后切换为手动）",
   "Clipboard": "剪贴板",
@@ -747,8 +777,10 @@ export const ZH: Record<string, string> = {
   "e.g. Company website / Remote Desktop": "例如：公司官网 / 远程桌面",
   "HTTP (wildcard domain)": "HTTP（泛域名）",
   "HTTPS (wildcard domain)": "HTTPS（泛域名）",
+  "WS (wildcard domain)": "WS（WebSocket，泛域名）",
+  "WSS (wildcard domain)": "WSS（WebSocket over TLS，泛域名）",
   "Local address": "本地地址",
-  "Local service port (HTTP/HTTPS)": "本地服务端口（HTTP/HTTPS）",
+  "Local service port (Web protocols)": "本地服务端口（HTTP/HTTPS/WS/WSS）",
   "Local port": "本地端口",
   "e.g. 8080": "例如：8080",
   "Publishing target (Server node Peer ID)": "发布目标（Server 节点 Peer ID）",

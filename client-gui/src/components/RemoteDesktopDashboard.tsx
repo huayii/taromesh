@@ -5,6 +5,8 @@ import type { RdpRecent, RdpSessionView, RdpStatus } from "../types";
 import { Card } from "./ui";
 import { t } from "../i18n";
 import { formatNineDigitId } from "../ids";
+import { openExternalUrl } from "../platform.ts";
+import { downloadClientUrl } from "../update.ts";
 
 /** 生成默认名称：`Rdp1`、`Rdp2`… 取第一个未占用的序号。 */
 function nextDefaultName(names: Iterable<string>, prefix: string): string {
@@ -27,6 +29,8 @@ function formatSpeed(value: number) {
 }
 
 export default function RemoteDesktopDashboard(props: {
+  /** 官方网站地址（下载客户端链接跳转用）。 */
+  websiteUrl: string;
   /** `[Rdp] enabled`：关闭后本机被控端停用（仍可作为主控端连接别人）。 */
   rdpEnabled: boolean;
   onMessage: (kind: "ok" | "error" | "info", text: string) => void;
@@ -273,8 +277,22 @@ export default function RemoteDesktopDashboard(props: {
 
   const sessions = useMemo(() => status?.sessions ?? [], [status]);
 
+  const downloadUrl = downloadClientUrl(props.websiteUrl);
+
   return (
     <div className="space-y-4">
+      <div className="flex items-center justify-end">
+        <a
+          href={downloadUrl}
+          onClick={(event) => {
+            event.preventDefault();
+            void openExternalUrl(downloadUrl).catch(() => {});
+          }}
+          className="inline-flex items-center gap-1 rounded-full border border-line bg-white px-3 py-1 text-xs font-medium text-brand-600 shadow-sm transition hover:bg-brand-50"
+        >
+          {t("Download client")}
+        </a>
+      </div>
       {props.rdpEnabled ? null : (
         <div className="rounded-xl border border-bad/30 bg-bad-soft px-4 py-3 text-sm text-bad">
           {t("Local Remote Desktop (the `_rdp` host) is disabled in Settings → Core Modules / Remote Desktop; enable it and restart the backend service before others can connect to this machine with the 9-digit ID. Outgoing connections are unaffected.")}

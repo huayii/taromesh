@@ -17,13 +17,63 @@ use gotatun::tun::tun_async_device::TunDevice;
 #[cfg(windows)]
 const DEFAULT_TUN_RING_CAPACITY: u32 = 8 * 1024 * 1024;
 
+/// 接口名冲突时最多尝试多少个候选名（原名 + `-2` …）。
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_WG_IFACE_ATTEMPTS: u32 = 16;
+
+/// 对端 endpoint 变化是否需要重建会话（强制重新握手）。
+///
+/// 新 endpoint 有值、且与已记录的 endpoint 不同（包括原来没有 endpoint）时
+/// 返回 true：此时必须 remove+add 让 gotatun 丢弃旧会话轮次，否则对端重启后
+/// 旧会话无法解密、也不触发新握手，组网长期 100% 丢包。
+fn endpoint_change_requires_rehandshake(
+    new: Option<SocketAddr>,
+    old: Option<SocketAddr>,
+) -> bool {
+    match (new, old) {
+        (Some(new), Some(old)) => new != old,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// WireGuard 接口名候选：第一次用原名，之后 `-2`、`-3`…。
+///
+/// 后缀很短，保证在 Linux 的 `IFNAMSIZ=15` 限制下也不超长
+/// （`taromeshwg-2` = 12 字节）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn iface_candidate(base: &str, attempt: u32) -> String {
+    if attempt <= 1 {
+        base.to_owned()
+    } else {
+        format!("{base}-{attempt}")
+    }
+}
+
+/// 判断 TUN 创建失败是否为“接口名被占用”（可换名重试）。
+///
+/// Wintun 在适配器名已存在且仍有活动会话时返回
+/// `Failed to register rings ... (Code 0x000004DF)`；其它平台/驱动可能返回
+/// `EEXIST` / `already exists`。只对这类错误换名重试，权限错误等直接上抛。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn iface_name_conflict(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("register rings")
+        || lower.contains("0x000004df")
+        || lower.contains("0x4df")
+        || detail.contains("初始化已完成")
+        || detail.contains("已存在")
+        || lower.contains("already exists")
+        || lower.contains("file exists")
+        || lower.contains("os error 17")
+        || lower.contains("eexist")
+}
+
 /// 创建 TUN，并返回**内核实际使用的接口名**。
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn create_tun_device(iface: &str) -> Result<(TunDevice, String), TunCreateError> {
     #[cfg(windows)]
     {
-        let mut config = gotatun::tun::tun::Configuration::default();
-        config.tun_name(iface);
         let ring = std::env::var("TAROMESH_WIREGUARD_RING_CAPACITY")
             .ok()
             .and_then(|value| value.trim().parse::<u32>().ok())
@@ -31,17 +81,59 @@ fn create_tun_device(iface: &str) -> Result<(TunDevice, String), TunCreateError>
             .unwrap_or(DEFAULT_TUN_RING_CAPACITY);
         // Wintun requires a power of two; round down defensively.
         let ring = ring.next_power_of_two().min(64 * 1024 * 1024);
-        config.ring_capacity(ring);
-        let device = gotatun::tun::tun::create_as_async(&config).map_err(|error| {
-            TunCreateError::Failed {
-                detail: format!("创建 Wintun TUN 失败: {error}"),
+        // **接口名冲突自动降级**：Wintun 适配器名必须唯一。同一台机器上如果
+        // 还跑着另一个 `backend=system` 实例（或上一个实例/压测进程没退干净），
+        // 它们默认都用 `taromeshwg`，后启动者会在 `create_as_async` 里报
+        // “Failed to register rings (0x4DF)”而**起不来 WG 隧道**——表现为
+        // 组网“连上”却 ping 不通、对端列表也不显示。这里改名为 `-2`、`-3`…
+        // 拿一个空闲名字，单实例部署仍然是原样的 `taromeshwg`。
+        let mut last_error: Option<String> = None;
+        for attempt in 1..=MAX_WG_IFACE_ATTEMPTS {
+            let name = iface_candidate(iface, attempt);
+            let mut config = gotatun::tun::tun::Configuration::default();
+            config.tun_name(&name);
+            config.ring_capacity(ring);
+            match gotatun::tun::tun::create_as_async(&config) {
+                Ok(device) => {
+                    let device = TunDevice::from_tun_device(device).map_err(|error| {
+                        TunCreateError::Failed {
+                            detail: format!("初始化 gotatun TUN 失败: {error}"),
+                        }
+                    })?;
+                    if attempt > 1 {
+                        tracing::warn!(
+                            requested = %iface,
+                            actual = %name,
+                            attempt,
+                            "WireGuard 接口名被占用，已改用备用名创建 TUN"
+                        );
+                    }
+                    return Ok((device, name));
+                }
+                Err(error) => {
+                    let detail = format!("{error}");
+                    // 只有“名字被占用”才换名重试；权限/驱动等其它错误直接上抛。
+                    if !iface_name_conflict(&detail) || attempt >= MAX_WG_IFACE_ATTEMPTS {
+                        return Err(TunCreateError::Failed {
+                            detail: format!("创建 Wintun TUN 失败: {detail}"),
+                        });
+                    }
+                    tracing::warn!(
+                        requested = %iface,
+                        candidate = %name,
+                        %detail,
+                        "WireGuard 接口名被占用，尝试下一个备用名"
+                    );
+                    last_error = Some(detail);
+                }
             }
-        })?;
-        let device =
-            TunDevice::from_tun_device(device).map_err(|error| TunCreateError::Failed {
-                detail: format!("初始化 gotatun TUN 失败: {error}"),
-            })?;
-        Ok((device, iface.to_owned()))
+        }
+        Err(TunCreateError::Failed {
+            detail: format!(
+                "创建 Wintun TUN 失败（接口名持续被占用）: {}",
+                last_error.unwrap_or_default()
+            ),
+        })
     }
     #[cfg(not(windows))]
     {
@@ -329,7 +421,31 @@ impl SystemTunnel {
             .any(|stats| stats.peer.public_key == peer.public_key);
 
         if already_present {
-            // 已存在：补齐 endpoint / AllowedIPs，直接更新活状态即可。
+            // 对端 endpoint 变化（对端进程重启 / 路径切换）：gotatun 的
+            // `add_or_update_peer` 会保留旧会话轮次。对端重启后双方会话状态
+            // 不再一致——旧会话解密失败、也**不会触发新握手**，表现为
+            // “重连成功、对端也显示在线，但 ping 100% 不通且永久不恢复”。
+            // 必须 remove+add 强制重新握手。
+            let current_endpoint = existing
+                .iter()
+                .find(|stats| stats.peer.public_key == peer.public_key)
+                .and_then(|stats| stats.peer.endpoint);
+            let endpoint_changed = endpoint_change_requires_rehandshake(peer.endpoint, current_endpoint);
+            if endpoint_changed {
+                let mut all: Vec<gotatun::device::Peer> = existing
+                    .into_iter()
+                    .filter(|stats| stats.peer.public_key != peer.public_key)
+                    .map(|stats| stats.peer)
+                    .collect();
+                all.push(peer);
+                info!(
+                    peers = all.len(),
+                    "WireGuard 对端 endpoint 变化，重建会话以强制重新握手"
+                );
+                self.device.replace_peers(all).await?;
+                return Ok(());
+            }
+            // 已存在且 endpoint 未变：补齐 endpoint / AllowedIPs，更新活状态。
             if let Some(current) = existing
                 .iter()
                 .find(|stats| stats.peer.public_key == peer.public_key)
@@ -821,4 +937,76 @@ fn run_cmd(program: &str, args: &[&str]) -> Result<(), TunCreateError> {
 /// 供上层做「对端端点」日志/诊断：127.0.0.1 上的本机访问端口。
 pub fn loopback_endpoint(port: u16) -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{iface_candidate, iface_name_conflict, MAX_WG_IFACE_ATTEMPTS};
+
+    /// 首个候选必须是原名：单实例部署保持原样的 `taromeshwg`。
+    #[test]
+    fn first_candidate_is_the_plain_name() {
+        assert_eq!(iface_candidate("taromeshwg", 1), "taromeshwg");
+    }
+
+    /// 冲突候选带短后缀，且不超 Linux `IFNAMSIZ=15`。
+    #[test]
+    fn collision_candidates_stay_within_linux_name_limit() {
+        for attempt in 2..=MAX_WG_IFACE_ATTEMPTS {
+            let name = iface_candidate("taromeshwg", attempt);
+            assert_eq!(name, format!("taromeshwg-{attempt}"));
+            assert!(
+                name.len() <= 15,
+                "接口名 {name} 超过 IFNAMSIZ=15，Linux 上会创建失败"
+            );
+        }
+    }
+
+    /// 候选名互不相同，避免循环里反复撞同一个名字。
+    #[test]
+    fn candidates_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for attempt in 1..=MAX_WG_IFACE_ATTEMPTS {
+            assert!(
+                seen.insert(iface_candidate("taromeshwg", attempt)),
+                "候选名重复: attempt={attempt}"
+            );
+        }
+    }
+
+    /// endpoint 变化必须触发重建会话（强制重新握手）；未变则保留旧会话。
+    #[test]
+    fn endpoint_change_requires_rehandshake_only_when_endpoint_moves() {
+        use super::endpoint_change_requires_rehandshake;
+        use std::net::SocketAddr;
+        let a: SocketAddr = "198.18.243.138:54829".parse().unwrap();
+        let b: SocketAddr = "198.18.243.138:58578".parse().unwrap();
+        // 对端重启/路径切换：端口或地址变了 → 必须重新握手。
+        assert!(endpoint_change_requires_rehandshake(Some(a), Some(b)));
+        // 原来没有 endpoint、现在有了 → 也要建会话。
+        assert!(endpoint_change_requires_rehandshake(Some(a), None));
+        // endpoint 未变 → 保留会话，避免无谓的握手抖动。
+        assert!(!endpoint_change_requires_rehandshake(Some(a), Some(a)));
+        // 新值缺失（只更新 AllowedIPs）→ 不动会话。
+        assert!(!endpoint_change_requires_rehandshake(None, Some(a)));
+        assert!(!endpoint_change_requires_rehandshake(None, None));
+    }
+
+    /// 只有“名字被占用”类错误才应换名重试。
+    #[test]
+    fn name_conflict_detects_wintun_and_eexist_but_not_permission() {
+        // 真实 Wintun 报错（实测 Windows 测试机上抓到的原文）。
+        assert!(iface_name_conflict(
+            "WintunStartSession failed \"Failed to register rings: 试图进行初始操作，但是初始化已完成 (Code 0x000004DF)\""
+        ));
+        assert!(iface_name_conflict("Failed to register rings"));
+        assert!(iface_name_conflict("create tun: File exists (os error 17)"));
+        assert!(iface_name_conflict("adapter already exists"));
+        assert!(iface_name_conflict("初始化已完成"));
+        // 权限/驱动类错误不能触发换名：换名也起不来，只是掩盖问题。
+        assert!(!iface_name_conflict(
+            "创建 Wintun TUN 失败: Access is denied (os error 5)"
+        ));
+        assert!(!iface_name_conflict("no such device"));
+    }
 }

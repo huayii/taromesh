@@ -3,7 +3,7 @@ import type { IconName } from "@/components/icons";
 export const SITE = {
   name: "TaroMesh",
   tagline: "自有设备互联 · 远程桌面 · 文件传输",
-  repo: process.env.TAROMESH_GITHUB_REPO ?? "taromesh/taromesh",
+  repo: process.env.TAROMESH_GITHUB_REPO ?? "huayii/taromesh",
   year: new Date().getFullYear(),
 };
 

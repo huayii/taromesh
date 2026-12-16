@@ -25,8 +25,9 @@ use crate::{
     file::SharedDir,
     input::InputInjector,
     protocol::{
-        read_json, write_audio, write_json, AudioHeader, CaptureSource, Channel, ControlEvent,
-        ControlServerEvent, FileRequest, FileResponse, Hello, HelloAck, WhiteboardStroke,
+        control_priority, read_json, write_audio, write_json, AudioHeader, CaptureSource, Channel,
+        ControlPriority, ControlEvent, ControlServerEvent, FileRequest, FileResponse, Hello,
+        HelloAck, WhiteboardStroke,
     },
 };
 
@@ -39,32 +40,6 @@ const CONTROL_QUEUE_CAPACITY: usize = 64;
 const CONTROL_RESERVED_SLOTS: usize = 8;
 /// 每条控制连接出站队列的估算字节预算（单条协议消息上限 4MiB）。
 const CONTROL_QUEUE_BYTES: u64 = 4 * 1024 * 1024;
-
-/// 控制事件的丢弃优先级。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ControlPriority {
-    /// 最新值有效或可重发：光标、Pong、剪贴板"变化通知"、白板笔迹。
-    Lossy,
-    /// 丢了会让 UI 挂起或白板状态错位：剪贴板响应、错误、白板状态事件。
-    Critical,
-}
-
-/// 分类穷尽全部变体：以后新增事件时编译器会强制作者先想清楚能不能丢。
-fn control_priority(event: &ControlServerEvent) -> ControlPriority {
-    match event {
-        ControlServerEvent::CursorShape { .. }
-        | ControlServerEvent::Pong { .. }
-        | ControlServerEvent::ClipboardFilesChanged { .. }
-        | ControlServerEvent::WhiteboardStroke { .. } => ControlPriority::Lossy,
-        ControlServerEvent::ClipboardText { .. }
-        | ControlServerEvent::ClipboardFiles { .. }
-        | ControlServerEvent::ClipboardFilesStaged { .. }
-        | ControlServerEvent::Error { .. }
-        | ControlServerEvent::WhiteboardClear
-        | ControlServerEvent::WhiteboardUndo
-        | ControlServerEvent::WhiteboardVisible { .. } => ControlPriority::Critical,
-    }
-}
 
 /// 估算一条事件在队列里占的字节数。
 fn approx_event_bytes(event: &ControlServerEvent) -> usize {
@@ -711,11 +686,14 @@ async fn control_loop(
                 continue;
             }
             ControlEvent::SetCodec { codec } => {
-                let override_codec = match codec.trim().to_ascii_lowercase().as_str() {
-                    "" | "auto" | "default" => None,
-                    other => crate::protocol::CodecId::parse(other),
-                };
-                config.capture.set_codec_override(override_codec);
+                // 三档语义：空/auto/default = 交回被控端自动选择（**取消**锁定），
+                // 其它值 = 显式锁定。锁定到编不出的编码时 effective_codec 退回 JPEG。
+                match codec.trim().to_ascii_lowercase().as_str() {
+                    "" | "auto" | "default" => config.capture.release_codec_override(),
+                    other => config.capture.set_codec_override(
+                        crate::protocol::CodecId::parse(other),
+                    ),
+                }
                 continue;
             }
             ControlEvent::WhiteboardStroke {

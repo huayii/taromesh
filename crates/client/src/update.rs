@@ -190,12 +190,13 @@ mod desktop {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
             .user_agent(concat!("taromesh-updater/", env!("CARGO_PKG_VERSION")));
-        // 私有化部署常用自签证书：允许用 TAROMESH_UPDATE_CA_FILE 指定 PEM 根证书。
+        // 私有化部署常用自签证书：允许用 TAROMESH_UPDATE_CA_FILE 追加 PEM 根证书。
+        // 必须保留默认公共根证书，否则官方 Vercel 入口的自动更新会被私有 CA 挤掉。
         if let Some(ca) = update_ca_path() {
             let pem = std::fs::read(&ca)
                 .with_context(|| format!("读取更新 CA 失败: {}", ca.display()))?;
             let cert = reqwest::Certificate::from_pem(&pem).context("解析更新 CA 失败")?;
-            builder = builder.tls_certs_only([cert]);
+            builder = builder.add_root_certificate(cert);
         }
         builder.build().context("创建更新 HTTP 客户端失败")
     }

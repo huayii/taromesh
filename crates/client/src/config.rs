@@ -21,6 +21,10 @@ pub fn write_back_node_id(config_path: &std::path::Path, node_id: &str) -> Resul
 pub struct Effective {
     /// 日志过滤串（`TAROMESH_LOG` 同语法）。
     pub log_filter: String,
+    /// 诊断日志单文件大小上限（字节）；超过后滚动为带时间戳的备份。
+    pub log_max_size: u64,
+    /// 历史日志备份保留个数上限。
+    pub log_max_backups: usize,
     /// 二级私有化控制面基地址；为空表示三级 SaaS 模式。
     pub control_server_url: String,
     /// 实际使用的信令服务器地址。
@@ -43,10 +47,8 @@ pub struct Effective {
     pub server_addr4_configured: bool,
     /// `[Server] ipv6` 是否由用户显式配置。
     pub server_addr6_configured: bool,
-    /// 业务库文件名（相对运行目录）。
+    /// SQLite 库文件名（相对运行目录；Peer ID 与业务表同库）。
     pub database: String,
-    /// 身份库文件名（相对运行目录）。
-    pub identity_database: String,
     /// 传输速度统计间隔。
     pub bandwidth_interval: Duration,
     /// WireGuard TUN 的 MTU。
@@ -57,6 +59,8 @@ pub struct Effective {
     pub wireguard_backend: String,
     /// TUN 接口名。
     pub wireguard_iface: String,
+    /// 组网传输优先使用的本地网卡 IP（空 = 自动）。
+    pub wireguard_local_ip: String,
     /// 内网穿透（发布服务）模块是否开启。
     pub publish_enabled: bool,
     /// 内置远程桌面（_rdp）是否开启。
@@ -279,6 +283,8 @@ pub fn load(cli: &ClientConfig) -> Result<Effective> {
 
     Ok(Effective {
         log_filter,
+        log_max_size: config.service.log_max_size,
+        log_max_backups: config.service.log_max_backups,
         control_server_url,
         signal_url,
         update_base_url,
@@ -291,12 +297,12 @@ pub fn load(cli: &ClientConfig) -> Result<Effective> {
         server_addr4_configured: addr4_configured,
         server_addr6_configured: addr6_configured,
         database: config.service.database.clone(),
-        identity_database: config.service.identity_database.clone(),
         bandwidth_interval: Duration::from_secs(config.service.bandwidth_interval.max(1)),
         mtu: config.wireguard.mtu,
         wireguard_enabled,
         wireguard_backend: config.wireguard.backend.clone(),
         wireguard_iface: config.wireguard.iface.clone(),
+        wireguard_local_ip: config.wireguard.local_ip.clone(),
         publish_enabled,
         rdp_enabled,
         rdp_allow_multiple: config.rdp.allow_multiple_controllers,
@@ -397,14 +403,15 @@ fn resolve_signal_url(
     non_empty(Some(configured)).unwrap_or_default()
 }
 
-/// 官方 taromesh-web 的对外地址：所有客户端的默认更新入口。
-pub const DEFAULT_UPDATE_BASE_URL: &str = "https://www.taromesh.com";
+/// 官方更新入口的对外地址：所有客户端的默认更新入口（与 appconfig 同源）。
+pub const DEFAULT_UPDATE_BASE_URL: &str = appconfig::DEFAULT_UPDATE_BASE_URL;
 
-/// 自动更新基地址：`TAROMESH_AUTO_UPDATE` > `[Service] auto_update_url` >
+/// 官方网站默认地址（与 appconfig 同源）。
+pub const DEFAULT_WEBSITE_URL: &str = appconfig::DEFAULT_WEBSITE_URL;
+
+/// 自动更新基地址：`TAROMESH_AUTO_UPDATE` > `[Service] auto_update_url` > 官方默认。
 pub(crate) fn resolve_update_base_url(env_value: Option<&str>, configured: &str) -> Option<String> {
-    non_empty(env_value)
-        .or_else(|| non_empty(Some(configured)))
-        .or_else(|| Some(DEFAULT_UPDATE_BASE_URL.to_owned()))
+    Some(appconfig::resolve_update_base_url(env_value, configured))
 }
 
 /// 信令 CA：显式配置 > 配置值 > TAROMESH_SIGNAL_CA_FILE。
@@ -450,7 +457,11 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let config = dir.join("config.ini");
-        std::fs::write(&config, "[Service]\nsignal=wss://127.0.0.1:9000/ws\n").expect("写配置");
+        std::fs::write(
+            &config,
+            "[Service]\nsignal=wss://127.0.0.1:9000/ws\nlog_max_size=5m\nlog_max_backups=4\n",
+        )
+        .expect("写配置");
 
         let mut cli = crate::cli::parse_cli(Vec::<String>::new()).expect("默认 CLI");
         cli.home = Some(dir.to_string_lossy().into_owned());
@@ -458,7 +469,35 @@ mod tests {
         let effective = super::load(&cli).expect("加载配置");
         assert_eq!(effective.config_path.as_deref(), Some(config.as_path()));
         assert_eq!(effective.signal_url, "wss://127.0.0.1:9000/ws");
+        // 日志滚动配置生效。
+        assert_eq!(effective.log_max_size, 5 * 1024 * 1024);
+        assert_eq!(effective.log_max_backups, 4);
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// 回归：`mode=normal` 即使带了 user_token 也只是普通节点，不得以
+    /// Server 身份注册（`register_server_node` 只属于 mode=server）。
+    #[test]
+    fn normal_mode_never_registers_as_server_node() {
+        let dir = std::env::temp_dir().join(format!(
+            "taromesh-config-normal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let config = dir.join("config.ini");
+        std::fs::write(&config, "[Service]\nmode=normal\nuser_token=tk-user\n")
+            .expect("写配置");
+        let mut cli = crate::cli::parse_cli(Vec::<String>::new()).expect("默认 CLI");
+        cli.home = Some(dir.to_string_lossy().into_owned());
+        cli.config = None;
+        let effective = super::load(&cli).expect("加载配置");
+        assert!(!effective.server_mode, "mode=normal 不得进入服务器模式");
+        assert!(!effective.server_addr4_configured);
         std::fs::remove_dir_all(&dir).ok();
     }
 

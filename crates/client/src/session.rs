@@ -6,6 +6,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+// 32 位目标（如 mipsel_24kc）的 std 没有 64 位原子；统一用 portable-atomic
+// （native 上零成本 re-export），与 bandwidth/turn/proxy 等模块保持一致。
+use portable_atomic::{AtomicU64, Ordering};
+
+/// 进程内单调递增的会话代号。
+///
+/// 会话被移除后重建时不能把代号从 0 重新开始：`AccessListenerHandle`
+/// 用 `generation` 判断“这个监听句柄是否已过期”，新旧会话同为 0 会让
+/// 重新建立的访问行被永久跳过（TURN 重启后组网不恢复的直接原因之一）。
+static NEXT_SESSION_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_SESSION_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
 use anyhow::{Context, Result};
 use common::{RelayServer, StunServer};
 use str0m::channel::ChannelId;
@@ -115,12 +130,23 @@ pub struct PeerSession {
     pub wg_peer: Option<(String, String)>,
     /// 本会话 WG 对端在 ICE 上的地址（专用 UDP 传输的目标）。
     pub wg_endpoint: Option<std::net::SocketAddr>,
+    /// 最近一次登记给 WireGuard 的原始 ICE socket。
+    ///
+    /// 只比较 `wg_endpoint` 不够：路径地址不变但 socket 被重建（QUIC 端点
+    /// 刷新、TURN 重新分配）时，`ice_routes` 里仍指向旧 socket，出站包会
+    /// 打到已关闭的发送器上。
+    pub wg_socket: Option<std::sync::Arc<crate::quic::ice_socket::IceUdpSocket>>,
     /// 该会话的 QUIC 端点（挂在下面的 ICE 路径 socket 上）。
     pub quic_endpoint: Option<crate::quic::transport::QuicEndpoint>,
     /// QUIC 的收发 socket（直连用本会话 UDP socket / 中继用本会话 TURN 分配）。
     pub quic_socket: Option<std::sync::Arc<crate::quic::ice_socket::IceUdpSocket>>,
     /// 端点绑定的 ICE 路径**类型** `(local_kind, remote_kind)`。
     pub quic_path: Option<(crate::engine::EndpointKind, crate::engine::EndpointKind)>,
+    /// 发起方：已从 Answer 拿到对端候选，若有能直达对端的更优本端网卡，暂存
+    /// 目标网卡 IP 列表，由主循环重建会话并按新本端候选重新 Offer。
+    pub renegotiate_to: Option<Vec<std::net::IpAddr>>,
+    /// 是否已为对端触发过一次"按对端网卡重协商"（防止重复触发/死循环）。
+    pub renegotiated: bool,
     /// 接受端（Answerer）的 accept 任务；路径变化重建端点时要先中止它。
     pub quic_accept_task: Option<tokio::task::JoinHandle<()>>,
     /// 本会话开始时间。用于拒绝上一次会话/上一个对端进程留下的 `QuicHello`
@@ -134,6 +160,10 @@ pub struct PeerSession {
     pub relay_announced: bool,
     /// 最近一次 ICE 状态推进到 Checking/Connected/Completed 的时刻。
     pub last_ice_progress: Option<Instant>,
+    /// 最近一次收到/发出业务数据的时刻。持续传输本身也是链路存活证据：
+    /// 中继链路上 ICE 可能长时间没有新事件，若只看 ICE 会把正在跑大流量
+    /// 的会话误判为死亡并重建（RDP 文件通道因此中断）。
+    pub last_traffic_at: Instant,
     /// ICE 是否已明确进入 Disconnected（此时不必等宽限期，尽快重建）。
     pub ice_failed: bool,
     /// 该会话专属的本地 UDP socket 集合（每个网卡地址各一个）。
@@ -144,6 +174,10 @@ pub struct PeerSession {
     pub turn_client: Option<TurnClient>,
     /// TURN 分配到的中继地址（该会话的 Relay 候选者源地址）。
     pub turn_relayed: Option<SocketAddr>,
+    /// 应答端是否已按发起端的 Relay 服务器对齐过 TURN。TURN 权限不能跨
+    /// 服务器使用，两端必须落在同一台 TURN 上；每个会话最多对齐一次，
+    /// 避免 Offer/ICE 往返造成来回切换。
+    pub turn_aligned: bool,
     /// 向已选中对端发送失败的累计次数。非 0 说明链路在丢包，而 str0m 会把
     pub nominated_send_failures: u64,
     /// 因内核 UDP 发送缓冲写满而**主动推迟**本轮发送的次数。
@@ -207,6 +241,7 @@ pub struct PeerSession {
 }
 
 /// 创建会话所需的环境：本机地址、策略下发的 STUN/TURN 列表。
+#[derive(Clone)]
 pub struct SessionEnv {
     /// 要绑定 socket 并注册为 Host 候选者的本机 IP 列表。
     pub local_ips: Vec<std::net::IpAddr>,
@@ -358,9 +393,12 @@ impl PeerSession {
             wg_mtu: None,
             wg_peer: None,
             wg_endpoint: None,
+            wg_socket: None,
             quic_endpoint: None,
             quic_socket: None,
             quic_path: None,
+            renegotiate_to: None,
+            renegotiated: false,
             quic_accept_task: None,
             quic_started_at: Instant::now(),
             quic_rebuilds: 0,
@@ -368,6 +406,7 @@ impl PeerSession {
             quic_relay_next_at: None,
             relay_announced: false,
             last_ice_progress: None,
+            last_traffic_at: Instant::now(),
             ice_failed: false,
             head_stall_ticks: 0,
             head_stall_drops: 0,
@@ -381,6 +420,7 @@ impl PeerSession {
             stun_probe: StunProbe::new(),
             turn_client: None,
             turn_relayed: None,
+            turn_aligned: false,
             nominated_send_failures: 0,
             proxy_channel_id: None,
             proxy_channel_open: false,
@@ -398,7 +438,7 @@ impl PeerSession {
             pending_udp_frames: VecDeque::new(),
             remote_hello: None,
             tcp_bound_printed: false,
-            generation: 0,
+            generation: next_generation(),
             is_initiator,
             channel_data_tx,
             udp_channel_data_tx,
@@ -477,8 +517,16 @@ impl PeerSession {
     }
 
     /// 销毁并重建这条会话的引擎与通道状态，接纳/发起一轮**全新**会话。
-    pub fn rebuild(&mut self, env: &SessionEnv, is_initiator: bool) -> Result<()> {
-        self.generation += 1;
+    ///
+    /// `local_ips` 为 `Some` 时，只用这些本端 IP（已绑定的 socket 中匹配的）作为
+    /// Host 候选，用于"按对端子网收敛网卡"后的重协商；`None` 表示沿用全部。
+    pub fn rebuild(
+        &mut self,
+        env: &SessionEnv,
+        is_initiator: bool,
+        local_ips: Option<&[std::net::IpAddr]>,
+    ) -> Result<()> {
+        self.generation = next_generation();
         self.is_initiator = is_initiator;
         info!(
             peer = %self.peer_id,
@@ -487,7 +535,15 @@ impl PeerSession {
         );
 
         let mut rtc = RtcEngine::new(Vec::<String>::new());
-        rtc.set_local_addrs(self.local_sockets.iter().map(|entry| entry.local))?;
+        let addrs: Vec<std::net::SocketAddr> = self
+            .local_sockets
+            .iter()
+            .filter(|entry| {
+                local_ips.map_or(true, |ips| ips.iter().any(|ip| *ip == entry.local.ip()))
+            })
+            .map(|entry| entry.local)
+            .collect();
+        rtc.set_local_addrs(addrs)?;
         rtc.set_relay_servers(env.relays.clone());
         rtc.set_stun_servers(env.stuns.clone());
         rtc.set_channel_data_sender(self.channel_data_tx.clone());
@@ -513,6 +569,7 @@ impl PeerSession {
         // 换链路后旧专用通道绑定的 ICE socket 已作废；Peer 身份保留，
         self.wg_mtu = None;
         self.wg_endpoint = None;
+        self.wg_socket = None;
         self.quic_endpoint = None;
         self.quic_socket = None;
         self.quic_path = None;
@@ -520,6 +577,15 @@ impl PeerSession {
         self.quic_rebuilds = 0;
         self.quic_relay_attempts = 0;
         self.quic_relay_next_at = None;
+        // 新一轮 Offer 允许重新对齐到对端 TURN 服务器。
+        self.turn_aligned = false;
+        // 重建后必须把本端 Relay 候选重新通告给对端：新 RTC 的对端候选表
+        // 是空的，若仍认为“已通告”，对端权限会一直指向旧分配。
+        self.relay_announced = false;
+        // 新一轮会话：清零重协商状态。已重协商过的那次会在发起后立即置回 true；
+        // 断线后的普通 rebuild 则保持 false，使"对端重启"后能再次自动收敛网卡。
+        self.renegotiate_to = None;
+        self.renegotiated = false;
 
         self.proxy_channel_id = None;
         self.proxy_channel_open = false;
@@ -534,6 +600,7 @@ impl PeerSession {
         self.proxy_channel_fault = None;
         self.head_stall_ticks = 0;
         self.last_ice_progress = None;
+        self.last_traffic_at = Instant::now();
         self.ice_failed = false;
         Ok(())
     }
@@ -548,12 +615,32 @@ impl PeerSession {
         self.rtc.session_connected()
     }
 
-    /// ICE 是否仍在推进（最近 60s 内到过 Checking/Connected/Completed）。
+    /// 链路是否仍在推进：最近 60s 内有 ICE 事件**或业务数据收发**。
+    ///
+    /// 只看 ICE 会在中继链路的长连接上误杀：ICE 进入 Connected 后可能长期
+    /// 没有新事件，而大文件传输仍在持续；此时 `rtc.session_connected()`
+    /// 的瞬时抖动不应导致会话被销毁重建。
     pub fn link_progressing(&self) -> bool {
-        !self.ice_failed
-            && self
-                .last_ice_progress
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        Self::link_progressing_at(
+            self.last_ice_progress,
+            self.last_traffic_at,
+            Instant::now(),
+            self.ice_failed,
+        )
+    }
+
+    fn link_progressing_at(
+        ice_progress: Option<Instant>,
+        traffic_at: Instant,
+        now: Instant,
+        ice_failed: bool,
+    ) -> bool {
+        if ice_failed {
+            return false;
+        }
+        let window = Duration::from_secs(60);
+        let fresh = |at: Instant| now.saturating_duration_since(at) < window;
+        ice_progress.is_some_and(fresh) || fresh(traffic_at)
     }
 
     /// TURN 控制连接是否已经失效（分配已被服务器释放）。
@@ -570,6 +657,7 @@ impl PeerSession {
 
     /// 收到一个入站 UDP 报文（已确认落在本会话的 socket 上）。
     pub fn handle_input(&mut self, data: &[u8], from: SocketAddr, destination: SocketAddr) {
+        self.last_traffic_at = Instant::now();
         if let Err(error) = self
             .rtc
             .handle_input_at(data, from, destination, Instant::now())
@@ -590,6 +678,7 @@ impl PeerSession {
 
     /// 从 TURN 中继收到的报文：源是对端、落地地址是 Relay 分配地址。
     pub fn handle_turn_input(&mut self, data: &[u8], from: SocketAddr) {
+        self.last_traffic_at = Instant::now();
         let Some(destination) = self.turn_relayed else {
             warn!(peer = %self.peer_id, "TURN Relay 地址已丢失，忽略经中继的报文");
             return;
@@ -649,6 +738,7 @@ impl PeerSession {
                     break;
                 }
             };
+            self.last_traffic_at = Instant::now();
             if self.turn_relayed == Some(transmit.source) {
                 match self.turn_client.as_ref() {
                     Some(turn) => {
@@ -879,6 +969,7 @@ impl PeerSession {
     }
 
     pub fn queue_pending_proxy(&mut self, frame: ProxyFrame) {
+        self.last_traffic_at = Instant::now();
         // SCTP 必须先切成 ≤ MTU 的小块：整块 8KB 推进 SCTP 会形成
         let frames = if self.quic.is_some() {
             frame.split_for_quic()
@@ -889,6 +980,11 @@ impl PeerSession {
             let pending = PendingFrame::new(&frame);
             self.pending_proxy_bytes += pending.len();
             if self.pending_proxy_bytes > PENDING_PROXY_MAX_BYTES {
+                // **这个候选帧没有入队，绝不能留在字节账上。**
+                // 旧实现只 `return`，把它的长度永久记在 `pending_proxy_bytes`；
+                // 反复过载会让账越抬越高，最终 `overloaded` 再也清不掉，
+                // 队列明明已经排空却永远停发。
+                self.pending_proxy_bytes -= pending.len();
                 self.overloaded = true;
                 self.overload_warns += 1;
                 if self.overload_warns == 1 || self.overload_warns % 64 == 0 {
@@ -975,6 +1071,7 @@ impl PeerSession {
             let capped_by_feed_window = allow < remaining;
             match self.rtc.send_data(id, &pending.bytes, pending.sent, allow) {
                 Ok(crate::engine::SendOutcome::Sent) => {
+                    self.last_traffic_at = Instant::now();
                     if bulk {
                         left = left.saturating_sub(remaining);
                         // 逐帧扣窗口：`feed_room` 是开拍快照，不扣就会
@@ -1210,6 +1307,7 @@ impl PeerSession {
                 let remaining = pending.len().saturating_sub(pending.sent);
                 match self.rtc.send_data(id, &pending.bytes, pending.sent, allow) {
                     Ok(crate::engine::SendOutcome::Sent) => {
+                        self.last_traffic_at = Instant::now();
                         self.pending_proxy_bytes =
                             self.pending_proxy_bytes.saturating_sub(pending.len());
                         // 退回 SCTP 的会话数据帧照样受每拍预算约束；
@@ -1366,7 +1464,9 @@ impl PeerSession {
                 .rtc
                 .send_data(id, &pending.bytes, pending.sent, usize::MAX)
             {
-                Ok(crate::engine::SendOutcome::Sent) => {}
+                Ok(crate::engine::SendOutcome::Sent) => {
+                    self.last_traffic_at = Instant::now();
+                }
                 Ok(crate::engine::SendOutcome::Blocked { written }) => {
                     // 同 TCP：续传而非重发整帧。
                     pending.sent = written;
@@ -1864,6 +1964,46 @@ mod tests {
         Ok(())
     }
 
+    /// 属性测试：`pending_proxy_bytes` 必须始终等于队列内各帧长度之和。
+    ///
+    /// 回归：超上限时旧实现先把候选帧的字节记进账、再直接 `return`，
+    /// 帧没有入队但字节留在账上。反复过载会把账永久抬高，最终
+    /// `overloaded` 再也清不掉——队列已排空却永远停发。
+    #[tokio::test]
+    async fn property_pending_bytes_matches_queued_frames_on_overflow() -> Result<()> {
+        let mut manager = SessionManager::new();
+        let (tx, _rx, utx, _urx) = channels();
+        manager
+            .get_or_create("peer_a", &env(), tx, utx, true)
+            .await?;
+        let session = manager.get_mut("peer_a").expect("会话应存在");
+        session.proxy_channel_open = true;
+
+        // 覆盖小帧/MTU 帧/大帧，确保多轮后必然触发上限。
+        let sizes = [
+            1024usize,
+            8192,
+            64 * 1024,
+            PENDING_PROXY_MAX_BYTES / 2,
+        ];
+        let mut overflowed = false;
+        for round in 0..32usize {
+            let size = sizes[round % sizes.len()];
+            session.queue_pending_proxy(ProxyFrame::Data {
+                session_id: format!("s{round}"),
+                payload: vec![0_u8; size],
+            });
+            let queued: usize = session.pending_proxy_frames.iter().map(|f| f.len()).sum();
+            assert_eq!(
+                session.pending_proxy_bytes, queued,
+                "第 {round} 轮（payload={size}）字节账与队列不一致"
+            );
+            overflowed |= session.overloaded;
+        }
+        assert!(overflowed, "用例必须真的触发过超上限分支");
+        Ok(())
+    }
+
     #[test]
     fn partial_write_resumes_from_offset_not_from_the_start() {
         // 回归：8KB 帧遇上约 1200 字节的 SCTP 上限，几乎每帧都部分写。
@@ -2342,13 +2482,17 @@ mod tests {
         }
 
         let generation_before = manager.get("peer_a").expect("存在").generation;
+        let generation_b_before = manager.get("peer_b").expect("存在").generation;
         {
             let a = manager.get_mut("peer_a").expect("peer_a 会话存在");
-            a.rebuild(&env, true)?;
+            a.rebuild(&env, true, None)?;
         }
 
         let a = manager.get("peer_a").expect("peer_a 会话存在");
-        assert_eq!(a.generation, generation_before + 1, "rebuild 后代次应自增");
+        assert!(
+            a.generation > generation_before,
+            "rebuild 后代次必须严格递增（进程内全局单调）"
+        );
         assert!(a.pending_proxy_frames.is_empty(), "rebuild 应清空待发队列");
         // 队列与字节计数必须**同步**归零。只清队列会让 `pending_proxy_bytes`
         assert_eq!(
@@ -2359,7 +2503,10 @@ mod tests {
         assert!(!a.tcp_bound_printed, "rebuild 应重置映射日志打印标记");
 
         let b = manager.get("peer_b").expect("peer_b 会话存在");
-        assert_eq!(b.generation, 0, "peer_b 不应被 peer_a 的 rebuild 影响");
+        assert_eq!(
+            b.generation, generation_b_before,
+            "peer_b 不应被 peer_a 的 rebuild 影响"
+        );
         assert_eq!(
             b.pending_proxy_frames.len(),
             1,
@@ -2413,9 +2560,10 @@ mod tests {
         let initiator =
             PeerSession::create("peer_a".to_owned(), &env, tx.clone(), utx.clone(), true).await?;
         let passive = PeerSession::create("peer_b".to_owned(), &env, tx, utx, false).await?;
-        // 两侧都期待 udp-proxy（兼容对端角色），代次从 0 起。
-        assert_eq!(initiator.generation, 0);
-        assert_eq!(passive.generation, 0);
+        // 两侧都期待 udp-proxy（兼容对端角色）；代次进程内全局单调，
+        // 新会话不得复用旧会话代号（否则旧监听句柄会被误判为仍有效）。
+        assert!(initiator.generation > 0);
+        assert!(passive.generation > initiator.generation);
         assert!(!initiator.session_started(), "刚创建的会话尚未建链");
         assert!(!passive.session_started());
         Ok(())
@@ -2487,5 +2635,46 @@ mod tests {
             0,
             "无会话归属的控制帧不得排在数据帧之后"
         );
+    }
+
+    /// 属性测试：ICE 事件或业务数据任一在 60s 内就视为存活；
+    /// 只有两者都过期（或 ICE 明确失败）才判定链路死亡。
+    #[test]
+    fn property_link_progressing_accepts_fresh_traffic() {
+        let now = Instant::now();
+        for ice_age in [0u64, 1, 59, 60, 61, 120, 600] {
+            for traffic_age in [0u64, 1, 59, 60, 61, 120, 600] {
+                let ice = now.checked_sub(Duration::from_secs(ice_age));
+                let traffic = now
+                    .checked_sub(Duration::from_secs(traffic_age))
+                    .unwrap_or(now);
+                let alive = PeerSession::link_progressing_at(ice, traffic, now, false);
+                let expected = ice_age < 60 || traffic_age < 60;
+                assert_eq!(
+                    alive, expected,
+                    "ice_age={ice_age}s traffic_age={traffic_age}s"
+                );
+            }
+        }
+        // ICE 明确失败时即便刚有流量也不复活。
+        assert!(!PeerSession::link_progressing_at(
+            Some(now),
+            now,
+            now,
+            true
+        ));
+    }
+
+    /// 回归：会话代号必须进程内全局单调。
+    ///
+    /// 会话被移除后重建曾从 0 重新计数，`AccessListenerHandle` 的
+    /// generation 校验会把新会话当成旧监听句柄的会话，重新握手被永久跳过
+    /// （TURN 重启后组网不恢复）。
+    #[test]
+    fn property_generation_is_monotonic_across_sessions() {
+        let first = next_generation();
+        let second = next_generation();
+        assert!(second > first, "first={first} second={second}");
+        assert!(first > 0);
     }
 }

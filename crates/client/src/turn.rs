@@ -31,7 +31,84 @@ use tokio_rustls::{
 use tracing::{debug, info, warn};
 
 /// 出站排队上限，防止对端无权限时无界增长。
-const MAX_PENDING_SENDS: usize = 256;
+///
+/// 中继链路上大流量会把队列灌满；队列满时**控制包不能丢**（STUN consent /
+/// DTLS 握手），否则 ICE 配对会被判失败、会话反复重建。数据包仍可丢弃，
+/// 由 SCTP/DTLS 重传兜底。
+const MAX_PENDING_SENDS: usize = 1024;
+/// 队列满时为控制包额外保留的余量。
+const CONTROL_HEADROOM: usize = 256;
+
+/// TURN/TCP/TLS 写任务的控制帧队列长度（Allocate/Refresh/CreatePermission/
+/// Binding 等发往 TURN 服务器的事务）。控制帧体积小、数量少，队列足够大
+/// 即可保证不丢。
+const STREAM_CONTROL_QUEUE: usize = 1024;
+/// TURN/TCP/TLS 写任务的业务帧队列长度（ChannelData / Send / Data
+/// Indication）。队列满时丢弃，由 SCTP/DTLS 重传兜底，避免无界内存。
+const STREAM_BULK_QUEUE: usize = 1024;
+
+/// 判断 TURN 载荷是否是必须优先/保活的控制包。
+///
+/// - STUN：20 字节头，magic cookie `0x2112A442` 位于 `[4..8]`；
+/// - DTLS 1.2 握手记录：content type 22，版本首字节 `0xFE`。
+///
+/// DTLS 应用数据（0x17）属于业务流量，不享受优先。TURN over TCP/TLS 上
+/// 业务数据通常包在 ChannelData 里（`0x4000..=0x7FFF`），因此先剥掉
+/// 4 字节头再判断内层载荷——否则中继回来的 STUN consent 会被当成普通
+/// 业务数据排在队尾。
+fn is_turn_control_payload(data: &[u8]) -> bool {
+    if data.len() >= 4 {
+        let flag = data[0] >> 6;
+        // ChannelData：channel number 落在 0x4000..=0xFFFF。
+        if matches!(flag, 1 | 2) {
+            let payload_len = u16::from_be_bytes([data[2], data[3]]) as usize;
+            if data.len() >= 4 + payload_len {
+                return payload_is_control(&data[4..4 + payload_len]);
+            }
+            return false;
+        }
+    }
+    payload_is_control(data)
+}
+
+/// 内层应用载荷是否为 STUN / DTLS 控制报文。
+///
+/// STUN 里承载业务数据的 Send Indication（0x0016，客户端→服务器）与
+/// Data Indication（0x0017，服务器→客户端）属于业务帧；其余请求/响应
+/// 都算控制帧。DTLS 只有握手/告警/ChangeCipherSpec 算控制，应用数据
+/// （0x17）属于业务帧。
+fn payload_is_control(data: &[u8]) -> bool {
+    if data.len() >= 20
+        && data[0] & 0xC0 == 0
+        && data[4..8] == [0x21, 0x12, 0xA4, 0x42]
+    {
+        let typ = u16::from_be_bytes([data[0], data[1]]);
+        return typ != 0x0016 && typ != 0x0017;
+    }
+    // DTLS 1.2 控制记录：ChangeCipherSpec(20) / Alert(21) / Handshake(22)。
+    data.len() >= 13 && matches!(data[0], 20..=22) && data[1] == 0xFE
+}
+/// 业务载荷是否是 **DTLS 应用数据**（SCTP over DTLS，可靠传输）。
+///
+/// TURN over TCP/TLS 的业务写队列满时，旧实现一律丢弃。UDP 代理可以丢
+/// （应用层自己重传），但 SCTP 会把丢包当拥塞：快速重传 + cwnd 塌缩，
+/// 中继发布/RDP 文件通道因此只有 0.03 MB/s。这类帧必须背压而不能丢。
+fn is_reliable_dtls_record(data: &[u8]) -> bool {
+    if data.len() >= 4 && matches!(data[0] >> 6, 1 | 2) {
+        let payload_len = u16::from_be_bytes([data[2], data[3]]) as usize;
+        if data.len() >= 4 + payload_len {
+            return is_dtls_application_data(&data[4..4 + payload_len]);
+        }
+        return false;
+    }
+    is_dtls_application_data(data)
+}
+
+/// DTLS 1.2 应用数据记录：content type 23（application_data），版本 0xFE。
+fn is_dtls_application_data(data: &[u8]) -> bool {
+    data.len() >= 13 && data[0] == 0x17 && data[1] == 0xFE
+}
+
 /// 同一对端补发 CreatePermission 的最大次数。
 const MAX_SEND_ATTEMPTS: u8 = 5;
 /// CreatePermission 连续失败多少次后放弃中终权限申请（成功一次即清零）。
@@ -146,8 +223,10 @@ impl TurnClient {
             backoff: PermissionBackoff::new(),
             rejected_peers: HashSet::new(),
             denied_by_server: HashSet::new(),
+            pending_bulk: None,
             refresh_interval,
             refresh_count: refresh_count.clone(),
+            tx_timeout_streak: 0,
             // TLS 在 TURN 层按 TCP 语义处理（TransportProtocol 无 TLS 变体）。
             transport_protocol: match parsed.wire_mode {
                 TurnWireMode::Udp => TransportProtocol::UDP,
@@ -241,6 +320,116 @@ fn prefer_ipv4(iter: impl Iterator<Item = SocketAddr>) -> Option<SocketAddr> {
         }
     }
     fallback_v6
+}
+
+/// 从 SDP/ICE candidate 字符串里取出 `typ relay` 候选的 IP。
+///
+/// 候选格式（RFC 8445）：
+/// `candidate:<foundation> <component> <transport> <priority> <address> <port> typ relay ...`
+/// SDP 行可能带 `a=` 前缀。不是 relay、字段不足或地址非法一律返回 `None`。
+pub fn relay_candidate_ip(candidate: &str) -> Option<IpAddr> {
+    // SDP 可能是一整段多行文本；逐个 token 找 `candidate:` 起点，兼容
+    // `a=candidate:` 前缀与单独一条 candidate 字符串。
+    let tokens: Vec<&str> = candidate.split_whitespace().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        let token = token.strip_prefix("a=").unwrap_or(token);
+        let Some(_foundation) = token.strip_prefix("candidate:") else {
+            continue;
+        };
+        let parsed = (|| -> Option<IpAddr> {
+            let mut rest = tokens[index + 1..].iter();
+            let _component = rest.next()?;
+            let _transport = rest.next()?;
+            let _priority = rest.next()?;
+            let address = rest.next()?;
+            let _port = rest.next()?;
+            if *rest.next()? != "typ" || *rest.next()? != "relay" {
+                return None;
+            }
+            address.trim_matches(['[', ']']).parse().ok()
+        })();
+        if let Some(ip) = parsed {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// 是否需要把本端 TURN 对齐到该 Offer 的 Relay 服务器。
+///
+/// 只有**应答端**、且尚未对齐过时才需要；发起端保留自己的选择，避免两端
+/// 互相跟随造成来回切换。
+pub fn relay_alignment_target(
+    sdp: &str,
+    is_initiator: bool,
+    already_aligned: bool,
+) -> Option<IpAddr> {
+    if is_initiator || already_aligned {
+        return None;
+    }
+    relay_candidate_ip(sdp)
+}
+
+/// 判断一个远端 relay 候选是否属于本会话当前 TURN 服务器。
+///
+/// TURN 分配只能向同一台服务器上的 Relay 地址建权限；来自其它服务器的
+/// relay 候选即使保留也只会得到 443（Peer Address Family Mismatch），
+/// 因此在换到对端服务器之前应先忽略。
+pub fn relay_candidate_matches(candidate: &str, our_relay_ip: Option<IpAddr>) -> bool {
+    match (relay_candidate_ip(candidate), our_relay_ip) {
+        (None, _) => true,
+        (Some(_), None) => true,
+        (Some(ip), Some(ours)) => ip == ours,
+    }
+}
+
+/// 按对端 relay 候选的 IP 选择一台配置里的 TURN 服务器并完成分配。
+///
+/// 用于「应答端对齐发起端的 TURN 服务器」：TURN 权限天然跨服务器不可用，
+/// 两端必须落在同一台 TURN 上。只尝试 `target` 匹配的那台，避免把整份
+/// 中继列表重新遍历一遍。
+pub async fn connect_relay_for_ip(
+    relays: &[RelayServer],
+    target: IpAddr,
+    local_addr: SocketAddr,
+    per_relay_timeout: Duration,
+) -> Option<TurnClient> {
+    for relay in relays {
+        let Ok(parsed) = ParsedTurnUrl::new(relay) else {
+            continue;
+        };
+        let Ok(mut addrs) = tokio::net::lookup_host((parsed.host.as_str(), parsed.port)).await
+        else {
+            warn!(relay = %relay.url, target = %target, "对齐 TURN 时域名解析失败");
+            continue;
+        };
+        if !addrs.any(|addr| addr.ip() == target) {
+            continue;
+        }
+        match timeout(per_relay_timeout, TurnClient::connect(relay, local_addr)).await {
+            Ok(Ok(client)) => {
+                info!(
+                    server = %client.turn_server_addr,
+                    mode = ?client.wire_mode,
+                    relayed = %client.relayed_addr,
+                    target = %target,
+                    "已对齐到对端 TURN 服务器"
+                );
+                return Some(client);
+            }
+            Ok(Err(error)) => warn!(
+                relay = %relay.url,
+                error = %format!("{error:#}"),
+                "对齐 TURN 服务器失败"
+            ),
+            Err(_) => warn!(
+                relay = %relay.url,
+                timeout = ?per_relay_timeout,
+                "对齐 TURN 服务器分配超时"
+            ),
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -558,9 +747,16 @@ async fn connect_control(
             tokio::spawn(async move {
                 read_tcp_frames(read, packet_tx).await;
             });
+            let (control_tx, control_rx) = mpsc::channel(STREAM_CONTROL_QUEUE);
+            let (bulk_tx, bulk_rx) = mpsc::channel(STREAM_BULK_QUEUE);
+            let writer_task = tokio::spawn(stream_writer_task(write, control_rx, bulk_rx));
             Ok((
                 ControlChannel {
-                    writer: ControlWriter::Tcp(write),
+                    writer: ControlWriter::Stream {
+                        control: control_tx,
+                        bulk: bulk_tx,
+                        writer_task,
+                    },
                     reader: None,
                     packet_rx,
                     local_addr,
@@ -576,9 +772,16 @@ async fn connect_control(
             tokio::spawn(async move {
                 read_tls_frames(read, packet_tx).await;
             });
+            let (control_tx, control_rx) = mpsc::channel(STREAM_CONTROL_QUEUE);
+            let (bulk_tx, bulk_rx) = mpsc::channel(STREAM_BULK_QUEUE);
+            let writer_task = tokio::spawn(stream_writer_task(write, control_rx, bulk_rx));
             Ok((
                 ControlChannel {
-                    writer: ControlWriter::Tls(write),
+                    writer: ControlWriter::Stream {
+                        control: control_tx,
+                        bulk: bulk_tx,
+                        writer_task,
+                    },
                     reader: None,
                     packet_rx,
                     local_addr,
@@ -608,18 +811,55 @@ impl ControlChannel {
         self.writer.send(packet, destination).await
     }
 
+    /// 经中继的可靠业务帧（SCTP over DTLS）：队列满时不丢，返回 `false`
+    /// 让调用方暂存并在下一轮补投。
+    fn try_send_bulk(&mut self, packet: &[u8]) -> Result<bool> {
+        self.writer.try_send_bulk(packet)
+    }
+
+    /// 不可靠业务帧（UDP 代理等）：队列满时丢弃，不反压读任务。
+    fn send_bulk_lossy(&mut self, packet: &[u8]) -> Result<()> {
+        self.writer.send_bulk_lossy(packet)
+    }
+
+    /// 是否使用控制/业务双队列（仅 TURN over TCP/TLS）。
+    fn splits_lanes(&self) -> bool {
+        self.writer.splits_lanes()
+    }
+
     async fn recv(&mut self) -> Option<ControlPacket> {
         self.packet_rx.recv().await
     }
 }
 
+/// TURN 控制连接的单向写出器。
+///
+/// TURN over TCP/TLS 时，读写由**不同任务**驱动：读任务只解析入站报文，
+/// 写任务按「控制优先、业务有界」的队列独立消费。这样业务数据把 TCP
+/// 发送缓冲灌满时，只会阻塞写任务，读任务仍能收 STUN consent 请求，
+/// 控制响应也能排到业务数据之前——彻底消除单任务 `read→write_all` 互相
+/// 阻塞造成的循环死锁。UDP 没有队头阻塞，直接写 socket。
 enum ControlWriter {
-    Udp { socket: Arc<UdpSocket> },
-    Tcp(tokio::io::WriteHalf<TcpStream>),
-    Tls(tokio::io::WriteHalf<tokio_rustls::client::TlsStream<TcpStream>>),
+    Udp {
+        socket: Arc<UdpSocket>,
+    },
+    /// TURN/TCP/TLS 的写句柄：控制帧走 `control`，业务帧走 `bulk`。
+    Stream {
+        control: mpsc::Sender<Vec<u8>>,
+        bulk: mpsc::Sender<Vec<u8>>,
+        writer_task: JoinHandle<()>,
+    },
 }
 
 impl ControlWriter {
+    /// 是否使用「控制/业务」双队列写出（仅 TURN over TCP/TLS）。UDP 没有
+    /// 队头阻塞，所有报文都直接写 socket，行为与旧实现一致。
+    fn splits_lanes(&self) -> bool {
+        matches!(self, Self::Stream { .. })
+    }
+
+    /// 控制连接自己的事务报文（Allocate/Refresh/CreatePermission/Binding）。
+    /// 必须送达，队列满时等待而不是丢弃。
     async fn send(&mut self, packet: &[u8], destination: SocketAddr) -> Result<()> {
         match self {
             Self::Udp { socket } => {
@@ -631,19 +871,129 @@ impl ControlWriter {
                     }
                     Err(error) => return Err(error.into()),
                 }
+                Ok(())
             }
-            // TURN over TCP/TLS（RFC 8656 §传输层）：STUN 报文直接发送，
-            Self::Tcp(writer) => {
-                writer.write_all(packet).await?;
-                writer.flush().await?;
-            }
-            Self::Tls(writer) => {
-                writer.write_all(packet).await?;
-                writer.flush().await?;
+            Self::Stream { control, .. } => {
+                // 控制帧不能丢：用带背压的 send；写任务与控制帧都在毫秒级
+                // 完成，不会因业务数据阻塞（它们走不同的 mpsc）。
+                control
+                    .send(packet.to_vec())
+                    .await
+                    .map_err(|_| anyhow::anyhow!("TURN 写任务已退出"))?;
+                Ok(())
             }
         }
-        Ok(())
     }
+
+    /// 尝试把一包业务数据放进写队列。`Ok(false)` = 队列已满（**没有丢弃**），
+    /// 调用方应保留该包并在下一轮重试。
+    fn try_send_bulk(&self, packet: &[u8]) -> Result<bool> {
+        match self {
+            Self::Udp { .. } => Ok(true), // UDP 路径不经过这里
+            Self::Stream { bulk, .. } => match bulk.try_send(packet.to_vec()) {
+                Ok(()) => Ok(true),
+                Err(mpsc::error::TrySendError::Full(_)) => Ok(false),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(anyhow::anyhow!("TURN 写任务已退出"))
+                }
+            },
+        }
+    }
+
+    /// 不可靠业务数据（UDP 代理等）：队列满时丢弃，绝不反压读任务。
+    fn send_bulk_lossy(&self, packet: &[u8]) -> Result<()> {
+        match self {
+            Self::Udp { .. } => Ok(()), // UDP 路径不经过这里
+            Self::Stream { bulk, .. } => match bulk.try_send(packet.to_vec()) {
+                Ok(()) => Ok(()),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    debug!("TURN 业务写队列已满，丢弃一包（由 UDP 上层自行处理）");
+                    Ok(())
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(anyhow::anyhow!("TURN 写任务已退出"))
+                }
+            },
+        }
+    }
+}
+
+impl Drop for ControlWriter {
+    fn drop(&mut self) {
+        if let Self::Stream { writer_task, .. } = self {
+            writer_task.abort();
+        }
+    }
+}
+
+/// TURN over TCP/TLS 写任务：控制帧优先，业务帧按有界队列尽量写。
+///
+/// 写任务独占写句柄，因此 `write_all` 的阻塞不会影响读任务；同时控制帧
+/// 始终先于业务帧写出。业务帧队列满时直接丢弃（不等待），保证即使业务
+/// 数据持续满速，控制帧也能在毫秒级插入。
+async fn stream_writer_task<W>(mut writer: W, mut control: mpsc::Receiver<Vec<u8>>, mut bulk: mpsc::Receiver<Vec<u8>>)
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    // 每轮最多连续写多少业务帧，写完后回头检查控制队列，避免业务帧长期
+    // 饿死控制帧（虽然 select! 本身已优先轮询 control，这里再加一道保险）。
+    const BULK_BURST: usize = 32;
+    loop {
+        tokio::select! {
+            biased;
+            packet = control.recv() => {
+                match packet {
+                    Some(packet) => {
+                        if writer.write_all(&packet).await.is_err() {
+                            return;
+                        }
+                        let _ = writer.flush().await;
+                    }
+                    None => return,
+                }
+            }
+            packet = bulk.recv() => {
+                match packet {
+                    Some(packet) => {
+                        if writer.write_all(&packet).await.is_err() {
+                            return;
+                        }
+                        // 业务帧尽量合并写：把已经排队的业务帧一次写完，减少
+                        // 系统调用；每 BULK_BURST 帧回到 select 让控制帧插队。
+                        for _ in 1..BULK_BURST {
+                            match bulk.try_recv() {
+                                Ok(next) => {
+                                    if writer.write_all(&next).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = writer.flush().await;
+                    }
+                    None => {
+                        // 业务端关闭：继续把控制端读完再退出。
+                        while let Some(packet) = control.recv().await {
+                            if writer.write_all(&packet).await.is_err() {
+                                return;
+                            }
+                            let _ = writer.flush().await;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Allocate 完成前把出站包暂存起来，Allocate 成功后按**到达顺序**补发。
+///
+/// 必须 `push_back`：补发用 `std::mem::take(&mut deferred)` 从队首遍历，
+/// `push_front` 会把整批包反序（Allocate 前的握手包会被倒序重放）。
+fn defer_until_allocated(deferred: &mut VecDeque<TurnPacket>, packet: TurnPacket) {
+    deferred.push_back(packet);
 }
 
 struct TurnActor {
@@ -670,10 +1020,19 @@ struct TurnActor {
     rejected_peers: HashSet<SocketAddr>,
     /// 服务器明确以 443（Peer Address Family Mismatch）拒绝过的对端。
     denied_by_server: HashSet<SocketAddr>,
+    /// 因业务写队列满而暂存的**可靠**帧（DTLS 应用数据）。下一轮先补投，
+    /// 不丢弃、也不阻塞读任务（写任务独立）。
+    pending_bulk: Option<Vec<u8>>,
     /// Refresh 心跳周期，默认 60 秒。
     refresh_interval: Duration,
     /// 已发出的 Refresh 次数。
     refresh_count: Arc<AtomicU64>,
+    /// Allocate 成功后的连续事务超时次数。
+    ///
+    /// TURN 服务器重启后分配已失效，但 UDP 没有控制连接 EOF；rtc-turn 只会
+    /// 反复给 `TransactionTimeout`。不据此退出 actor，`is_finished()` 永远
+    /// 为 false，会话不会重新 Allocate，组网/WG 端点一直指向死分配。
+    tx_timeout_streak: u32,
 }
 
 /// CreatePermission 连续失败后的指数退避与"彻底放弃"策略。
@@ -788,8 +1147,31 @@ impl TurnActor {
             debug!(peer = %packet.peer_addr, "TURN 中终权限已放弃，丢弃出站数据");
             return Ok(());
         }
-        if self.pending_sends.len() >= MAX_PENDING_SENDS {
-            warn!(peer = %packet.peer_addr, "TURN 待发队列已满，丢弃一包");
+        let control = is_turn_control_payload(&packet.data);
+        if control {
+            // 控制包插到队首，优先于任何积压的业务数据发送。
+            if self.pending_sends.len() >= MAX_PENDING_SENDS {
+                // 队尾还有业务数据就丢它，给控制包腾位置。
+                if let Some(index) = self
+                    .pending_sends
+                    .iter()
+                    .rposition(|queued| !is_turn_control_payload(&queued.data))
+                {
+                    self.pending_sends.remove(index);
+                } else if self.pending_sends.len() >= MAX_PENDING_SENDS + CONTROL_HEADROOM {
+                    warn!(peer = %packet.peer_addr, "TURN 控制队列也已满，丢弃一包");
+                    return self.kick_pending();
+                }
+            }
+            debug!(
+                peer = %packet.peer_addr,
+                bytes = packet.data.len(),
+                queued = self.pending_sends.len() + 1,
+                "TURN 控制包进入队首"
+            );
+            self.pending_sends.push_front(packet);
+        } else if self.pending_sends.len() >= MAX_PENDING_SENDS {
+            warn!(peer = %packet.peer_addr, "TURN 待发队列已满，丢弃一包业务数据");
         } else {
             debug!(
                 peer = %packet.peer_addr,
@@ -880,6 +1262,9 @@ impl TurnActor {
         while let Some(event) = self.client.poll_event() {
             match event {
                 Event::AllocateResponse(_tid, addr) => {
+                    // Allocate 与后续 Refresh 应答都走这个事件：收到即证明
+                    // 服务器仍在为这条分配续期，清空超时计数。
+                    self.tx_timeout_streak = 0;
                     info!(%addr, "Coturn Allocate 成功");
                     self.relayed_addr = Some(addr);
                     if let Some(tx) = self.allocated_tx.take() {
@@ -905,6 +1290,22 @@ impl TurnActor {
                         return Err(anyhow::anyhow!(
                             "TURN Allocate 事务超时（服务器不可达或拒绝响应）"
                         ));
+                    }
+                    // 分配已建立后的超时（Refresh/CreatePermission）：服务器
+                    // 重启/失联时 rtc-turn 会重试到超时。连续多次失败说明这
+                    // 条分配已经不可用，必须退出 driver，让上层
+                    // `turn_relay_lost()` 移除会话并重新 Allocate。
+                    if self.relayed_addr.is_some() {
+                        self.tx_timeout_streak = self.tx_timeout_streak.saturating_add(1);
+                        if self.tx_timeout_streak >= 2 {
+                            return Err(anyhow::anyhow!(
+                                "TURN 分配连续 2 次事务超时（服务器重启或失联），主动释放以便重新分配"
+                            ));
+                        }
+                        warn!(
+                            streak = self.tx_timeout_streak,
+                            "TURN 事务超时，等待下一次 Refresh/权限重试"
+                        );
                     }
                 }
                 Event::CreatePermissionError(_, error) => {
@@ -970,6 +1371,7 @@ impl TurnActor {
                 }
                 Event::CreatePermissionResponse(_tid, peer) => {
                     debug!(%peer, "TURN CreatePermission 成功");
+                    self.tx_timeout_streak = 0;
                     self.awaiting_permission.remove(&peer);
                     // 权限恢复即解除退避，后续失败重新计数。
                     self.backoff.reset();
@@ -986,6 +1388,48 @@ impl TurnActor {
         Ok(())
     }
 
+    /// 刷出 rtc-turn 排队的全部写报文。
+    ///
+    /// TURN over TCP/TLS 时按载荷分类：STUN 事务与控制报文走控制队列
+    /// （必达），ChannelData / Send / Data Indication 走业务队列（有界、
+    /// 满则丢）。UDP 传输由 `send_bulk` 直接写 socket，行为不变。
+    async fn flush_writes(&mut self) -> Result<()> {
+        // 上一轮因业务队列满而未投递的可靠帧：先补投；仍满就直接返回，
+        // 不继续 poll_write（保持 rtc-turn 的出站顺序）。
+        if let Some(pending) = self.pending_bulk.take() {
+            match self.control.try_send_bulk(&pending)? {
+                true => {}
+                false => {
+                    self.pending_bulk = Some(pending);
+                    return Ok(());
+                }
+            }
+        }
+        while let Some(write) = self.client.poll_write() {
+            let message = &write.message[..];
+            // UDP：所有报文直接写 socket（无队头阻塞）。TCP/TLS：控制帧走
+            // 必达队列，业务帧走有界队列，由独立写任务按优先级写出。
+            if !self.control.splits_lanes() || is_turn_control_payload(message) {
+                self.control
+                    .send(message, write.transport.peer_addr)
+                    .await
+                    .context("写出 TURN 控制报文失败")?;
+            } else if is_reliable_dtls_record(message) {
+                // SCTP over DTLS 是可靠传输：队列满时暂存本帧，下一轮补投。
+                // 丢弃会触发 SCTP 拥塞塌缩（中继发布/文件通道只有几百 KB/s）。
+                if !self.control.try_send_bulk(message)? {
+                    self.pending_bulk = Some(message.to_vec());
+                    break;
+                }
+            } else {
+                self.control
+                    .send_bulk_lossy(message)
+                    .context("写出 TURN 业务报文失败")?;
+            }
+        }
+        Ok(())
+    }
+
     async fn run(mut self) -> Result<()> {
         // 首次 Refresh 应在一个心跳周期后发送；tokio::interval 的第一次 tick
         let refresh_interval = self.refresh_interval;
@@ -997,12 +1441,7 @@ impl TurnActor {
 
         loop {
             // 刷新客户端传出的事务、Relay 发送、Refresh 等写指令。
-            while let Some(write) = self.client.poll_write() {
-                self.control
-                    .send(&write.message[..], write.transport.peer_addr)
-                    .await
-                    .context("写出 TURN 控制报文失败")?;
-            }
+            self.flush_writes().await?;
 
             // 依次处理已得到的 ICE/TURN 事件。
             self.drain_events().context("处理 TURN 事件失败")?;
@@ -1019,6 +1458,11 @@ impl TurnActor {
             // 权限申请退避到期要能自己醒过来，否则只能等下一次收到包或
             if let Some(at) = self.backoff.retry_at() {
                 wait_for = wait_for.min(at.saturating_duration_since(Instant::now()));
+            }
+            // 有可靠业务帧因队列满被暂存时必须尽快重试，不能等几秒后的
+            // 下一个 TURN 定时器。
+            if self.pending_bulk.is_some() {
+                wait_for = wait_for.min(Duration::from_millis(5));
             }
 
             tokio::select! {
@@ -1047,7 +1491,7 @@ impl TurnActor {
                         Some(packet) => {
                             // Allocate 还没回来时不能直接退出 actor——那会让整条
                             if self.relayed_addr.is_none() {
-                                self.deferred.push_front(packet);
+                                defer_until_allocated(&mut self.deferred, packet);
                             } else {
                                 self.enqueue_relay(packet)?;
                             }
@@ -1064,18 +1508,16 @@ impl TurnActor {
                 }
                 _ = sleep(wait_for) => {}
                 _ = &mut self.close_rx => {
+                    // 释放分配：Refresh(lifetime=0)。务必刷出这条控制帧，
+                    // 否则服务端会保留分配直到自然过期。
                     self.client.close()?;
+                    let _ = self.flush_writes().await;
                     return Ok(());
                 }
             }
 
             // 选择分支刚修改 RTC 状态后，立即刷出新事务。
-            while let Some(write) = self.client.poll_write() {
-                self.control
-                    .send(&write.message[..], write.transport.peer_addr)
-                    .await
-                    .context("写出 TURN 控制报文失败")?;
-            }
+            self.flush_writes().await?;
             self.drain_events().context("处理 TURN 事件失败")?;
             // CreatePermission 响应可能刚到达，补发排队中的数据。
             self.kick_pending().context("补发排队的 TURN 数据失败")?;
@@ -1096,25 +1538,49 @@ async fn connect_tcp_from(
         SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
         SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
     };
+    // TURN/TCP 的读写由独立任务驱动（见 `stream_writer_task`），业务数据
+    // 写满发送缓冲只会阻塞写任务，不会连带阻塞读任务，因此无需限制内核
+    // 缓冲大小来规避队头阻塞——保留系统默认（可自动调优）以获得最佳吞吐。
     socket.bind(local_addr)?;
     Ok(socket.connect(turn_server_addr).await?)
 }
 
+/// 收集需要加载的自定义 CA 路径列表：`TAROMESH_TURN_CA_FILE` 优先，
+/// 未设置或补充时回退到 `TAROMESH_SIGNAL_CA_FILE`（使 config.ini 中的
+/// `signal_ca_file` 对桌面/OpenWrt/iOS/Android 的 `turns:` 同样生效）。
+fn collect_custom_ca_paths(
+    turn_ca_env: Option<&str>,
+    signal_ca_env: Option<&str>,
+) -> Vec<String> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let mut paths = Vec::new();
+    for list in [turn_ca_env, signal_ca_env].into_iter().flatten() {
+        for path in list
+            .split(separator)
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+        {
+            if !paths.iter().any(|existing| existing == path) {
+                paths.push(path.to_owned());
+            }
+        }
+    }
+    paths
+}
+
 /// 把额外信任根（自建 TURN 的自签证书）读进 rustls 的根存储，返回追加张数。
 fn extend_root_store_with_custom_ca(root_store: &mut RootCertStore) -> usize {
-    let Ok(list) = env::var("TAROMESH_TURN_CA_FILE") else {
+    let turn_ca = env::var("TAROMESH_TURN_CA_FILE").ok();
+    let signal_ca = env::var(crate::signal::SIGNAL_CA_ENV).ok();
+    let paths = collect_custom_ca_paths(turn_ca.as_deref(), signal_ca.as_deref());
+    if paths.is_empty() {
         return 0;
-    };
-    let separator = if cfg!(windows) { ';' } else { ':' };
+    }
     let mut added = 0;
-    for path in list
-        .split(separator)
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-    {
+    for path in paths {
         let mut count = 0;
         for cert in rustls_pemfile::certs(&mut io::BufReader::new(io::Cursor::new(match fs::read(
-            path,
+            &path,
         ) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1930,5 +2396,302 @@ mod tests {
         );
         turn.close().await?;
         Ok(())
+    }
+
+    /// 属性测试：任意 v4/v6 地址与合法端口生成的 relay 候选都必须解析出
+    /// 同一个 IP；`typ host/srflx`、缺字段、非法地址一律返回 None。
+    #[test]
+    fn property_relay_candidate_ip_round_trips_address_family_and_rejects_non_relay() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let v4s = [
+            Ipv4Addr::new(0, 0, 0, 0),
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(192, 0, 2, 9),
+            Ipv4Addr::new(255, 255, 255, 255),
+        ];
+        let v6s = [
+            Ipv6Addr::LOCALHOST,
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+            Ipv6Addr::new(0x2408, 0x400d, 0x1011, 0, 0x26ea, 0xf422, 0xdd5c, 0xd7f0),
+        ];
+        for ip in v4s.iter().map(|ip| IpAddr::V4(*ip)).chain(v6s.iter().map(|ip| IpAddr::V6(*ip))) {
+            for port in [1u16, 3478, 49152, 65535] {
+                for priority in [0u32, 1, 16777215] {
+                    let candidate = format!(
+                        "candidate:1 1 udp {priority} {ip} {port} typ relay raddr {ip} rport {port}"
+                    );
+                    assert_eq!(relay_candidate_ip(&candidate), Some(ip));
+                    let sdp_line = format!("a={candidate}");
+                    assert_eq!(relay_candidate_ip(&sdp_line), Some(ip));
+                }
+            }
+        }
+        for bad in [
+            "candidate:1 1 udp 1 192.0.2.9 3478 typ host",
+            "candidate:1 1 udp 1 192.0.2.9 3478 typ srflx raddr 0.0.0.0 rport 0",
+            "candidate:1 1 udp 1 192.0.2.9 3478",
+            "candidate:1 1 udp 1 not-an-ip 3478 typ relay",
+            "not-a-candidate",
+            "",
+        ] {
+            assert_eq!(relay_candidate_ip(bad), None, "不应解析: {bad}");
+        }
+    }
+
+    /// 属性测试：relay 候选只有在 IP 与本端 TURN 服务器一致时才应保留；
+    /// 非 relay 候选（host/srflx）永远保留（直连路径不经过 TURN 权限）。
+    #[test]
+    fn property_relay_candidate_matches_same_server_only() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let servers = [
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ];
+        for (index, ours) in servers.iter().enumerate() {
+            for (peer_index, peer) in servers.iter().enumerate() {
+                let candidate =
+                    format!("candidate:1 1 udp 1 {peer} 5000 typ relay raddr 0.0.0.0 rport 0");
+                assert_eq!(
+                    relay_candidate_matches(&candidate, Some(*ours)),
+                    index == peer_index,
+                    "ours={ours} peer={peer}"
+                );
+            }
+            // 没有 TURN 客户端时不做过滤（直连可能仍然可用）。
+            let candidate = format!("candidate:1 1 udp 1 {ours} 5000 typ host");
+            assert!(relay_candidate_matches(&candidate, Some(*ours)));
+            assert!(relay_candidate_matches(&candidate, None));
+        }
+    }
+
+    /// 属性测试：只有「应答端 + 尚未对齐 + Offer 里确实有 relay 候选」
+    /// 三个条件同时成立，才返回对齐目标；发起端/已对齐/无 relay 一律 None。
+    #[test]
+    fn property_relay_alignment_target_only_for_fresh_answerer_with_relay() {
+        use std::net::Ipv4Addr;
+        for last_octet in [1u8, 7, 42, 200] {
+            let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, last_octet));
+            let relay_offer = format!(
+                "v=0\r\na=candidate:1 1 udp 1686052607 {ip} 5000 typ srflx\r\n\
+                 a=candidate:2 1 udp 16777215 {ip} 5001 typ relay raddr 0.0.0.0 rport 0\r\n"
+            );
+            assert_eq!(
+                relay_alignment_target(&relay_offer, false, false),
+                Some(ip),
+                "应答端必须对齐到 Offer 的 relay 服务器"
+            );
+            assert_eq!(
+                relay_alignment_target(&relay_offer, true, false),
+                None,
+                "发起端保留自己的 TURN 选择"
+            );
+            assert_eq!(
+                relay_alignment_target(&relay_offer, false, true),
+                None,
+                "每个会话最多对齐一次"
+            );
+            let host_only = format!(
+                "a=candidate:1 1 udp 1 {ip} 5000 typ host\r\n\
+                 a=candidate:2 1 udp 1 {ip} 5001 typ srflx raddr 0.0.0.0 rport 0\r\n"
+            );
+            assert_eq!(
+                relay_alignment_target(&host_only, false, false),
+                None,
+                "没有 relay 候选时不应分配 TURN"
+            );
+        }
+    }
+
+    /// 属性测试：STUN 报文与 DTLS 握手必须被识别为控制包；普通业务数据、
+    /// DTLS 应用数据、过短/全零报文都不得抢占控制优先级。
+    #[test]
+    fn property_turn_control_payload_classification() {
+        for len in [20usize, 32, 100, 1200] {
+            let mut stun = vec![0u8; len];
+            stun[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+            assert!(is_turn_control_payload(&stun), "STUN len={len}");
+        }
+        for version in [0xFD, 0xFF] {
+            for content_type in [20u8, 21, 22] {
+                let mut dtls = vec![0u8; 13];
+                dtls[0] = content_type;
+                dtls[1] = 0xFE;
+                dtls[2] = version;
+                assert!(is_turn_control_payload(&dtls), "DTLS type={content_type}");
+            }
+        }
+        for len in 0..64 {
+            let zeros = vec![0u8; len];
+            assert!(!is_turn_control_payload(&zeros), "全零 len={len}");
+            let mut app = zeros.clone();
+            if len >= 2 {
+                app[0] = 23; // DTLS application_data
+                app[1] = 0xFE;
+            }
+            assert!(!is_turn_control_payload(&app), "应用数据 len={len}");
+        }
+        assert!(!is_turn_control_payload(b"hello world"));
+    }
+
+    /// 回归：DTLS 应用数据（SCTP over DTLS）是可靠帧，TURN/TCP/TLS
+    /// 业务队列满时必须背压而不是丢弃，否则 SCTP 会把它当拥塞而塌窗。
+    #[test]
+    fn property_reliable_dtls_application_data() {
+        let mut app = vec![0u8; 32];
+        app[0] = 0x17; // DTLS application_data
+        app[1] = 0xFE;
+        app[2] = 0xFD;
+        assert!(is_reliable_dtls_record(&app));
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&0x4000u16.to_be_bytes());
+        framed.extend_from_slice(&(app.len() as u16).to_be_bytes());
+        framed.extend_from_slice(&app);
+        assert!(is_reliable_dtls_record(&framed), "ChannelData 包裹的应用数据");
+
+        let mut handshake = vec![0u8; 16];
+        handshake[0] = 22;
+        handshake[1] = 0xFE;
+        assert!(!is_reliable_dtls_record(&handshake), "握手帧走控制/可丢策略");
+        assert!(!is_reliable_dtls_record(b"hello world"), "UDP 代理载荷不可靠");
+    }
+
+    /// 回归：Allocate 完成前暂存的出站包必须按**到达顺序**补发。
+    ///
+    /// 旧实现用 `push_front` 逐包暂存，而补发从队首遍历，整批包被反序；
+    /// Allocate 前的握手包倒序重放会触发不必要的重传/握手失败。
+    #[test]
+    fn property_deferred_replays_in_arrival_order() {
+        let mut deferred = VecDeque::new();
+        for index in 0..8u8 {
+            defer_until_allocated(
+                &mut deferred,
+                TurnPacket {
+                    peer_addr: "127.0.0.1:9".parse().expect("addr"),
+                    data: vec![index],
+                },
+            );
+        }
+        let replay: Vec<u8> = std::mem::take(&mut deferred)
+            .into_iter()
+            .map(|packet| packet.data[0])
+            .collect();
+        assert_eq!(
+            replay,
+            (0..8).collect::<Vec<_>>(),
+            "补发顺序必须与到达顺序一致"
+        );
+    }
+
+    /// 属性测试：ChannelData 包裹的 STUN/DTLS 控制报文必须被识别为控制包，
+    /// 这样中继回来的 consent 才能插到业务帧之前；ChannelData 包裹的应用
+    /// 数据仍是业务帧。
+    #[test]
+    fn property_channel_data_control_detection() {
+        fn channel_data(channel: u16, payload: &[u8]) -> Vec<u8> {
+            let mut frame = Vec::with_capacity(4 + payload.len());
+            frame.extend_from_slice(&channel.to_be_bytes());
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+            frame.extend_from_slice(payload);
+            frame
+        }
+        let mut stun = vec![0u8; 32];
+        stun[4..8].copy_from_slice(&[0x21, 0x12, 0xA4, 0x42]);
+        for channel in [0x4000u16, 0x4123, 0x7FFF] {
+            assert!(is_turn_control_payload(&channel_data(channel, &stun)));
+            let mut handshake = vec![0u8; 16];
+            handshake[0] = 22;
+            handshake[1] = 0xFE;
+            assert!(is_turn_control_payload(&channel_data(channel, &handshake)));
+            // 应用数据（DTLS 0x17）仍属业务帧。
+            let mut app = vec![0u8; 16];
+            app[0] = 23;
+            app[1] = 0xFE;
+            assert!(!is_turn_control_payload(&channel_data(channel, &app)));
+            // 纯业务载荷。
+            assert!(!is_turn_control_payload(&channel_data(
+                channel,
+                b"bulk-payload-bulk-payload"
+            )));
+        }
+    }
+
+    /// 属性测试：分帧写入任务必须把控制帧排在业务帧之前写出。
+    #[tokio::test]
+    async fn property_stream_writer_prioritizes_control() {
+        use std::sync::{Arc, Mutex};
+
+        let (control_tx, control_rx) = mpsc::channel(64);
+        let (bulk_tx, bulk_rx) = mpsc::channel(64);
+        let sink = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let sink_writer = sink.clone();
+        // 用一层记录写内容的 writer 捕获实际写出顺序（同步锁，poll_write
+        // 内部不 await，不会跨 await 持有）。
+        struct Recorder(Arc<Mutex<Vec<u8>>>);
+        impl tokio::io::AsyncWrite for Recorder {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        // 先塞满业务队列，再塞控制帧，最后才启动写任务：启动瞬间两个队列
+        // 都就绪，`biased` 必须优先轮询控制队列，因此控制帧先写出。
+        for index in 0..32u8 {
+            bulk_tx.send(vec![0xB0 | index]).await.unwrap();
+        }
+        control_tx.send(b"CONTROL".to_vec()).await.unwrap();
+        let task = tokio::spawn(stream_writer_task(
+            Recorder(sink_writer),
+            control_rx,
+            bulk_rx,
+        ));
+        // 等写出完成。
+        for _ in 0..200 {
+            if sink.lock().unwrap().len() >= 1 + 32 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let bytes = sink.lock().unwrap().clone();
+        assert!(
+            bytes.starts_with(b"CONTROL"),
+            "控制帧必须先写出: {:?}",
+            &bytes[..bytes.len().min(12)]
+        );
+        drop(control_tx);
+        drop(bulk_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+    }
+
+    #[test]
+    fn custom_ca_falls_back_to_signal_ca_and_deduplicates() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        assert_eq!(
+            collect_custom_ca_paths(None, Some("certs/dev-ca.crt")),
+            vec!["certs/dev-ca.crt"]
+        );
+        let turn_list = format!("a.crt{sep}b.crt");
+        let signal_list = format!("b.crt{sep}c.crt");
+        assert_eq!(
+            collect_custom_ca_paths(Some(&turn_list), Some(&signal_list)),
+            vec!["a.crt", "b.crt", "c.crt"]
+        );
+        assert!(collect_custom_ca_paths(Some("  "), None).is_empty());
     }
 }

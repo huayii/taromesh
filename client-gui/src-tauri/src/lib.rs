@@ -74,8 +74,16 @@ fn app_config() -> Result<String, String> {
         "loglevel": config.gui.loglevel,
         "page_size": config.gui.page_size,
         "signal": config.service.signal,
-        // 自动更新入口（默认官方 taromesh-web；测试环境可改成任意地址）。
-        "auto_update_url": config.service.auto_update_url,
+        // 自动更新入口（环境变量 > 配置 > 官方默认；测试环境可改成任意地址）。
+        "auto_update_url": appconfig::resolve_update_base_url(
+            std::env::var("TAROMESH_AUTO_UPDATE").ok().as_deref(),
+            &config.service.auto_update_url,
+        ),
+        // 官方网站地址（左上角/关于页图标与下载客户端链接跳转用）。
+        "website_url": appconfig::resolve_website_url(
+            std::env::var("TAROMESH_WEBSITE_URL").ok().as_deref(),
+            &config.service.website_url,
+        ),
         // 空 = 三级 SaaS；非空 = 二级私有化/独立部署（不显示会员/VIP 标识）。
         "control_server_url": config.service.control_server_url,
         "user_token": config.service.user_token,
@@ -127,6 +135,7 @@ fn app_config() -> Result<String, String> {
         },
         "publish": {
             "enabled": config.publish.enabled,
+            "show_advanced_protocols": config.publish.show_advanced_protocols,
         },
         "rdp": {
             "enabled": config.rdp.enabled,
@@ -524,6 +533,14 @@ async fn service_status() -> Result<String, String> {
     let installer = installer_path();
     let mut command = std::process::Command::new(&installer);
     command.arg("status").arg(service_dir_path());
+    // 服务名按配置路径派生：安装程序布局下配置不在服务目录的上一级，
+    // 不显式传 --config 会去查错误的实例名。
+    if let Some(path) = config_path() {
+        command.arg("--config").arg(path);
+    }
+    // 状态查询以普通用户运行；把日志目录指向可写的数据目录（安装布局下
+    // 程序目录在 Program Files）。
+    command.arg("--data-dir").arg(runtime_dir());
     // GUI 是窗口进程、没有控制台，直接 spawn 控制台 exe 会**每次弹出一个
     #[cfg(windows)]
     {
@@ -776,6 +793,13 @@ async fn install_service(force: Option<bool>) -> Result<String, String> {
         extra.push("--config".to_owned());
         extra.push(path.to_string_lossy().into_owned());
     }
+    // 运行数据目录：绿色包里就是 service/，安装程序布局下是配置旁边的
+    // ProgramData 目录。显式传过去，守护进程才不会往 Program Files 写库。
+    #[cfg(not(target_os = "macos"))]
+    {
+        extra.push("--data-dir".to_owned());
+        extra.push(runtime_dir().to_string_lossy().into_owned());
+    }
     // macOS：服务以 root 运行（组网要建 utun），但 HOME 必须是登录用户，
     #[cfg(target_os = "macos")]
     if let Ok(home) = std::env::var("HOME") {
@@ -965,6 +989,311 @@ async fn close_window(app: tauri::AppHandle, label: String) -> Result<(), String
     Ok(())
 }
 
+/// Windows 任务栏/窗口图标：同时设置 ICON_BIG 与 ICON_SMALL，并在从休眠
+/// 唤醒（WM_POWERBROADCAST）或 Explorer 重建任务栏（TaskbarCreated）后重设。
+///
+/// Tauri/tao 的 `window.set_icon` 在 Windows 上只发 ICON_SMALL（标题栏小图标），
+/// 任务栏按钮依赖 ICON_BIG；休眠唤醒后 Explorer 重新读取窗口大图标会回落成
+/// Windows 默认图标（实测复现）。这里直接构造 HICON 并两种尺寸都设置，同时
+/// 子类化窗口过程监听恢复/任务栏重建消息后重放。
+#[cfg(windows)]
+mod win_icon {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use tauri::image::Image;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject, HGDIOBJ};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, CreateIconIndirect, DefWindowProcW, KillTimer, RegisterWindowMessageW,
+        SendMessageW, SetClassLongPtrW, SetTimer, SetWindowLongPtrW, GCLP_HICON, GCLP_HICONSM,
+        GWLP_WNDPROC, HICON, ICONINFO, ICON_BIG, ICON_SMALL, PBT_APMRESUMEAUTOMATIC,
+        PBT_APMRESUMECRITICAL, PBT_APMRESUMESUSPEND, WM_DPICHANGED, WM_GETICON, WM_NCDESTROY,
+        WM_POWERBROADCAST, WM_SETICON, WM_TIMER, WNDPROC,
+    };
+
+    struct IconPixels {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    }
+
+    /// 当前使用的图标句柄（品牌 logo 变化 / 唤醒重建时更新）。
+    static CURRENT_ICON: Mutex<Option<isize>> = Mutex::new(None);
+    /// 原始 RGBA：唤醒后可重新构造新 HICON（避免旧句柄在 Shell 重启后失效）。
+    static ICON_PIXELS: Mutex<Option<IconPixels>> = Mutex::new(None);
+    /// 已子类化的窗口：hwnd -> 原窗口过程。
+    static SUBCLASSED: Mutex<Option<HashMap<isize, isize>>> = Mutex::new(None);
+    /// `RegisterWindowMessageW("TaskbarCreated")` 的消息号。
+    static TASKBAR_CREATED: Mutex<Option<u32>> = Mutex::new(None);
+
+    const TIMER_WATCHDOG: usize = 0x50;
+    const TIMER_REAPPLY_SOON: usize = 0x51;
+    const TIMER_REAPPLY_LATE: usize = 0x52;
+    const WATCHDOG_MS: u32 = 3000;
+    const REAPPLY_SOON_MS: u32 = 800;
+    const REAPPLY_LATE_MS: u32 = 4000;
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 1bpp 掩码每行字节数：按 WORD（16 像素 = 2 字节）对齐。
+    fn mask_row_bytes(width: u32) -> usize {
+        ((width as usize + 15) / 16) * 2
+    }
+
+    /// RGBA → 32bpp HICON：用 CreateIconIndirect + 标准 1bpp 全 0 AND 掩码，
+    /// 避免 CreateIcon 对掩码长度/行对齐的隐式要求（旧实现把逐像素 alpha
+    /// 当 1bpp 掩码传入，单尺寸图标在 Shell 重建/缩放时容易回落默认图标）。
+    unsafe fn create_hicon(width: u32, height: u32, rgba: &[u8]) -> Result<HICON, String> {
+        if width == 0 || height == 0 {
+            return Err("图标尺寸为 0".to_owned());
+        }
+        let pixels = (width as usize) * (height as usize);
+        if rgba.len() < pixels * 4 {
+            return Err("图标 RGBA 数据长度不足".to_owned());
+        }
+        let mut bgra = Vec::with_capacity(pixels * 4);
+        for chunk in rgba.chunks_exact(4) {
+            let [r, g, b, a] = [chunk[0], chunk[1], chunk[2], chunk[3]];
+            bgra.extend_from_slice(&[b, g, r, a]);
+        }
+        let hbm_color = CreateBitmap(
+            width as i32,
+            height as i32,
+            1,
+            32,
+            bgra.as_ptr().cast::<std::ffi::c_void>(),
+        );
+        if hbm_color.is_null() {
+            return Err("创建图标颜色位图失败".to_owned());
+        }
+        // 32bpp 图标由 alpha 通道控制透明；AND 掩码保持全 0 即可，按 1bpp
+        // 行对齐到 WORD（16 像素 = 2 字节）分配。
+        let row_bytes = mask_row_bytes(width);
+        let mask = vec![0u8; row_bytes.saturating_mul(height as usize)];
+        let hbm_mask = CreateBitmap(
+            width as i32,
+            height as i32,
+            1,
+            1,
+            mask.as_ptr().cast::<std::ffi::c_void>(),
+        );
+        if hbm_mask.is_null() {
+            DeleteObject(hbm_color as HGDIOBJ);
+            return Err("创建图标掩码位图失败".to_owned());
+        }
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hicon = CreateIconIndirect(&info);
+        DeleteObject(hbm_color as HGDIOBJ);
+        DeleteObject(hbm_mask as HGDIOBJ);
+        if hicon.is_null() {
+            return Err("创建 Windows 图标句柄失败".to_owned());
+        }
+        Ok(hicon)
+    }
+
+    unsafe fn set_window_icons(hwnd: HWND, hicon: HICON) {
+        // ICON_SMALL 给标题栏；ICON_BIG 给任务栏与 Alt-Tab。
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, hicon as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, hicon as isize);
+        // 同时写窗口类图标：Explorer/任务栏重建时若回退到类图标仍是品牌图标。
+        SetClassLongPtrW(hwnd, GCLP_HICON, hicon as isize);
+        SetClassLongPtrW(hwnd, GCLP_HICONSM, hicon as isize);
+    }
+
+    /// 重设当前窗口图标；`recreate=true` 时从保存的 RGBA 重建新 HICON，
+    /// 避免休眠/Shell 重启后继续引用可能失效的旧句柄。
+    unsafe fn reapply(hwnd: HWND, recreate: bool) {
+        if recreate {
+            let pixels = ICON_PIXELS.lock().ok().and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(|image| (image.width, image.height, image.rgba.clone()))
+            });
+            if let Some((width, height, rgba)) = pixels {
+                if let Ok(hicon) = create_hicon(width, height, &rgba) {
+                    if let Ok(mut guard) = CURRENT_ICON.lock() {
+                        *guard = Some(hicon as isize);
+                    }
+                    set_window_icons(hwnd, hicon);
+                    return;
+                }
+            }
+        }
+        let hicon = CURRENT_ICON
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .unwrap_or(0);
+        if hicon != 0 {
+            set_window_icons(hwnd, hicon as HICON);
+        }
+    }
+
+    /// 唤醒后 Explorer 可能晚于电源消息完成任务栏重建：除了立即重设，
+    /// 再安排两次延迟重放兜底。
+    unsafe fn schedule_reapply(hwnd: HWND) {
+        SetTimer(hwnd, TIMER_REAPPLY_SOON, REAPPLY_SOON_MS, None);
+        SetTimer(hwnd, TIMER_REAPPLY_LATE, REAPPLY_LATE_MS, None);
+    }
+
+    unsafe extern "system" fn subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let key = hwnd as isize;
+        // 先取状态再释放锁：SendMessageW 会同步重入本过程，持锁发送会死锁。
+        let (old_proc, taskbar_msg) = {
+            let old = SUBCLASSED
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().and_then(|map| map.get(&key).copied()))
+                .unwrap_or(0);
+            let taskbar_msg = TASKBAR_CREATED
+                .lock()
+                .ok()
+                .and_then(|guard| *guard)
+                .unwrap_or(0);
+            (old, taskbar_msg)
+        };
+        let resumed = msg == WM_POWERBROADCAST
+            && matches!(
+                wparam as u32,
+                PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
+            );
+        let taskbar_restarted = taskbar_msg != 0 && msg == taskbar_msg;
+        if resumed || taskbar_restarted {
+            reapply(hwnd, true);
+            schedule_reapply(hwnd);
+        } else if msg == WM_DPICHANGED {
+            reapply(hwnd, false);
+            schedule_reapply(hwnd);
+        } else if msg == WM_TIMER {
+            let id = wparam as usize;
+            if id == TIMER_REAPPLY_SOON || id == TIMER_REAPPLY_LATE {
+                KillTimer(hwnd, id);
+                reapply(hwnd, false);
+            } else if id == TIMER_WATCHDOG {
+                // 兜底巡检：未收到电源广播（新式待机等）但窗口图标被清零时也能恢复。
+                let current = CURRENT_ICON
+                    .lock()
+                    .ok()
+                    .and_then(|guard| *guard)
+                    .unwrap_or(0);
+                if current != 0 {
+                    let small = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as WPARAM, 0) as isize;
+                    let big = SendMessageW(hwnd, WM_GETICON, ICON_BIG as WPARAM, 0) as isize;
+                    if small != current || big != current {
+                        set_window_icons(hwnd, current as HICON);
+                    }
+                }
+            }
+        }
+        let result = if old_proc != 0 {
+            let old: WNDPROC = std::mem::transmute(old_proc);
+            CallWindowProcW(old, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        };
+        if msg == WM_NCDESTROY {
+            if let Ok(mut guard) = SUBCLASSED.lock() {
+                if let Some(map) = guard.as_mut() {
+                    map.remove(&key);
+                }
+            }
+        }
+        result
+    }
+
+    pub fn apply(hwnd: isize, icon: &Image<'_>) -> Result<(), String> {
+        let width = icon.width();
+        let height = icon.height();
+        let rgba = icon.rgba();
+        unsafe {
+            let hicon = create_hicon(width, height, rgba)?;
+            if let Ok(mut guard) = ICON_PIXELS.lock() {
+                *guard = Some(IconPixels {
+                    width,
+                    height,
+                    rgba: rgba.to_vec(),
+                });
+            }
+            if let Ok(mut guard) = CURRENT_ICON.lock() {
+                *guard = Some(hicon as isize);
+            }
+            if let Ok(mut guard) = TASKBAR_CREATED.lock() {
+                if guard.is_none() {
+                    let msg = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+                    *guard = Some(msg);
+                }
+            }
+            if let Ok(mut guard) = SUBCLASSED.lock() {
+                let map = guard.get_or_insert_with(HashMap::new);
+                if !map.contains_key(&hwnd) {
+                    let previous = SetWindowLongPtrW(
+                        hwnd as HWND,
+                        GWLP_WNDPROC,
+                        subclass_proc as *const () as usize as isize,
+                    );
+                    map.insert(hwnd, previous);
+                }
+            }
+            set_window_icons(hwnd as HWND, hicon);
+            SetTimer(hwnd as HWND, TIMER_WATCHDOG, WATCHDOG_MS, None);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo};
+
+        /// 属性化：任意宽度下 1bpp 掩码行都按 WORD 对齐且覆盖全部像素。
+        #[test]
+        fn mask_rows_are_word_aligned_and_cover_width() {
+            for width in 1..=513u32 {
+                let bytes = mask_row_bytes(width);
+                assert_eq!(bytes % 2, 0, "width={width} 未按 WORD 对齐");
+                assert!(
+                    bytes * 8 >= width as usize,
+                    "width={width} 掩码位数不足"
+                );
+                assert!(
+                    bytes * 8 < width as usize + 16,
+                    "width={width} 掩码行过多浪费"
+                );
+            }
+        }
+
+        /// 回归：必须构造出可用的 HICON（GetIconInfo 成功且颜色/掩码位图齐全）。
+        #[test]
+        fn create_hicon_produces_valid_icon() {
+            unsafe {
+                let rgba = vec![255u8; 32 * 32 * 4];
+                let hicon = create_hicon(32, 32, &rgba).expect("应能创建 HICON");
+                let mut info: ICONINFO = std::mem::zeroed();
+                assert_ne!(GetIconInfo(hicon, &mut info), 0, "GetIconInfo 失败");
+                assert!(!info.hbmMask.is_null());
+                assert!(!info.hbmColor.is_null());
+                DeleteObject(info.hbmMask as HGDIOBJ);
+                DeleteObject(info.hbmColor as HGDIOBJ);
+                DestroyIcon(hicon);
+            }
+        }
+    }
+}
+
 /// 把品牌 logo（PNG base64）应用到所有窗口图标（标题栏 / 任务栏）。
 #[tauri::command]
 fn apply_branding_logo(app: tauri::AppHandle, data: String) -> Result<(), String> {
@@ -983,6 +1312,15 @@ fn apply_branding_logo(app: tauri::AppHandle, data: String) -> Result<(), String
     };
     let mut applied = 0usize;
     for window in app.webview_windows().values() {
+        #[cfg(windows)]
+        {
+            if let Ok(hwnd) = window.hwnd() {
+                if win_icon::apply(hwnd.0 as isize, &icon).is_ok() {
+                    applied += 1;
+                }
+                continue;
+            }
+        }
         if window.set_icon(icon.clone()).is_ok() {
             applied += 1;
         }
@@ -1120,7 +1458,14 @@ fn spawn_tray() {
         .stderr(std::process::Stdio::null())
         .spawn()
     {
-        Ok(child) => tracing::info!(pid = child.id(), "已启动托盘"),
+        Ok(mut child) => {
+            tracing::info!(pid = child.id(), "已启动托盘");
+            // 必须回收：托盘退出（用户点「退出」，或已有实例而立即返回）后
+            // 否则会变成挂在 GUI 名下的 `<defunct>` 僵尸，残留进程表。
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
         Err(error) => tracing::warn!(%error, "启动托盘失败"),
     }
 }
@@ -1959,7 +2304,11 @@ fn start_ne_runtime() -> Result<(), String> {
     ne_bridge::start_tunnel(&config, 20_000)
 }
 
-/// NE 模式下的运行目录（SQLite / rdp-shared）；非 NE 沿用服务目录。
+/// 运行数据目录（SQLite / rdp-shared / 日志）。
+///
+/// 绿色包：配置在 GUI 目录，运行目录就是 `service/`（历史布局）。
+/// 安装程序：程序文件在只读目录，配置在 ProgramData（Windows）/ `/etc`
+/// （Linux），运行数据留在配置旁边；服务安装时显式传给安装器。
 fn runtime_dir() -> PathBuf {
     #[cfg(target_os = "macos")]
     if ne_mode() {
@@ -1967,6 +2316,24 @@ fn runtime_dir() -> PathBuf {
             let data = group.join("data");
             let _ = std::fs::create_dir_all(&data);
             return data;
+        }
+    }
+    let green_root = gui_dir();
+    // 绿色包：config.ini 就在 GUI 目录，运行数据沿用 service/。
+    if let Some(config) = config_path() {
+        if config.parent() == Some(green_root.as_path()) {
+            return service_dir_path();
+        }
+    }
+    // 安装程序布局：数据目录由安装清单指定（Linux: /var/lib/taromesh）。
+    if let Some(dir) = appconfig::system_data_dir() {
+        return dir;
+    }
+    if let Some(config) = config_path() {
+        if let Some(dir) = config.parent() {
+            if dir != green_root.as_path() {
+                return dir.to_path_buf();
+            }
         }
     }
     service_dir_path()

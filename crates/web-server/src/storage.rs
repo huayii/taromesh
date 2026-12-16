@@ -1,15 +1,13 @@
-//! Web Server 的 SQLite 持久化：节点信息、用户策略、Signal 节点登记与用户/绑定。
+//! Web Server 的持久化（SQLite / PostgreSQL，由连接串决定）：节点信息、用户策略、
+//! Signal 节点登记与用户/绑定。
 
-use std::{
-    collections::{HashMap, HashSet},
-    env, fs,
-    path::Path,
-    time::Duration,
-};
+use std::{collections::{HashMap, HashSet}, env, fs, path::Path};
 
 use anyhow::Result;
 use common::{format_ipv4, UserPolicy};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::any::{AnyConnectOptions, AnyPoolOptions};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{AnyPool, ConnectOptions};
 use subtle::ConstantTimeEq;
 
 use crate::virtual_ip;
@@ -224,39 +222,79 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 
 pub use shared_control::models::{PeerBinding, PeerServiceRecord};
 
-/// SQLite 连接池封装。公开方法一律返回 `anyhow::Result`。
+/// 数据库连接池封装（SQLite / PostgreSQL 由 URL 决定）。公开方法一律返回 `anyhow::Result`。
+///
+/// ponytail: 用 `sqlx::Any` 而不是为两个后端各写一套仓储/特征对象——代价是只能
+/// 用两者的公共子集（`$N` 占位符、整数存布尔、NULL 靠哨兵）。要接第三种后端
+/// （MySQL）或用到后端专有类型时，再把这层换成按 backend 分派的实现。
 #[derive(Debug, Clone)]
 pub struct Database {
-    pool: SqlitePool,
+    pool: AnyPool,
+    /// 后端是否为 PostgreSQL（SQLite 需要单连接与专有迁移）。
+    postgres: bool,
 }
 
 impl Database {
     /// 只读访问底层连接池（仅测试用）。
     #[cfg(test)]
-    pub fn pool(&self) -> &SqlitePool {
+    pub fn pool(&self) -> &AnyPool {
         &self.pool
     }
+
+    /// 是否为 PostgreSQL 后端。
+    pub fn is_postgres(&self) -> bool {
+        self.postgres
+    }
+}
+
+/// 迁移 DDL 的「列已存在」判定：SQLite 报 `duplicate column`，Postgres 报 `already exists`。
+fn is_duplicate_column(message: &str) -> bool {
+    message.contains("duplicate column") || message.contains("already exists")
+}
+
+/// 是否为 PostgreSQL 连接串（`postgres://` / `postgresql://`）。
+fn is_postgres_url(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("postgres://") || lower.starts_with("postgresql://")
 }
 
 impl Database {
     /// 打开（必要时创建）数据库并建表。
+    ///
+    /// `db_path` 既可以是 SQLite 文件路径（也支持 `:memory:`），
+    /// 也可以是 `postgres://user:pass@host/db` 形式的连接串。
     pub async fn init(db_path: &str) -> Result<Self> {
-        if db_path != ":memory:" {
-            if let Some(parent) = Path::new(db_path).parent() {
+        // Any 后端必须先注册驱动，否则首次连接会 panic。
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(sqlx::any::install_default_drivers);
+
+        let target = db_path.trim();
+        let postgres = is_postgres_url(target);
+        let url = if postgres {
+            target.to_owned()
+        } else if target == ":memory:" {
+            "sqlite::memory:".to_owned()
+        } else {
+            if let Some(parent) = Path::new(target).parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
                 }
             }
+            // 借 SQLite 的选项构造器拼出 URL（会正确转义 Windows 路径里的 \ 与空格）。
+            SqliteConnectOptions::new()
+                .filename(target)
+                .create_if_missing(true)
+                .to_url_lossy()
+                .to_string()
+        };
+        let options: AnyConnectOptions = url.parse()?;
+        let mut pool_options = AnyPoolOptions::new();
+        if !postgres {
+            // 单连接避免 SQLite 并发写锁把本进程自己卡死。
+            pool_options = pool_options.max_connections(1);
         }
-        let options = SqliteConnectOptions::new()
-            .filename(db_path)
-            .create_if_missing(true)
-            .busy_timeout(Duration::from_secs(5));
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1) // 单连接避免 SQLite 并发写锁把本进程自己卡死。
-            .connect_with(options)
-            .await?;
-        let database = Self { pool };
+        let pool = pool_options.connect_with(options).await?;
+        let database = Self { pool, postgres };
         database.create_tables().await?;
         Ok(database)
     }
@@ -265,14 +303,26 @@ impl Database {
     pub async fn from_env() -> Result<Self> {
         let path = db_path_from_env();
         let database = Self::init(&path).await?;
-        tracing::info!(db_path = %path, "SQLite 数据库已就绪");
+        // Postgres 连接串里带口令，别原样打日志。
+        if database.is_postgres() {
+            tracing::info!(backend = "postgresql", "数据库已就绪");
+        } else {
+            tracing::info!(backend = "sqlite", db_url = %path, "数据库已就绪");
+        }
         Ok(database)
     }
 
     /// 建表。拆库后不再需要与 `signal` 侧对齐 DDL——两边各管各的文件，
     async fn create_tables(&self) -> Result<()> {
+        // Postgres 没有 AUTOINCREMENT：自增主键要换成 BIGSERIAL。
+        let postgres = self.is_postgres();
         for statement in shared_control::models::SCHEMA_SQL.iter().copied() {
-            sqlx::query(statement).execute(&self.pool).await?;
+            let sql = if postgres {
+                statement.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
+            } else {
+                statement.to_owned()
+            };
+            sqlx::query(&sql).execute(&self.pool).await?;
         }
         // last_seen），管理属性（role/user_type/policy/services）是后加的。
         for column in [
@@ -283,7 +333,7 @@ impl Database {
         ] {
             if let Err(error) = sqlx::query(column).execute(&self.pool).await {
                 let message = error.to_string();
-                if !message.contains("duplicate column") {
+                if !is_duplicate_column(&message) {
                     return Err(error.into());
                 }
             }
@@ -295,7 +345,7 @@ impl Database {
                 .await
         {
             let message = error.to_string();
-            if !message.contains("duplicate column") {
+            if !is_duplicate_column(&message) {
                 return Err(error.into());
             }
         }
@@ -308,7 +358,7 @@ impl Database {
         ] {
             if let Err(error) = sqlx::query(column).execute(&self.pool).await {
                 let message = error.to_string();
-                if !message.contains("duplicate column") {
+                if !is_duplicate_column(&message) {
                     return Err(error.into());
                 }
             }
@@ -321,7 +371,7 @@ impl Database {
                 .await
         {
             let message = error.to_string();
-            if !message.contains("duplicate column") {
+            if !is_duplicate_column(&message) {
                 return Err(error.into());
             }
         }
@@ -330,6 +380,11 @@ impl Database {
 
     /// 新结构只保留 `id` / `peer_id` / `name` / `created_at`——本地服务
     async fn migrate_peer_services(&self) -> Result<()> {
+        // SQLite 专有迁移（sqlite_master / pragma_table_info / IFNULL）；
+        // Postgres 由 SCHEMA_SQL 直接建成新结构，无需迁移。
+        if self.is_postgres() {
+            return Ok(());
+        }
         let has_table = sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='peer_services'",
         )
@@ -395,7 +450,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO peers_meta (peer_id, remote_ip, is_online, last_seen)
-            VALUES (?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4)
             ON CONFLICT(peer_id) DO UPDATE SET
                 remote_ip = excluded.remote_ip,
                 is_online = excluded.is_online,
@@ -404,7 +459,7 @@ impl Database {
         )
         .bind(peer_id)
         .bind(remote_ip)
-        .bind(is_online)
+        .bind(i64::from(is_online))
         .bind(last_seen)
         .execute(&self.pool)
         .await?;
@@ -421,7 +476,7 @@ impl Database {
 
     /// 删除一个 Peer 的在线快照与管理属性（身份漂移清理用）。
     pub async fn delete_peer(&self, peer_id: &str) -> Result<bool> {
-        let affected = sqlx::query("DELETE FROM peers_meta WHERE peer_id = ?")
+        let affected = sqlx::query("DELETE FROM peers_meta WHERE peer_id = $1")
             .bind(peer_id)
             .execute(&self.pool)
             .await?
@@ -459,7 +514,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO peers_meta (peer_id, role, user_type, policy, services)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5)
             ON CONFLICT(peer_id) DO UPDATE SET
                 role = excluded.role,
                 user_type = excluded.user_type,
@@ -487,7 +542,7 @@ impl Database {
             r#"
             INSERT INTO policies
                 (user_type, max_connections, max_publish_ports, rate_limit_kbps, relays, stuns, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT(user_type) DO UPDATE SET
                 max_connections = excluded.max_connections,
                 max_publish_ports = excluded.max_publish_ports,
@@ -510,9 +565,12 @@ impl Database {
     }
 
     pub async fn load_policy(&self, user_type: &str) -> Result<Option<UserPolicy>> {
+        // Any 驱动解不出 NULL（见 PolicyRow 注释），用 COALESCE 换成哨兵/默认值。
         let row = sqlx::query_as::<_, PolicyRow>(
-            "SELECT max_connections, max_publish_ports, rate_limit_kbps, relays, stuns \
-             FROM policies WHERE user_type = ?",
+            "SELECT max_connections, max_publish_ports, \
+                    COALESCE(rate_limit_kbps, -1) AS rate_limit_kbps, \
+                    relays, COALESCE(stuns, '[]') AS stuns \
+             FROM policies WHERE user_type = $1",
         )
         .bind(user_type)
         .fetch_optional(&self.pool)
@@ -524,7 +582,7 @@ impl Database {
 
     pub async fn get_setting(&self, key: &str) -> Result<Option<String>> {
         Ok(
-            sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = ?")
+            sqlx::query_scalar::<_, String>("SELECT value FROM settings WHERE key = $1")
                 .bind(key)
                 .fetch_optional(&self.pool)
                 .await?,
@@ -535,7 +593,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO settings (key, value, updated_at)
-            VALUES (?, ?, ?)
+            VALUES ($1, $2, $3)
             ON CONFLICT(key) DO UPDATE SET
                 value = excluded.value,
                 updated_at = excluded.updated_at
@@ -562,7 +620,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO billing_orders (id, account, plan, amount, status, created_at)
-            VALUES (?, ?, ?, ?, 'pending', ?)
+            VALUES ($1, $2, $3, $4, 'pending', $5)
             "#,
         )
         .bind(id)
@@ -584,7 +642,7 @@ impl Database {
         Ok(
             sqlx::query_as::<_, (String, String, i64, String, String, i64)>(
                 "SELECT account, plan, amount, status, provider_trade_no, paid_at \
-             FROM billing_orders WHERE id = ?",
+             FROM billing_orders WHERE id = $1",
             )
             .bind(id)
             .fetch_optional(&self.pool)
@@ -600,8 +658,8 @@ impl Database {
         now: i64,
     ) -> Result<bool> {
         let affected = sqlx::query(
-            "UPDATE billing_orders SET status = 'paid', provider_trade_no = ?, paid_at = ? \
-             WHERE id = ? AND status <> 'paid'",
+            "UPDATE billing_orders SET status = 'paid', provider_trade_no = $1, paid_at = $2 \
+             WHERE id = $3 AND status <> 'paid'",
         )
         .bind(trade_no)
         .bind(now)
@@ -620,7 +678,7 @@ impl Database {
         duration_secs: i64,
     ) -> Result<Option<i64>> {
         let current =
-            sqlx::query_scalar::<_, i64>("SELECT vip_expires_at FROM users WHERE account = ?")
+            sqlx::query_scalar::<_, i64>("SELECT vip_expires_at FROM users WHERE account = $1")
                 .bind(account)
                 .fetch_optional(&self.pool)
                 .await?;
@@ -628,7 +686,7 @@ impl Database {
             return Ok(None);
         };
         let expires = current.max(now) + duration_secs;
-        sqlx::query("UPDATE users SET role = ?, vip_expires_at = ? WHERE account = ?")
+        sqlx::query("UPDATE users SET role = $1, vip_expires_at = $2 WHERE account = $3")
             .bind(ROLE_VIP)
             .bind(expires)
             .bind(account)
@@ -650,7 +708,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO signal_nodes (id, address, status, last_sync_at)
-            VALUES (?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4)
             ON CONFLICT(id) DO UPDATE SET
                 address = excluded.address,
                 status = excluded.status,
@@ -669,7 +727,8 @@ impl Database {
     /// 启动播种：白名单里配置过、库里还没有记录的节点先落一行
     pub async fn seed_signal_node(&self, id: &str, address: &str) -> Result<()> {
         sqlx::query(
-            "INSERT OR IGNORE INTO signal_nodes (id, address, status, last_sync_at) VALUES (?, ?, 'Offline', 0)",
+            "INSERT INTO signal_nodes (id, address, status, last_sync_at) \
+             VALUES ($1, $2, 'Offline', 0) ON CONFLICT(id) DO NOTHING",
         )
         .bind(id)
         .bind(address)
@@ -688,7 +747,7 @@ impl Database {
 
     /// 删除一个已登记节点（GUI 删除用）；无记录时返回 false。
     pub async fn delete_signal_node(&self, id: &str) -> Result<bool> {
-        let affected = sqlx::query("DELETE FROM signal_nodes WHERE id = ?")
+        let affected = sqlx::query("DELETE FROM signal_nodes WHERE id = $1")
             .bind(id)
             .execute(&self.pool)
             .await?
@@ -704,11 +763,13 @@ impl Database {
         a: &shared_control::models::NewUpdateArtifact,
         created_at: i64,
     ) -> Result<i64> {
-        let result = sqlx::query(
+        // 两个后端都不回填 last_insert_rowid，用 RETURNING 取回自增 id。
+        let id = sqlx::query_scalar::<_, i64>(
             "INSERT INTO update_artifacts \
              (platform, arch, channel, version, version_code, url_type, file_name, url, \
               sha256, size, notes, min_version, published, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+             RETURNING id",
         )
         .bind(&a.platform)
         .bind(&a.arch)
@@ -724,9 +785,9 @@ impl Database {
         .bind(&a.min_version)
         .bind(i64::from(a.published))
         .bind(created_at)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(result.last_insert_rowid())
+        Ok(id)
     }
 
     /// 列出制品（可按 platform / channel 过滤），按版本从新到旧在内存里排序。
@@ -741,10 +802,15 @@ impl Database {
              FROM update_artifacts WHERE 1=1",
         );
         if platform.is_some() {
-            sql.push_str(" AND platform = ?");
+            sql.push_str(" AND platform = $1");
         }
         if channel.is_some() {
-            sql.push_str(" AND channel = ?");
+            // 两个过滤条件同时存在时必须各占一个占位符，否则 Postgres 会报参数个数不符。
+            sql.push_str(if platform.is_some() {
+                " AND channel = $2"
+            } else {
+                " AND channel = $1"
+            });
         }
         let mut query = sqlx::query_as::<_, shared_control::models::UpdateArtifactRow>(&sql);
         if let Some(platform) = platform {
@@ -766,7 +832,7 @@ impl Database {
             sqlx::query_as::<_, shared_control::models::UpdateArtifactRow>(
                 "SELECT id, platform, arch, channel, version, version_code, url_type, file_name, \
              url, sha256, size, notes, min_version, published, created_at \
-             FROM update_artifacts WHERE id = ?",
+             FROM update_artifacts WHERE id = $1",
             )
             .bind(id)
             .fetch_optional(&self.pool)
@@ -786,7 +852,7 @@ impl Database {
                 "SELECT id, platform, arch, channel, version, version_code, url_type, file_name, \
              url, sha256, size, notes, min_version, published, created_at \
              FROM update_artifacts \
-             WHERE platform = ? AND arch = ? AND channel = ? AND published = 1",
+             WHERE platform = $1 AND arch = $2 AND channel = $3 AND published = 1",
             )
             .bind(platform)
             .bind(arch)
@@ -808,7 +874,7 @@ impl Database {
                 "SELECT id, platform, arch, channel, version, version_code, url_type, file_name, \
              url, sha256, size, notes, min_version, published, created_at \
              FROM update_artifacts \
-             WHERE platform = ? AND arch = ? AND version = ? AND published = 1 LIMIT 1",
+             WHERE platform = $1 AND arch = $2 AND version = $3 AND published = 1 LIMIT 1",
             )
             .bind(platform)
             .bind(arch)
@@ -831,8 +897,8 @@ impl Database {
         size: i64,
     ) -> Result<bool> {
         let affected = sqlx::query(
-            "UPDATE update_artifacts SET notes = ?, min_version = ?, version_code = ?, \
-             url = ?, file_name = ?, sha256 = ?, size = ? WHERE id = ?",
+            "UPDATE update_artifacts SET notes = $1, min_version = $2, version_code = $3, \
+             url = $4, file_name = $5, sha256 = $6, size = $7 WHERE id = $8",
         )
         .bind(notes)
         .bind(min_version)
@@ -850,7 +916,7 @@ impl Database {
 
     /// 发布/取消发布。
     pub async fn set_update_artifact_published(&self, id: i64, published: bool) -> Result<bool> {
-        let affected = sqlx::query("UPDATE update_artifacts SET published = ? WHERE id = ?")
+        let affected = sqlx::query("UPDATE update_artifacts SET published = $1 WHERE id = $2")
             .bind(i64::from(published))
             .bind(id)
             .execute(&self.pool)
@@ -866,7 +932,7 @@ impl Database {
     ) -> Result<Option<shared_control::models::UpdateArtifactRow>> {
         let row = self.get_update_artifact(id).await?;
         if row.is_some() {
-            sqlx::query("DELETE FROM update_artifacts WHERE id = ?")
+            sqlx::query("DELETE FROM update_artifacts WHERE id = $1")
                 .bind(id)
                 .execute(&self.pool)
                 .await?;
@@ -891,7 +957,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO users (account, email, phone, role, vip_level, token, password_hash, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             "#,
         )
         .bind(account)
@@ -919,7 +985,7 @@ impl Database {
     pub async fn user_by_account(&self, account: &str) -> Result<Option<UserRow>> {
         Ok(sqlx::query_as::<_, UserRow>(
             "SELECT account, email, phone, role, vip_level, created_at, \
-             vip_expires_at, settings_updated_at FROM users WHERE account = ?",
+             vip_expires_at, settings_updated_at FROM users WHERE account = $1",
         )
         .bind(account)
         .fetch_optional(&self.pool)
@@ -929,7 +995,7 @@ impl Database {
     /// 按登录口令查用户（`POST /api/v1/auth/login` 用）。
     pub async fn password_hash_of(&self, account: &str) -> Result<Option<String>> {
         Ok(
-            sqlx::query_scalar::<_, String>("SELECT password_hash FROM users WHERE account = ?")
+            sqlx::query_scalar::<_, String>("SELECT password_hash FROM users WHERE account = $1")
                 .bind(account)
                 .fetch_optional(&self.pool)
                 .await?,
@@ -939,7 +1005,7 @@ impl Database {
     /// 取用户绑定 token（账号密码登录成功后返回给客户端）。
     pub async fn token_of(&self, account: &str) -> Result<Option<String>> {
         Ok(
-            sqlx::query_scalar::<_, String>("SELECT token FROM users WHERE account = ?")
+            sqlx::query_scalar::<_, String>("SELECT token FROM users WHERE account = $1")
                 .bind(account)
                 .fetch_optional(&self.pool)
                 .await?,
@@ -951,7 +1017,7 @@ impl Database {
         Ok(sqlx::query_as::<_, UserRow>(
             "SELECT account, email, phone, role, vip_level, created_at, \
              vip_expires_at, settings_updated_at FROM users \
-             WHERE lower(email) = lower(?) AND email <> '' LIMIT 1",
+             WHERE lower(email) = lower($1) AND email <> '' LIMIT 1",
         )
         .bind(email.trim())
         .fetch_optional(&self.pool)
@@ -960,7 +1026,7 @@ impl Database {
 
     /// 更新账号口令哈希（找回密码成功后调用）。
     pub async fn update_user_password(&self, account: &str, hash: &str) -> Result<bool> {
-        let result = sqlx::query("UPDATE users SET password_hash = ? WHERE account = ?")
+        let result = sqlx::query("UPDATE users SET password_hash = $1 WHERE account = $2")
             .bind(hash)
             .bind(account)
             .execute(&self.pool)
@@ -970,7 +1036,7 @@ impl Database {
 
     /// 给没有 token 的账号补发一个绑定 token。
     pub async fn update_user_token(&self, account: &str, token: &str) -> Result<bool> {
-        let result = sqlx::query("UPDATE users SET token = ? WHERE account = ?")
+        let result = sqlx::query("UPDATE users SET token = $1 WHERE account = $2")
             .bind(token)
             .bind(account)
             .execute(&self.pool)
@@ -980,7 +1046,7 @@ impl Database {
 
     /// 补设/修改找回邮箱（老账号注册时没有邮箱时用）。
     pub async fn update_user_email(&self, account: &str, email: &str) -> Result<bool> {
-        let result = sqlx::query("UPDATE users SET email = ? WHERE account = ?")
+        let result = sqlx::query("UPDATE users SET email = $1 WHERE account = $2")
             .bind(email.trim())
             .bind(account)
             .execute(&self.pool)
@@ -1002,7 +1068,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO password_resets (email, account, code_hash, expires_at, attempts, sent_at)
-            VALUES (?, ?, ?, ?, 0, ?)
+            VALUES ($1, $2, $3, $4, 0, $5)
             ON CONFLICT(email) DO UPDATE SET
                 account = excluded.account,
                 code_hash = excluded.code_hash,
@@ -1025,7 +1091,7 @@ impl Database {
     pub async fn password_reset(&self, email: &str) -> Result<Option<PasswordResetRecord>> {
         Ok(sqlx::query_as::<_, PasswordResetRecord>(
             "SELECT account, code_hash, expires_at, attempts, sent_at \
-             FROM password_resets WHERE lower(email) = lower(?)",
+             FROM password_resets WHERE lower(email) = lower($1)",
         )
         .bind(email.trim())
         .fetch_optional(&self.pool)
@@ -1034,7 +1100,7 @@ impl Database {
 
     /// 验证码校验失败时累加尝试次数。
     pub async fn bump_password_reset_attempts(&self, email: &str) -> Result<()> {
-        sqlx::query("UPDATE password_resets SET attempts = attempts + 1 WHERE email = ?")
+        sqlx::query("UPDATE password_resets SET attempts = attempts + 1 WHERE email = $1")
             .bind(email.trim())
             .execute(&self.pool)
             .await?;
@@ -1043,7 +1109,7 @@ impl Database {
 
     /// 重置成功后删除记录（验证码一次性使用）。
     pub async fn delete_password_reset(&self, email: &str) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM password_resets WHERE email = ?")
+        let result = sqlx::query("DELETE FROM password_resets WHERE email = $1")
             .bind(email.trim())
             .execute(&self.pool)
             .await?;
@@ -1059,7 +1125,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO users (account, email, phone, role, vip_level, token, password_hash, created_at)
-            VALUES (?, '', '', ?, 0, '', ?, ?)
+            VALUES ($1, '', '', $2, 0, '', $3, $4)
             "#,
         )
         .bind(DEFAULT_ADMIN_ACCOUNT)
@@ -1098,7 +1164,7 @@ impl Database {
             sqlx::query(
                 r#"
                 INSERT INTO users (account, email, phone, role, vip_level, token, password_hash, created_at)
-                VALUES (?, '', '', ?, 0, ?, ?, ?)
+                VALUES ($1, '', '', $2, 0, $3, $4, $5)
                 "#,
             )
             .bind(SYSTEM_SERVER_ACCOUNT)
@@ -1126,7 +1192,7 @@ impl Database {
             None => None,
         };
         if let Some(token) = next_token {
-            sqlx::query("UPDATE users SET token = ? WHERE account = ?")
+            sqlx::query("UPDATE users SET token = $1 WHERE account = $2")
                 .bind(&token)
                 .bind(SYSTEM_SERVER_ACCOUNT)
                 .execute(&self.pool)
@@ -1138,7 +1204,7 @@ impl Database {
         // —— 口令 ——
         if let Some(password) = password_override {
             let hash = hash_password(&password)?;
-            sqlx::query("UPDATE users SET password_hash = ? WHERE account = ?")
+            sqlx::query("UPDATE users SET password_hash = $1 WHERE account = $2")
                 .bind(&hash)
                 .bind(SYSTEM_SERVER_ACCOUNT)
                 .execute(&self.pool)
@@ -1151,7 +1217,7 @@ impl Database {
             if !existing_hash.is_empty() && verify_password(SYSTEM_SERVER_PASSWORD, &existing_hash)
             {
                 let hash = hash_password(&generate_secret())?;
-                sqlx::query("UPDATE users SET password_hash = ? WHERE account = ?")
+                sqlx::query("UPDATE users SET password_hash = $1 WHERE account = $2")
                     .bind(&hash)
                     .bind(SYSTEM_SERVER_ACCOUNT)
                     .execute(&self.pool)
@@ -1165,7 +1231,7 @@ impl Database {
     /// 读取某个账号当前的绑定 Token（账号不存在或无 Token 时返回 `None`）。
     pub async fn user_token(&self, account: &str) -> Result<Option<String>> {
         Ok(
-            sqlx::query_scalar::<_, String>("SELECT token FROM users WHERE account = ?")
+            sqlx::query_scalar::<_, String>("SELECT token FROM users WHERE account = $1")
                 .bind(account)
                 .fetch_optional(&self.pool)
                 .await?,
@@ -1179,7 +1245,7 @@ impl Database {
         }
         Ok(sqlx::query_as::<_, UserRow>(
             "SELECT account, email, phone, role, vip_level, created_at, \
-             vip_expires_at, settings_updated_at FROM users WHERE token = ?",
+             vip_expires_at, settings_updated_at FROM users WHERE token = $1",
         )
         .bind(token)
         .fetch_optional(&self.pool)
@@ -1200,8 +1266,8 @@ impl Database {
             Some(token) => sqlx::query(
                 r#"
                     UPDATE users
-                    SET email = ?, phone = ?, role = ?, vip_level = ?, token = ?
-                    WHERE account = ?
+                    SET email = $1, phone = $2, role = $3, vip_level = $4, token = $5
+                    WHERE account = $6
                     "#,
             )
             .bind(email)
@@ -1215,8 +1281,8 @@ impl Database {
             .rows_affected(),
             None => sqlx::query(
                 r#"
-                    UPDATE users SET email = ?, phone = ?, role = ?, vip_level = ?
-                    WHERE account = ?
+                    UPDATE users SET email = $1, phone = $2, role = $3, vip_level = $4
+                    WHERE account = $5
                     "#,
             )
             .bind(email)
@@ -1233,7 +1299,7 @@ impl Database {
 
     /// 设置 VIP 到期时间（Unix 秒；0 = 不限期）。
     pub async fn set_user_vip_expiry(&self, account: &str, expires_at: i64) -> Result<bool> {
-        let affected = sqlx::query("UPDATE users SET vip_expires_at = ? WHERE account = ?")
+        let affected = sqlx::query("UPDATE users SET vip_expires_at = $1 WHERE account = $2")
             .bind(expires_at)
             .bind(account)
             .execute(&self.pool)
@@ -1244,7 +1310,7 @@ impl Database {
 
     /// 标记某用户的设置已变更（客户端在下次启动时据此决定是否重新加载）。
     pub async fn mark_settings_updated(&self, account: &str, now: i64) -> Result<()> {
-        sqlx::query("UPDATE users SET settings_updated_at = ? WHERE account = ?")
+        sqlx::query("UPDATE users SET settings_updated_at = $1 WHERE account = $2")
             .bind(now)
             .bind(account)
             .execute(&self.pool)
@@ -1256,7 +1322,7 @@ impl Database {
     pub async fn downgrade_expired_vips(&self, now: i64) -> Result<Vec<String>> {
         let accounts: Vec<String> = sqlx::query_scalar(
             "SELECT account FROM users \
-             WHERE role = ? AND vip_expires_at > 0 AND vip_expires_at <= ?",
+             WHERE role = $1 AND vip_expires_at > 0 AND vip_expires_at <= $2",
         )
         .bind(ROLE_VIP)
         .bind(now)
@@ -1266,8 +1332,8 @@ impl Database {
             return Ok(accounts);
         }
         sqlx::query(
-            "UPDATE users SET role = ?, settings_updated_at = ? \
-             WHERE role = ? AND vip_expires_at > 0 AND vip_expires_at <= ?",
+            "UPDATE users SET role = $1, settings_updated_at = $2 \
+             WHERE role = $3 AND vip_expires_at > 0 AND vip_expires_at <= $4",
         )
         .bind(ROLE_FREE)
         .bind(now)
@@ -1286,7 +1352,7 @@ impl Database {
         Ok(
             sqlx::query_as::<_, shared_control::models::UserBrandingRow>(
                 "SELECT account, name, email, phone, text, logo_file, updated_at \
-             FROM user_branding WHERE account = ?",
+             FROM user_branding WHERE account = $1",
             )
             .bind(account)
             .fetch_optional(&self.pool)
@@ -1309,7 +1375,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO user_branding (account, name, email, phone, text, logo_file, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT(account) DO UPDATE SET
                 name = excluded.name,
                 email = excluded.email,
@@ -1337,7 +1403,7 @@ impl Database {
         account: &str,
     ) -> Result<Option<(Vec<common::RelayServer>, Vec<common::StunServer>)>> {
         let row = sqlx::query_as::<_, shared_control::models::UserPolicyRow>(
-            "SELECT account, relays, stuns, updated_at FROM user_policies WHERE account = ?",
+            "SELECT account, relays, stuns, updated_at FROM user_policies WHERE account = $1",
         )
         .bind(account)
         .fetch_optional(&self.pool)
@@ -1360,7 +1426,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO user_policies (account, relays, stuns, updated_at)
-            VALUES (?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4)
             ON CONFLICT(account) DO UPDATE SET
                 relays = excluded.relays,
                 stuns = excluded.stuns,
@@ -1378,21 +1444,21 @@ impl Database {
 
     /// 删除用户（GUI 删除用）；无记录时返回 false。
     pub async fn delete_user(&self, account: &str) -> Result<bool> {
-        let affected = sqlx::query("DELETE FROM users WHERE account = ?")
+        let affected = sqlx::query("DELETE FROM users WHERE account = $1")
             .bind(account)
             .execute(&self.pool)
             .await?
             .rows_affected();
         if affected > 0 {
-            sqlx::query("DELETE FROM peer_bindings WHERE account = ?")
+            sqlx::query("DELETE FROM peer_bindings WHERE account = $1")
                 .bind(account)
                 .execute(&self.pool)
                 .await?;
-            sqlx::query("DELETE FROM user_branding WHERE account = ?")
+            sqlx::query("DELETE FROM user_branding WHERE account = $1")
                 .bind(account)
                 .execute(&self.pool)
                 .await?;
-            sqlx::query("DELETE FROM user_policies WHERE account = ?")
+            sqlx::query("DELETE FROM user_policies WHERE account = $1")
                 .bind(account)
                 .execute(&self.pool)
                 .await?;
@@ -1402,7 +1468,7 @@ impl Database {
 
     /// 解绑某用户名下的指定 Peer（GUI 用）；返回是否真的删掉了绑定。
     pub async fn remove_binding(&self, peer_id: &str) -> Result<bool> {
-        let affected = sqlx::query("DELETE FROM peer_bindings WHERE peer_id = ?")
+        let affected = sqlx::query("DELETE FROM peer_bindings WHERE peer_id = $1")
             .bind(peer_id)
             .execute(&self.pool)
             .await?
@@ -1415,7 +1481,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO peer_bindings (peer_id, account, bound_at)
-            VALUES (?, ?, ?)
+            VALUES ($1, $2, $3)
             ON CONFLICT(peer_id) DO UPDATE SET
                 account = excluded.account,
                 bound_at = excluded.bound_at
@@ -1431,7 +1497,7 @@ impl Database {
 
     pub async fn binding_by_peer(&self, peer_id: &str) -> Result<Option<PeerBinding>> {
         Ok(sqlx::query_as::<_, PeerBinding>(
-            "SELECT peer_id, account, bound_at FROM peer_bindings WHERE peer_id = ?",
+            "SELECT peer_id, account, bound_at FROM peer_bindings WHERE peer_id = $1",
         )
         .bind(peer_id)
         .fetch_optional(&self.pool)
@@ -1459,7 +1525,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO peer_services (id, peer_id, name, created_at)
-            VALUES (?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4)
             ON CONFLICT(id) DO UPDATE SET name = excluded.name
             "#,
         )
@@ -1474,7 +1540,7 @@ impl Database {
 
     /// 补写已有服务的名称（升级老库用；不改 ID/归属）。
     pub async fn set_peer_service_name(&self, id: &str, name: &str) -> Result<()> {
-        sqlx::query("UPDATE peer_services SET name = ? WHERE id = ?")
+        sqlx::query("UPDATE peer_services SET name = $1 WHERE id = $2")
             .bind(name)
             .bind(id)
             .execute(&self.pool)
@@ -1484,7 +1550,7 @@ impl Database {
 
     /// 把一个已存在的服务 ID 重新挂到当前 Peer 名下。
     pub async fn reassign_peer_service(&self, id: &str, peer_id: &str) -> Result<bool> {
-        let affected = sqlx::query("UPDATE peer_services SET peer_id = ? WHERE id = ?")
+        let affected = sqlx::query("UPDATE peer_services SET peer_id = $1 WHERE id = $2")
             .bind(peer_id)
             .bind(id)
             .execute(&self.pool)
@@ -1495,7 +1561,7 @@ impl Database {
 
     /// 把旧 Peer 名下的全部被动服务迁移到新 Peer（身份漂移清理用）。
     pub async fn reassign_peer_services(&self, old_peer: &str, new_peer: &str) -> Result<u64> {
-        let affected = sqlx::query("UPDATE peer_services SET peer_id = ? WHERE peer_id = ?")
+        let affected = sqlx::query("UPDATE peer_services SET peer_id = $1 WHERE peer_id = $2")
             .bind(new_peer)
             .bind(old_peer)
             .execute(&self.pool)
@@ -1508,7 +1574,7 @@ impl Database {
     pub async fn list_peer_services(&self, peer_id: &str) -> Result<Vec<PeerServiceRecord>> {
         Ok(sqlx::query_as::<_, PeerServiceRecord>(
             r#"SELECT id, peer_id, name, created_at
-               FROM peer_services WHERE peer_id = ? ORDER BY id"#,
+               FROM peer_services WHERE peer_id = $1 ORDER BY id"#,
         )
         .bind(peer_id)
         .fetch_all(&self.pool)
@@ -1519,7 +1585,7 @@ impl Database {
     pub async fn peer_service_by_id(&self, id: &str) -> Result<Option<PeerServiceRecord>> {
         Ok(sqlx::query_as::<_, PeerServiceRecord>(
             r#"SELECT id, peer_id, name, created_at
-               FROM peer_services WHERE id = ?"#,
+               FROM peer_services WHERE id = $1"#,
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1530,7 +1596,7 @@ impl Database {
 
     /// 释放某个 Peer 的虚拟 IPv4（身份漂移清理用）。
     pub async fn delete_peer_virtual_ip(&self, peer_id: &str) -> Result<bool> {
-        let affected = sqlx::query("DELETE FROM peer_virtual_ips WHERE peer_id = ?")
+        let affected = sqlx::query("DELETE FROM peer_virtual_ips WHERE peer_id = $1")
             .bind(peer_id)
             .execute(&self.pool)
             .await?
@@ -1541,7 +1607,7 @@ impl Database {
     /// 查某个 Peer 已登记的虚拟 IPv4；从未分配过返回 `None`。
     pub async fn peer_virtual_ip(&self, peer_id: &str) -> Result<Option<String>> {
         Ok(sqlx::query_scalar::<_, String>(
-            "SELECT virtual_ip FROM peer_virtual_ips WHERE peer_id = ?",
+            "SELECT virtual_ip FROM peer_virtual_ips WHERE peer_id = $1",
         )
         .bind(peer_id)
         .fetch_optional(&self.pool)
@@ -1558,7 +1624,7 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO peer_virtual_ips (peer_id, virtual_ip, assigned_at)
-            VALUES (?, ?, ?)
+            VALUES ($1, $2, $3)
             ON CONFLICT(peer_id) DO UPDATE SET
                 virtual_ip = excluded.virtual_ip,
                 assigned_at = excluded.assigned_at
@@ -1602,8 +1668,8 @@ impl Database {
             }
             // 主键冲突 = 另一个请求刚好抢到了同一个号段，换下一个继续。
             let inserted = sqlx::query(
-                "INSERT OR IGNORE INTO peers_meta (peer_id, remote_ip, is_online, last_seen) \
-                 VALUES (?, '', 0, ?)",
+                "INSERT INTO peers_meta (peer_id, remote_ip, is_online, last_seen) \
+                 VALUES ($1, '', 0, $2) ON CONFLICT(peer_id) DO NOTHING",
             )
             .bind(&candidate)
             .bind(now)
@@ -1655,7 +1721,7 @@ impl Database {
             r#"
             INSERT INTO server_nodes
                 (peer_id, addr4, addr6, domain, port_range_begin, port_range_end, token_account, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT(peer_id) DO UPDATE SET
                 addr4 = excluded.addr4,
                 addr6 = excluded.addr6,
@@ -1681,7 +1747,7 @@ impl Database {
 
     /// 删除一个 Server 节点记录（身份漂移清理用）。
     pub async fn delete_server_node(&self, peer_id: &str) -> Result<bool> {
-        let affected = sqlx::query("DELETE FROM server_nodes WHERE peer_id = ?")
+        let affected = sqlx::query("DELETE FROM server_nodes WHERE peer_id = $1")
             .bind(peer_id)
             .execute(&self.pool)
             .await?
@@ -1693,7 +1759,7 @@ impl Database {
     pub async fn server_node(&self, peer_id: &str) -> Result<Option<ServerNodeRecord>> {
         Ok(sqlx::query_as::<_, ServerNodeRecord>(
             "SELECT peer_id, addr4, addr6, domain, port_range_begin, port_range_end, \
-             token_account, updated_at FROM server_nodes WHERE peer_id = ?",
+             token_account, updated_at FROM server_nodes WHERE peer_id = $1",
         )
         .bind(peer_id)
         .fetch_optional(&self.pool)
@@ -1703,7 +1769,7 @@ impl Database {
     /// 该 Peer 是否是 `server` 类型节点。
     pub async fn is_server_node(&self, peer_id: &str) -> Result<bool> {
         let count =
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM server_nodes WHERE peer_id = ?")
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM server_nodes WHERE peer_id = $1")
                 .bind(peer_id)
                 .fetch_one(&self.pool)
                 .await?;
@@ -1739,10 +1805,10 @@ impl Database {
     /// Append one audit event and return its database id.
     pub async fn append_audit_log(&self, event: &NewAuditLog) -> Result<i64> {
         let details = serde_json::to_string(&event.details).unwrap_or_else(|_| "{}".to_owned());
-        let result = sqlx::query(
+        let id = sqlx::query_scalar::<_, i64>(
             "INSERT INTO audit_logs \
              (timestamp, actor_id, actor_ip, event_category, action, target, status, details) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
         )
         .bind(event.timestamp)
         .bind(&event.actor_id)
@@ -1752,9 +1818,9 @@ impl Database {
         .bind(&event.target)
         .bind(&event.status)
         .bind(details)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(result.last_insert_rowid())
+        Ok(id)
     }
 
     /// Query audit rows newest-first plus the total count for pagination.
@@ -1787,7 +1853,7 @@ impl Database {
 
     /// Remove audit rows older than `cutoff` (used for client/server retention).
     pub async fn purge_audit_logs_before(&self, cutoff: i64) -> Result<u64> {
-        let result = sqlx::query("DELETE FROM audit_logs WHERE timestamp < ?")
+        let result = sqlx::query("DELETE FROM audit_logs WHERE timestamp < $1")
             .bind(cutoff)
             .execute(&self.pool)
             .await?;
@@ -1800,11 +1866,16 @@ impl Database {
         limit: i64,
         offset: i64,
     ) -> Result<(Vec<AuditLogRow>, i64)> {
+        // Postgres 对裸 `$n IS NULL` 推断不出参数类型，必须显式 CAST；
+        // 两个后端都接受 CAST(x AS BIGINT/TEXT)。
         let count_sql = "SELECT COUNT(*) FROM audit_logs WHERE \
-            (? IS NULL OR timestamp >= ?) AND (? IS NULL OR timestamp <= ?) AND \
-            (? IS NULL OR actor_id = ?) AND (? IS NULL OR event_category = ?) AND \
-            (? IS NULL OR action = ?) AND (? IS NULL OR status = ?) AND \
-            (? IS NULL OR target = ?)";
+            (CAST($1 AS BIGINT) IS NULL OR timestamp >= CAST($2 AS BIGINT)) AND \
+            (CAST($3 AS BIGINT) IS NULL OR timestamp <= CAST($4 AS BIGINT)) AND \
+            (CAST($5 AS TEXT) IS NULL OR actor_id = CAST($6 AS TEXT)) AND \
+            (CAST($7 AS TEXT) IS NULL OR event_category = CAST($8 AS TEXT)) AND \
+            (CAST($9 AS TEXT) IS NULL OR action = CAST($10 AS TEXT)) AND \
+            (CAST($11 AS TEXT) IS NULL OR status = CAST($12 AS TEXT)) AND \
+            (CAST($13 AS TEXT) IS NULL OR target = CAST($14 AS TEXT))";
         let count = sqlx::query_scalar::<_, i64>(count_sql)
             .bind(filter.from)
             .bind(filter.from)
@@ -1825,11 +1896,14 @@ impl Database {
 
         let list_sql = "SELECT id, timestamp, actor_id, actor_ip, event_category, action, \
             target, status, details FROM audit_logs WHERE \
-            (? IS NULL OR timestamp >= ?) AND (? IS NULL OR timestamp <= ?) AND \
-            (? IS NULL OR actor_id = ?) AND (? IS NULL OR event_category = ?) AND \
-            (? IS NULL OR action = ?) AND (? IS NULL OR status = ?) AND \
-            (? IS NULL OR target = ?) \
-            ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?";
+            (CAST($1 AS BIGINT) IS NULL OR timestamp >= CAST($2 AS BIGINT)) AND \
+            (CAST($3 AS BIGINT) IS NULL OR timestamp <= CAST($4 AS BIGINT)) AND \
+            (CAST($5 AS TEXT) IS NULL OR actor_id = CAST($6 AS TEXT)) AND \
+            (CAST($7 AS TEXT) IS NULL OR event_category = CAST($8 AS TEXT)) AND \
+            (CAST($9 AS TEXT) IS NULL OR action = CAST($10 AS TEXT)) AND \
+            (CAST($11 AS TEXT) IS NULL OR status = CAST($12 AS TEXT)) AND \
+            (CAST($13 AS TEXT) IS NULL OR target = CAST($14 AS TEXT)) \
+            ORDER BY timestamp DESC, id DESC LIMIT $15 OFFSET $16";
         let rows = sqlx::query_as::<_, AuditLogRow>(list_sql)
             .bind(filter.from)
             .bind(filter.from)
@@ -2198,6 +2272,29 @@ mod tests {
         );
     }
 
+    /// 后端选择：只有 postgres(ql):// 走 PostgreSQL，其余（含 :memory:）仍是 SQLite。
+    #[test]
+    fn backend_is_chosen_by_url_scheme() {
+        assert!(is_postgres_url("postgres://u:p@127.0.0.1:5432/db"));
+        assert!(is_postgres_url("PostgreSQL://u:p@host/db"));
+        assert!(is_postgres_url("  postgresql://u:p@host/db  "));
+        for sqlite in ["./taromesh-web.db", ":memory:", "sqlite://x.db", ""] {
+            assert!(!is_postgres_url(sqlite), "{sqlite:?} 不应走 PostgreSQL");
+        }
+    }
+
+    /// :memory: 后端必须是 SQLite，且能正常建表读回。
+    #[tokio::test]
+    async fn memory_database_stays_on_sqlite() -> Result<()> {
+        let db = Database::init(":memory:").await?;
+        assert!(!db.is_postgres(), ":memory: 应走 SQLite");
+        db.upsert_peer("peer-mem", "10.0.0.1", true, 42).await?;
+        let peers = db.list_peers().await?;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].last_seen, 42);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn peer_meta_upserts_and_reloads_after_restart() -> Result<()> {
         let path = temp_db_path("peers");
@@ -2428,3 +2525,4 @@ mod tests {
         Ok(())
     }
 }
+

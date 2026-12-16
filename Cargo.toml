@@ -60,7 +60,9 @@ tokio-tungstenite = { version = "0.24", features = ["__rustls-tls"] }
 # 排查 SCTP 拥塞控制问题时这是唯一能看清 cwnd/rwnd 变化的手段，
 # 而 with_max_level 只能整体设一个级别。
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "sqlite"] }
+# "any"：web-server 用 AnyPool 跑同一套 SQL，靠连接串在 SQLite / PostgreSQL 之间切换
+# （见 crates/web-server/src/storage.rs）。代价是占位符统一 $N、整数当布尔用。
+sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "sqlite", "postgres", "any"] }
 
 # QUIC 数据面（2026-10-17 决策，与 SCTP 并存按服务开关，见 docs/transport-plan.md）
 #

@@ -32,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -39,6 +40,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.taromesh.client.core.I18n
+import com.taromesh.client.core.UpdateManager
 import com.taromesh.client.data.AccessService
 import com.taromesh.client.data.MeshPeer
 import com.taromesh.client.data.formatRate
@@ -56,6 +58,7 @@ private fun nextDefaultName(names: List<String>, prefix: String): String {
 @Composable
 fun MeshScreen(viewModel: AppViewModel) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     var joinId by remember { mutableStateOf("") }
     var joinPassword by remember { mutableStateOf("") }
     /** 加入组网的显示名称（默认 wireguardN，用户可改；不能为空）。 */
@@ -81,6 +84,17 @@ fun MeshScreen(viewModel: AppViewModel) {
     ) {
         item {
             NoticeBar(viewModel.message, viewModel.error, viewModel::clearMessage)
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextButton(onClick = { UpdateManager.openDownloadPage(context) }) {
+                    Text(I18n.t("Download client"))
+                }
+            }
         }
 
         item {

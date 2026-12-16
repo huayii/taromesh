@@ -107,7 +107,7 @@ cd ios/xcode-ios && xcodegen generate && open TaroMeshIOS.xcodeproj
 - **不要清 token 退出登录**：peer 已绑定用户时，清掉 `[Service] user_token`
   会让守护进程永久停在“正在启动”。页面提供两种自救：
   - 「手动绑定 Token」：从其它设备的 `config.ini` 复制 `user_token` 粘贴恢复；
-  - 「重置本机身份」：清 `node_id` + 身份库，由服务端重新分配 Peer ID
+  - 「重置本机身份」：清 `node_id` + 本端身份，由服务端重新分配 Peer ID
     （组网 ID 会变化，需要重新加入组网）。
 - 调试钩子（仅调试构建）：`TAROMESH_AUTO_LOGIN="账号:密码"`、
   `TAROMESH_AUTO_REFRESH_ACCOUNT=1`、`TAROMESH_BANDWIDTH=1`（后台时关闭速率反馈）。

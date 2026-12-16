@@ -14,8 +14,10 @@
     pwsh -File scripts/build.ps1 -Components client-gui
     pwsh -File scripts/build.ps1 -Components servers
 
-  构建到 dist/<platform>/：
+  构建到 dist/<platform>/（-Package 额外产出安装程序）：
     pwsh -File scripts/build.ps1 -Components all -Package
+    # Windows -> dist/windows/TaroMesh-Setup-<版本>-x64.exe（NSIS）
+    # Linux 静态 -> dist/linux-static/taromesh-<版本>-linux-<arch>.tar.gz + .run
 
   只检查工具链、不编译：
     pwsh -File scripts/build.ps1 -CheckOnly
@@ -98,11 +100,13 @@ param(
     # iOS：真机构建（需要 iOS Development profile，仅 --Platform ios）
     [switch]$Device,
 
-    # Linux 静态版（musl）：产出不依赖目标机 GLIBC 的 clientd + client-web。
+    # Linux 静态版（musl）：产出不依赖目标机 GLIBC 的 clientd + client-web
+    # （以及纯服务端的 web-server / signal）。
     #
     # - 关闭默认的 `rdp` feature（不链接 libxcb/libasound，也不需要桌面环境）；
     # - 启用 `server,web-ui`：clientd 仍内嵌 TURN/HTTP 发布，client-web 是
     #   独立的管理界面进程（停它不影响 clientd 的数据面）；
+    # - web-server / signal 同样静态链接，按 AGENTS.md 的服务端发布要求；
     # - 目标 triple 固定为 x86_64-unknown-linux-musl（可用 -TargetTriple 覆盖）。
     [switch]$Static
 )
@@ -471,6 +475,8 @@ function Ensure-ClientWebUi {
 # Linux 静态服务器版：musl + 无 RDP + clientd/client-web 双进程。
 function Build-StaticLinux {
     Ensure-ClientWebUi
+    # web-server 用 rust-embed 把 web/dist 编进二进制（与 build-linux.ps1 一致）。
+    Ensure-WebUi
     Write-Section "构建 Linux 静态版（$TargetTriple，无 RDP）"
     $args = @("build", "--locked") + (Get-CargoTargetArgs) + @(
         "--no-default-features",
@@ -483,6 +489,13 @@ function Build-StaticLinux {
         "确认已安装 target：rustup target add $TargetTriple",
         "ring / libsqlite3-sys 的 C 代码需要 musl-gcc（sudo apt-get install -y musl-tools）。",
         "musl 是静态链接：目标机不需要 GLIBC，也不再依赖 libxcb/libasound。"
+    )
+    # web-server / signal 是纯服务端 crate，按同样的 musl target 全静态链接。
+    $serverArgs = @("build", "--locked") + (Get-CargoTargetArgs) + @(
+        "-p", "web-server", "-p", "signal"
+    )
+    Invoke-Tool "cargo" $serverArgs "cargo build（web-server/signal musl 静态）" @(
+        "web-server/signal 无 rdp 依赖；失败时检查 target 与 musl-gcc。"
     )
 }
 
@@ -614,6 +627,88 @@ function Run-Tests($plan) {
     )
 }
 
+function Get-RepoVersion {
+    $cargoToml = Get-Content (Join-Path $repo "Cargo.toml") -Raw
+    if ($cargoToml -match '(?m)^version = "([^"]+)"') {
+        return $Matches[1]
+    }
+    return "0.0.0"
+}
+
+function Get-TargetArch([string]$Triple) {
+    if ($Triple -match "aarch64|arm64") { return "aarch64" }
+    if ($Triple -match "armv7|arm-") { return "armv7" }
+    return "x86_64"
+}
+
+function Package-WindowsInstaller($plan, [string]$OutDir) {
+    if (-not ($plan.Components -contains "client-gui")) { return }
+    if (-not ($plan.Components -contains "client")) {
+        Write-Hint "未构建 client 守护进程，跳过 Windows 安装程序（安装包需要守护进程/服务）。"
+        return
+    }
+    $version = Get-RepoVersion
+    Write-Section "生成 Windows 安装程序（NSIS）"
+    Invoke-Tool "pwsh" @(
+        "-NoProfile", "-File", (Join-Path $repo "scripts/package-windows-installer.ps1"),
+        "-Repo", $repo,
+        "-CargoDir", (Get-CargoArtifactDir),
+        "-TauriDir", (Get-TauriArtifactDir $plan),
+        "-OutDir", $OutDir,
+        "-Version", $version,
+        "-Mode", $Mode
+    ) "生成 Windows 安装程序" @(
+        "需要 NSIS（Tauri 构建过 Windows 包时通常在 %LOCALAPPDATA%\\tauri\\NSIS）。",
+        "安装包要求 client-gui/client/service-installer/taromesh-tray/taromesh-updater/wintun.dll 都已构建。"
+    )
+}
+
+function Package-LinuxInstaller($plan, [string]$OutDir) {
+    if (-not $plan.Static) { return }
+    $version = Get-RepoVersion
+    $arch = Get-TargetArch $(if ($TargetTriple) { $TargetTriple } else { "x86_64" })
+    Write-Section "生成 Linux 安装程序（tar.gz + 自解压 .run）"
+    Invoke-Tool "pwsh" @(
+        "-NoProfile", "-File", (Join-Path $repo "scripts/package-linux-installer.ps1"),
+        "-Repo", $repo,
+        "-BinDir", $OutDir,
+        "-OutDir", $OutDir,
+        "-Version", $version,
+        "-Arch", $arch
+    ) "生成 Linux 安装程序" @(
+        "安装脚本兼容 systemd/OpenRC/SysV，并按发行版包管理器安装依赖。"
+    )
+}
+
+function Package-LinuxDesktopInstaller($plan, [string]$OutDir) {
+    if ($plan.Static) { return }
+    if ($plan.Platform -ne "linux") { return }
+    if (-not ($plan.Components -contains "client-gui")) { return }
+    if (-not ($plan.Components -contains "client")) {
+        Write-Hint "未构建 client 守护进程，跳过 Linux 桌面安装程序。"
+        return
+    }
+    $version = Get-RepoVersion
+    $arch = Get-TargetArch $(if ($TargetTriple) {
+        $TargetTriple
+    } else {
+        [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+    })
+    Write-Section "生成 Linux 桌面版安装程序（含 RDP/GTK 依赖检测）"
+    Invoke-Tool "pwsh" @(
+        "-NoProfile", "-File", (Join-Path $repo "scripts/package-linux-installer.ps1"),
+        "-Desktop",
+        "-Repo", $repo,
+        "-BinDir", $OutDir,
+        "-OutDir", $OutDir,
+        "-Version", $version,
+        "-Arch", $arch
+    ) "生成 Linux 桌面版安装程序" @(
+        "桌面版需要 client-gui/client/service-installer/taromesh-tray 都已构建。",
+        "安装时会检测图形会话、glibc 与系统依赖（GTK3/WebKitGTK 4.1/ffmpeg）。"
+    )
+}
+
 function Copy-Artifact([string]$From, [string]$To) {
     if (-not (Test-Path $From)) {
         Write-Host "  跳过（未生成）：$From" -ForegroundColor Yellow
@@ -649,8 +744,9 @@ function Package-Output($plan) {
 
     $rustBinaries = @()
     if ($plan.Static) {
-        # 静态服务器版只产出两个进程；其余 glibc 二进制不在这个目标里。
-        $rustBinaries += @("clientd", "client-web")
+        # 静态服务器版：clientd/client-web + 可选 web-server/signal；其余
+        # glibc 桌面二进制不在这个目标里。
+        $rustBinaries += @("clientd", "client-web", "web-server", "signal")
     } elseif ($plan.Components -contains "client") {
         $rustBinaries += @("client$exe", "clientd$exe", "ipc-probe$exe", "service-installer$exe", "taromesh-tray$exe", "taromesh-updater$exe")
     }
@@ -680,6 +776,15 @@ function Package-Output($plan) {
                 Copy-Artifact $_.FullName (Join-Path $out $_.Name)
             }
         }
+        # 正式安装程序：升级检测/自动卸载旧程序/服务注册/自带卸载器。
+        Package-WindowsInstaller $plan $out
+    }
+
+    if ($plan.Static) {
+        Package-LinuxInstaller $plan $out
+    }
+    if ($plan.Platform -eq "linux" -and -not $plan.Static) {
+        Package-LinuxDesktopInstaller $plan $out
     }
 
     Write-Hint "输出目录：$out"

@@ -157,6 +157,42 @@ test("three healthy windows upgrade quality, and H.264 may raise the frame rate 
   assert.equal(decision.changed?.profile.fps, 60);
 });
 
+
+test("manual codec lock survives the auto controller", () => {
+  // 需求：远程桌面要能手动选 自动 / JPEG / H.264。锁定编码后自动档位只调
+  // 画质/分辨率/帧率，绝不能再把编码切回去（否则用户看到的就是「只有自动」）。
+  const env: Environment = { ...lan, rttMs: 2, lockedCodec: "h264" };
+  assert.equal(initialProfile(env).codec, "h264", "锁 H.264 时初始档位就得是 H.264");
+
+  // 链路健康且清晰优先时自动档位会把编码切回 JPEG —— 锁定后必须保持 H.264。
+  const healthy60: Measure = { drawnFps: 60, gapP95Ms: 16, rttMs: 2 };
+  let controller = createController({ ...initialProfile(env), fps: 60 });
+  for (let round = 0; round < 6; round += 1) {
+    const decision = step(controller, healthy60, env);
+    controller = decision.controller;
+    assert.equal(controller.profile.codec, "h264", `第 {round} 轮不该改编码`);
+  }
+
+  // 卡顿降档时同样不能把用户选的编码换掉。
+  const pinnedJpeg: Environment = { ...lan, rttMs: 2, lockedCodec: "jpeg" };
+  let jpeg = createController(initialProfile(pinnedJpeg));
+  for (let round = 0; round < 6; round += 1) {
+    const decision = step(jpeg, starved, pinnedJpeg);
+    jpeg = decision.controller;
+    assert.equal(jpeg.profile.codec, "jpeg", `第 {round} 轮降档不该改编码`);
+  }
+
+  // 对端不产 H.264 / 本机解不了时，锁 H.264 必须退回自动（JPEG），不能黑屏。
+  assert.equal(
+    initialProfile({ ...lan, rttMs: 2, hostCodecs: ["jpeg"], lockedCodec: "h264" }).codec,
+    "jpeg",
+  );
+  assert.equal(
+    initialProfile({ ...lan, rttMs: 2, canDecodeH264: false, lockedCodec: "h264" }).codec,
+    "jpeg",
+  );
+});
+
 test("describeProfile names width, codec and frame rate", () => {
   assert.equal(
     describeProfile({ maxWidth: 1280, quality: 92, fps: 30, codec: "jpeg" }),

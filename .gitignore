@@ -144,12 +144,10 @@ repro-big.zip
 vendor/*/target/
 
 # --------------------------------------------------------------------------
-# iOS 工程生成物（xcodegen / 构建脚本生成，不入库）
+# iOS 工程：Info.plist / entitlements 是 xcodegen 读取的**源文件**（project.yml
+# 里固定了路径与属性），已入库；只有下面这些才是构建期生成物。
 # --------------------------------------------------------------------------
 /ios/xcode-ios/TaroMeshIOS.xcodeproj/
-/ios/TaroMeshIOS/Info.plist
-/ios/TaroMeshIOS/TaroMeshIOS.entitlements
-/ios/TaroMeshNEIOS/
 /ios/TaroMeshIOS/Resources/config.ini
 /ios/TaroMeshIOS/Resources/certs/
 /target/ios-lib/
@@ -234,3 +232,7 @@ taromesh-web/.env.*.local
 
 # openwrt-rom 在构建机上产生的中间产物（本机不需要，构建机上才有）
 /openwrt-rom/out/
+
+.dsh-super-code/
+crates/ipc/examples/
+.claude

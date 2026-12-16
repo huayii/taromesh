@@ -9,6 +9,12 @@ struct SettingsView: View {
     @State private var confirmDisconnect = false
     @State private var showDiagnostics = false
     @State private var updateStatus = ""
+    @State private var brandLogo: UIImage?
+    @State private var updateNotes: String?
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2"
+    }
 
     var body: some View {
         Form {
@@ -65,6 +71,7 @@ struct SettingsView: View {
 
             Section {
                 Picker(L10n.t("Default codec"), selection: $settings.defaultCodec) {
+                    Text(L10n.t("Auto")).tag("auto")
                     Text(L10n.t("Clarity first (JPEG)")).tag("jpeg")
                     Text(L10n.t("Smoothness first (H.264)")).tag("h264")
                 }
@@ -103,29 +110,62 @@ struct SettingsView: View {
             }
 
             Section(header: Text(L10n.t("About"))) {
+                HStack(spacing: 12) {
+                    Button {
+                        _ = UpdateManager.openWebsite()
+                    } label: {
+                        if let logo = brandLogo {
+                            Image(uiImage: logo)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(width: 48, height: 48)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        } else {
+                            Image(systemName: "app.dashed")
+                                .font(.system(size: 32))
+                                .frame(width: 48, height: 48)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("TaroMesh").font(.headline)
+                        Text("v\(appVersion)").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 HStack {
                     Text(L10n.t("Version"))
                     Spacer()
-                    Text("0.1.1").foregroundStyle(.secondary)
+                    Text(appVersion).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button(L10n.t("Open website")) { _ = UpdateManager.openWebsite() }
+                    Spacer()
+                    Button(L10n.t("Download client")) { _ = UpdateManager.openDownloadPage() }
                 }
                 Button(L10n.t("Check for updates")) {
                     Task {
-                        if let result = await UpdateManager.check() {
-                            if result.available,
-                               let urlString = result.url,
-                               let url = URL(string: urlString) {
-                                updateStatus = L10n.t("New version {version} available; opening the App Store…", ["version": result.version ?? ""])
-                                await UIApplication.shared.open(url)
-                            } else {
-                                updateStatus = L10n.t("You're up to date")
-                            }
+                        let result = await UpdateManager.check()
+                        if result.available {
+                            let version = result.version ?? ""
+                            let mandatory = result.mandatory ? L10n.t(" (Mandatory update)") : ""
+                            updateNotes = result.notes
+                            updateStatus = L10n.t(
+                                "New version {version} available; opening the App Store…",
+                                ["version": version + mandatory]
+                            )
+                            _ = UpdateManager.openURL(UpdateManager.updateTargetURL(result))
                         } else {
-                            updateStatus = L10n.t("No update URL configured")
+                            updateNotes = nil
+                            updateStatus = result.message ?? L10n.t("You're up to date")
                         }
                     }
                 }
                 if !updateStatus.isEmpty {
                     Text(updateStatus).font(.footnote).foregroundStyle(.secondary)
+                }
+                if let notes = updateNotes, !notes.isEmpty {
+                    Text(notes).font(.footnote).foregroundStyle(.secondary)
                 }
                 HStack {
                     Text(L10n.t("iOS role"))
@@ -145,6 +185,14 @@ struct SettingsView: View {
         .onAppear {
             tunnel.refresh()
             mesh.start()
+            Task {
+                if let payload = try? await IpcClient.shared.call(["cmd": "branding"], timeout: 5),
+                   let dict = payload as? [String: Any],
+                   let encoded = dict["logo_base64"] as? String, !encoded.isEmpty,
+                   let data = Data(base64Encoded: encoded) {
+                    brandLogo = UIImage(data: data)
+                }
+            }
         }
         .onDisappear { mesh.stop() }
         .sheet(isPresented: $showDiagnostics) {

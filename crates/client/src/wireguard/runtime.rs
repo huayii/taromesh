@@ -118,6 +118,22 @@ impl WireGuardRuntime {
         }
     }
 
+    /// 移除某个 Peer 的 ICE 发送端点（路径切换/会话重建时调用）。
+    pub fn remove_ice_route(&self, peer: std::net::SocketAddr) {
+        self.ice_routes
+            .lock()
+            .expect("ICE 路由表锁中毒")
+            .remove(&peer);
+        if let Some(transport) = self
+            .ice_transport
+            .lock()
+            .expect("ICE transport 锁中毒")
+            .as_ref()
+        {
+            transport.remove_route(peer);
+        }
+    }
+
     /// 新建 `IceTransport` 后把已登记的端点一次性补进去。
     fn replay_ice_routes(&self, transport: &IceTransport) {
         let routes = self.ice_routes.lock().expect("ICE 路由表锁中毒");

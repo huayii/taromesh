@@ -17,7 +17,7 @@ export default defineConfig(async () => ({
   envPrefix: ["VITE_", "TAURI_ENV_*"],
   build: {
     // 前端产物放 `ui-dist/`，**不能**放缺省的 `dist/`——绿色包
-    // （`dist/taromesh`，含身份库 config.ini 与运行中的服务）就在 dist 下，
+    // （`dist/taromesh`，含 config.ini 与运行中的服务）就在 dist 下，
     // vite 构建时会清空 outDir，等于每次构建都删掉用户已部署的实例。
     outDir: "ui-dist",
     emptyOutDir: true,

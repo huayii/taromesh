@@ -27,7 +27,7 @@ param(
         '*.nindeli.com',
         '*.signal-bj.example.com',
         '*.gz.nindeli.com',
-        '*.gm.nidaili.com',
+        '*.signal-gm.example.com',
         '*.signal-hk.example.com',
         'nodedock.dev',
         'nodedock.net',
@@ -42,6 +42,8 @@ param(
         '*.gz.taromesh.com',
         '*.gm.taromesh.com',
         '*.hk.taromesh.com',
+        'internetsir.com',
+        '*.internetsir.com',
         '198.18.243.138',
         '198.18.243.149',
         '198.18.243.174'

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 
 import { reservedAccountWord } from "../accountRules";
-import { api, installService, isConnected, serviceStatus } from "../api";
+import { api, installService, isConnected, routerApi, serviceStatus } from "../api";
 import type { PassiveService, WireGuardStatus } from "../types";
 import { Card } from "./ui";
 import { t } from "../i18n";
 import { formatNineDigitId } from "../ids";
+import { hasSubnet, ifaceSubnet, toggleSubnet } from "../subnet";
 
 /** 与 Web Server 保持一致的邮箱格式校验（找回密码依赖邮箱可达）。 */
 const EMAIL_PATTERN = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
@@ -40,6 +41,11 @@ export default function Home(props: {
   onMessage: (kind: "ok" | "error" | "info", text: string) => void;
   /** 跳转到「用户」页重新登录/绑定。 */
   onGoAccount?: () => void;
+  /**
+   * OpenWrt 版本（/api/capabilities 的 router 位）：默认允许网段旁边
+   * 多出「LAN 口 / WAN 口」两个快捷勾选项。桌面端/手机端没有该能力，保持原样。
+   */
+  router?: boolean;
 }) {
   const [service, setService] = useState<PassiveService | null>(null);
   const [password, setPassword] = useState("");
@@ -54,6 +60,9 @@ export default function Home(props: {
   const [pushRoutesDirty, setPushRoutesDirty] = useState(false);
   const pushRoutesDirtyRef = useRef(false);
   const [pushRoutesBusy, setPushRoutesBusy] = useState(false);
+  /** OpenWrt：本机 LAN/WAN 网段（快捷勾选项用；null = 未就绪或读不到）。 */
+  const [lanSubnet, setLanSubnet] = useState<string | null>(null);
+  const [wanSubnet, setWanSubnet] = useState<string | null>(null);
   /** 守护进程是否连上（`null` = 还没探明）。 */
   const [connected, setConnected] = useState<boolean | null>(null);
   /** 守护进程上一次启动失败的原因（如 user_token 无效）。 */
@@ -177,6 +186,44 @@ export default function Home(props: {
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // OpenWrt：读取本机 LAN/WAN 网段，供「默认允许网段」的两个快捷勾选项使用。
+  // 读不到就隐藏勾选项，输入框仍然可以手填；网段变化不会覆盖正在编辑的文本。
+  useEffect(() => {
+    if (!props.router) return;
+    let alive = true;
+    const load = async () => {
+      try {
+        const status = await routerApi.status();
+        if (!alive) return;
+        // 优先用运行态（ubus）；接口没起来时退回 uci 里的静态配置。
+        setLanSubnet(
+          ifaceSubnet(status.lan.ip, status.lan.netmask) ??
+            ifaceSubnet(status.lan_config.ipaddr, status.lan_config.netmask),
+        );
+        setWanSubnet(
+          ifaceSubnet(status.wan.ip, status.wan.netmask) ??
+            ifaceSubnet(status.wan_config.ipaddr, status.wan_config.netmask),
+        );
+      } catch {
+        /* 管理接口读不到（未登录/旧后端）：保持无可勾选项 */
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 15_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [props.router]);
+
+  /** 勾选/取消勾选一个快捷网段：只改输入框内容，仍需点「保存」提交。 */
+  const togglePushRoute = (cidr: string | null, checked: boolean) => {
+    if (!cidr) return;
+    setPushRoutesText(toggleSubnet(pushRoutesText, cidr, checked));
+    pushRoutesDirtyRef.current = true;
+    setPushRoutesDirty(true);
+  };
 
   const save = async () => {
     setSaving(true);
@@ -865,6 +912,33 @@ export default function Home(props: {
               if (event.key === "Enter") void savePushRoutes();
             }}
           />
+          {props.router && (lanSubnet || wanSubnet) ? (
+            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink-700">
+              <span className="text-ink-400">{t("Add this router's own network:")}</span>
+              {lanSubnet ? (
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={hasSubnet(pushRoutesText, lanSubnet)}
+                    onChange={(event) => togglePushRoute(lanSubnet, event.target.checked)}
+                  />
+                  <span>{t("LAN subnet")}</span>
+                  <code className="font-mono text-ink-400">{lanSubnet}</code>
+                </label>
+              ) : null}
+              {wanSubnet ? (
+                <label className="flex cursor-pointer items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={hasSubnet(pushRoutesText, wanSubnet)}
+                    onChange={(event) => togglePushRoute(wanSubnet, event.target.checked)}
+                  />
+                  <span>{t("WAN subnet")}</span>
+                  <code className="font-mono text-ink-400">{wanSubnet}</code>
+                </label>
+              ) : null}
+            </div>
+          ) : null}
           <p className="mt-1 text-xs leading-5 text-ink-400">
             {t("Nodes that actively connect to this machine automatically apply these allowed ranges as defaults on first connection; the peer can still change them freely in its own mesh entry. Saving validates CIDR; overlaps with existing peers or directly connected virtual IPs are flagged (but do not block saving).")}
           </p>

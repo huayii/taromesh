@@ -140,8 +140,8 @@ pub(crate) fn lookup(message: &str) -> Option<&'static str> {
         "The daemon is starting, please wait" => "守护进程正在启动，请稍候",
         "Failed to connect to the server: {error}" => "连接服务器失败: {error}",
         "Service name cannot be empty" => "服务名称不能为空",
-        "Unsupported protocol: {proto} (only tcp / udp / http / https are supported)" => {
-            "不支持的协议: {proto}（只支持 tcp / udp / http / https）"
+        "Unsupported protocol: {proto} (only tcp / udp / http / https / ws / wss are supported)" => {
+            "不支持的协议: {proto}（只支持 tcp / udp / http / https / ws / wss）"
         }
         "Local port cannot be 0 (enter the local service port to publish)" => {
             "本地端口不能为 0（请输入要发布的本机服务端口）"
@@ -489,6 +489,11 @@ pub(crate) fn lookup(message: &str) -> Option<&'static str> {
         }
         "Failed to create the runtime: {e}" => "创建运行时失败: {e}",
         "Failed to check for updates: {e}" => "检查更新失败: {e}",
+        "An update is already in progress" => "已有更新正在进行",
+        "The update script is not installed on this device" => {
+            "本设备未安装自动更新脚本"
+        }
+        "Failed to start the updater: {error}" => "启动更新器失败: {error}",
         "New version {new} (current {current}){forced}" => {
             "有新版本 {new}（当前 {current}）{forced}"
         }

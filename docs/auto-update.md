@@ -16,16 +16,16 @@ TAROMESH 全平台（Windows / Linux / macOS / iOS / Android / OpenWrt）的自�
 
 ## 平台差异（强制文档化）
 
-| 平台 | 检查 | 应用方式 |
+| 平台 | 启动自动检查 | 强制更新（当前版本 < `min_version`）行为 |
 |---|---|---|
-| Windows / Linux / macOS | `taromesh-updater check/download` | 下载 zip → SHA-256 校验 → 原子替换绿色目录 → 重启服务 |
-| Android | Kotlin `UpdateManager.check` | 下载 APK → Rust 校验 SHA-256 → `FileProvider` + 系统安装器（侧载） |
-| iOS | Swift `UpdateManager.check` | **无法自更新**：仅提示并跳转 App Store |
-| OpenWrt | `taromesh-update check` | 下载 ipk → SHA-256 校验 → `opkg install` |
+| Windows / Linux / macOS | GUI 启动后异步调用 `taromesh-updater check` | 自动后台触发 `taromesh-updater download/apply`（下载→SHA-256→原子替换→重启服务；提权按平台弹 UAC/polkit/osascript） |
+| OpenWrt | 管理界面启动后异步请求更新入口 | 自动调用守护进程 `POST /api/update/apply` 在后台执行 `taromesh-update apply`（下载 ipk → SHA-256 → `opkg install` → 重启服务） |
+| Android | App 启动后异步 `UpdateManager.check` | 醒目且不可忽略的更新对话框，引导「立即更新」（下载 APK → Rust 校验 SHA-256 → 系统安装器侧载）或打开官网下载页 |
+| iOS | App 启动后异步 `UpdateManager.check` | 醒目更新提示，引导跳转清单链接（App Store/下载链接），缺失时回落官网下载页；**无法自更新** |
 
 ## 更新地址解析（唯一来源：Rust `client::config::resolve_update_base_url`）
 
-客户端默认只访问官方 taromesh-web：**`https://www.taromesh.com`**。该站点
+客户端默认只访问官方更新入口：**`https://update.taromesh.com`**（DNS 指向与官网相同的站点；官网 `https://www.taromesh.com` 可能因备案/网络环境不可达）。该站点
 通过 `/api/v1/update/*` 反向代理把请求转发到具体 web-server。这样：
 
 - 独立部署的用户即使自建 web-server 长期不升级或改了配置，客户端仍然能
@@ -35,7 +35,7 @@ TAROMESH 全平台（Windows / Linux / macOS / iOS / Android / OpenWrt）的自�
 优先级（非空才生效）：
 
 1. `$TAROMESH_AUTO_UPDATE` 环境变量（完整 base URL）。
-2. `config.ini` `[Service] auto_update_url`（默认 `https://www.taromesh.com`）。
+2. `config.ini` `[Service] auto_update_url`（默认 `https://update.taromesh.com`）。
 3. 官方默认地址（与 2 相同的常量 `DEFAULT_UPDATE_BASE_URL`）。
 4. 不会由 `control_server_url` 或 `signal` 推导。
 
@@ -83,8 +83,10 @@ TAROMESH 全平台（Windows / Linux / macOS / iOS / Android / OpenWrt）的自�
 signal=wss://signal.example.com:8081/ws
 # 独立部署控制面（可选）
 #control_server_url=https://web.example:7080
-# 自动更新入口：默认官方 taromesh-web；测试环境改成可达地址
-auto_update_url=https://www.taromesh.com
+# 自动更新入口：默认官方更新入口；测试环境改成可达地址
+auto_update_url=https://update.taromesh.com
+# 官方网站地址：点击左上角/关于页图标、下载客户端链接跳转用
+website_url=https://www.taromesh.com
 # 更新结束后保留更新目录（下载暂存/回滚备份），便于调试；默认 0=删除
 keep_update_files=0
 ```
@@ -101,6 +103,16 @@ channel=stable
 对应环境变量：`TAROMESH_UPDATE_ARTIFACT_DIR` / `TAROMESH_UPDATE_EXTERNAL_BASE_URL` /
 `TAROMESH_UPDATE_CHANNEL` / `TAROMESH_UPDATE_SIGNING_PUBLIC_KEY`（预留）。
 私有化自签证书可用 `TAROMESH_UPDATE_CA_FILE` 指定校验根证书。
+
+官网地址解析优先级：`TAROMESH_WEBSITE_URL` 环境变量 > `[Service] website_url` >
+`https://www.taromesh.com`。界面左上角/关于页图标与「下载客户端」链接均跳转到该地址
+（下载页为 `<website_url>/download`）。
+
+## 强制更新（服务端 `min_version`）
+
+清单 `min_version` 大于客户端当前版本（`current_version < min_version`）时视为强制更新。
+桌面端/OpenWrt 在后台自动完成更新，iOS/Android 以醒目提示引导用户更新。
+手动「检查更新」在请求失败时各平台统一展示失败原因，不会误报“已是最新版本”。
 
 ## 版本号单一来源
 
@@ -157,5 +169,7 @@ python scripts/ci/import-update-artifacts.py \
   --token <admin-session-token>
 ```
 
-`taromesh-web` 的下载页指向 `https://github.com/taromesh/taromesh/releases/latest`，
-无需额外部署；Vercel 推送暂缓。
+`taromesh-web` 的下载页指向 `https://github.com/huayii/taromesh/releases/latest`。
+`.github/workflows/deploy-web.yml` 在 `main` 变更 `taromesh-web/` 时通过 Vercel CLI
+发布生产版本；Vercel 项目的 `TAROMESH_API_BASE_URL` 指向官方 web-server，
+`www.taromesh.com` / `update.taromesh.com` 均解析到同一个 Vercel 项目。

@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node --test src/rdp/autoProfile.test.ts src/nav.test.ts",
+    "test": "node --test src/rdp/autoProfile.test.ts src/nav.test.ts src/publishProto.test.ts src/subnet.test.ts src/update.test.ts",
     "preview": "vite preview",
     "tauri": "tauri",
     "package": "node scripts/package.mjs --dist",

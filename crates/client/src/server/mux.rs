@@ -97,17 +97,23 @@ async fn handle(
         }
     }
 
-    if sni.is_some() {
-        // 有 SNI 且不是 TURN 主机名：一定是 HTTPS 反向代理。
+    let base = base_domain.trim().trim_matches('.').to_ascii_lowercase();
+    let sni_is_base = !base.is_empty()
+        && sni
+            .as_deref()
+            .is_some_and(|name| name.trim().trim_end_matches('.') == base);
+    if sni.is_some() && !(sni_is_base && turn_internal.is_some()) {
+        // 有 SNI 且既不是 TURN 主机名也不是需要嗅探的裸 base_domain：按 HTTPS 反向代理处理。
         return http::proxy_http(tls, manager, base_domain).await;
     }
 
-    // 无 SNI：客户端用 IP 连接（如 `turns:198.18.243.138:443`）。rustls
+    // 无 SNI（如 `turns:<ip>:443`）或 SNI 等于裸 base_domain（如 `turns:<base_domain>:8443`）：
+    // 先嗅探前 8 字节，命中 STUN magic cookie 则转发到内嵌 TURN。
     let mut prefix = Vec::with_capacity(8);
     sniff_prefix(&mut tls, &mut prefix).await?;
     if prefix.len() >= 8 && prefix[4..8] == STUN_MAGIC_COOKIE {
         if let Some(internal) = turn_internal {
-            info!(%internal, "TURN/TLS（无 SNI，按 STUN 报文识别）转发到内嵌 TURN");
+            info!(%internal, ?sni, "TURN/TLS（按 STUN 报文识别）转发到内嵌 TURN");
             return forward_turn(&mut tls, internal, &prefix).await;
         }
         warn!("检测到 TURN/TLS 报文，但 TURN 未启用，按 HTTP 处理");
@@ -239,8 +245,8 @@ mod tests {
             .expect("TURN 内部监听");
         let internal_addr = internal.local_addr().expect("TURN 内部地址");
         let turn_task = tokio::spawn(async move {
-            // 两次：一次带 SNI（turn.example.com，4 字节），一次无 SNI
-            for expected in [4usize, 8] {
+            // 三次：turn.example.com（4 字节）、无 SNI STUN（8 字节）、裸 base_domain STUN（8 字节）。
+            for expected in [4usize, 8, 8] {
                 let (mut socket, _) = internal.accept().await.expect("TURN 内部 accept");
                 let mut payload = vec![0u8; expected];
                 socket
@@ -251,9 +257,10 @@ mod tests {
             }
         });
 
-        // 证书覆盖本次实际会用到的名字：两个 DNS 名 + 回环 IP（无 SNI 用例
+        // 证书覆盖本次实际会用到的名字：三个 DNS 名 + 回环 IP（无 SNI 用例）。
         let key_pair = rcgen::KeyPair::generate().expect("生成密钥");
         let mut params = rcgen::CertificateParams::new(vec![
+            "example.com".to_owned(),
             "turn.example.com".to_owned(),
             expected_host.clone(),
         ])
@@ -339,6 +346,22 @@ mod tests {
             .await
             .expect("读 TURN 回显（无 SNI）");
         assert_eq!(echoed, allocate, "无 SNI 的 STUN 报文应走 TURN");
+
+        // 裸 base_domain（如 `turns:signal-bj.example.com:8443`）带 SNI 时也应嗅探 STUN 并走 TURN。
+        let tcp = tokio::net::TcpStream::connect(listen_addr)
+            .await
+            .expect("连接 443");
+        let base_name = ServerName::try_from("example.com").expect("base ServerName");
+        let mut tls = connector
+            .connect(base_name, tcp)
+            .await
+            .expect("裸 base_domain TLS 握手");
+        tls.write_all(&allocate).await.expect("写 STUN Allocate");
+        let mut echoed = [0u8; 8];
+        tls.read_exact(&mut echoed)
+            .await
+            .expect("读 TURN 回显（裸 base_domain）");
+        assert_eq!(echoed, allocate, "裸 base_domain 的 STUN 报文应走 TURN");
 
         backend_task.await.expect("HTTP 后端任务");
         turn_task.await.expect("TURN 回显任务");

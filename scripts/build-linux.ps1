@@ -44,11 +44,13 @@ param(
     # Only build/test the RDP host/client probe; do not build web-server/GUI.
     [switch]$RdpOnly,
 
-    # 静态服务器版（musl）：只产出 clientd + client-web。
+    # 静态服务器版（musl）：产出 clientd + client-web + web-server + signal。
     #
     # - 无 GLIBC 依赖（目标机可以是任意 x86_64 Linux）；
     # - 不带 RDP（不链接 libxcb/libasound，也不需要桌面环境）；
-    # - clientd 保留内嵌 TURN/HTTP 发布；client-web 是独立的管理界面进程。
+    # - clientd 保留内嵌 TURN/HTTP 发布；client-web 是独立的管理界面进程；
+    # - web-server / signal 是纯服务端 crate，同样按 AGENTS.md 的
+    #   「Linux 服务端发布一律 musl 静态」要求全静态链接。
     [switch]$Static,
     # 静态版目标 triple（缺省 x86_64-unknown-linux-musl）。
     [string]$MuslTarget = "x86_64-unknown-linux-musl"
@@ -87,11 +89,9 @@ try {
     # 前端构建产物都被 .gitignore 排除，但 rust-embed 在编译期读取：
     # - web/dist：web-server 的管理端；
     # - client-gui/ui-dist：client-web / openwrt-web 的管理界面 SPA。
-    $embeddedDirs = if ($Static) {
-        @("client-gui\ui-dist")
-    } else {
-        @("web\dist", "client-gui\ui-dist")
-    }
+    # web-server 用 rust-embed 把 web/dist 编进二进制；client-web 嵌入
+    # client-gui/ui-dist。两者都是 gitignore 产物，必须显式带上。
+    $embeddedDirs = @("web\dist", "client-gui\ui-dist")
     foreach ($relative in $embeddedDirs) {
         $dir = Join-Path $repo $relative
         if (-not (Test-Path $dir)) {
@@ -171,6 +171,10 @@ try {
         $muslEnv = "export PATH=`"`$HOME/.cargo/bin:`$PATH`"; export CC_x86_64_unknown_linux_musl=musl-gcc; export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc; "
         $staticBuild = "${muslEnv}cd `"$RemoteDir`" && ${envPrefix}(rustup target list --installed | grep -qx `"$MuslTarget`" || rustup target add `"$MuslTarget`") && cargo build --release --locked --target `"$MuslTarget`" --no-default-features --features `"server,web-ui`" -p client --bin clientd --bin client-web"
         Invoke-Remote $BuildHost $staticBuild
+        # web-server / signal 是纯服务端 crate（无 rdp feature），按同样的
+        # musl target 全静态链接，避免目标机 GLIBC 版本不匹配。
+        $staticServers = "${muslEnv}cd `"$RemoteDir`" && ${envPrefix}cargo build --release --locked --target `"$MuslTarget`" -p web-server -p signal"
+        Invoke-Remote $BuildHost $staticServers
         if (-not $SkipTests) {
             Write-Host "== [3/6] 运行静态版单元测试 ..." -ForegroundColor Cyan
             Invoke-Remote $BuildHost "${muslEnv}cd `"$RemoteDir`" && ${envPrefix}cargo test -p client --target `"$MuslTarget`" --no-default-features --features `"server,web-ui`" -- --test-threads=4"
@@ -224,7 +228,7 @@ try {
         Write-Host "== [5/6] 复制 Linux 产物回本机 $outDir ..." -ForegroundColor Cyan
         New-Item -ItemType Directory -Path $outDir -Force | Out-Null
         $bins = if ($Static) {
-            @("clientd", "client-web")
+            @("clientd", "client-web", "web-server")
         } elseif ($RdpOnly) {
             @("rdp-probe")
         } else {
@@ -277,6 +281,27 @@ try {
             )
             Write-Host "    归档：$artifactDir"
         }
+        if ($Static) {
+            # 安装程序：tar.gz + 自解压 .run（依赖/服务/配置/卸载器都在包里）。
+            $cargoToml = Get-Content (Join-Path $repo "Cargo.toml") -Raw
+            $version = if ($cargoToml -match '(?m)^version = "([^"]+)"') { $Matches[1] } else { "0.0.0" }
+            $arch = if ($MuslTarget -match "aarch64|arm64") { "aarch64" } else { "x86_64" }
+            Write-Host "== [5/6] 生成 Linux 安装程序（依赖/服务/卸载器）..." -ForegroundColor Cyan
+            & pwsh -NoProfile -File (Join-Path $repo "scripts/package-linux-installer.ps1") `
+                -Repo $repo -BinDir $outDir -OutDir $outDir -Version $version -Arch $arch
+            if ($LASTEXITCODE -ne 0) { throw "生成 Linux 安装程序失败" }
+        }
+        if (-not $Static -and -not $RdpOnly -and -not $SkipGui) {
+            # 桌面版：client（含 RDP）+ client-gui + 托盘 + 依赖检测。
+            $cargoToml = Get-Content (Join-Path $repo "Cargo.toml") -Raw
+            $version = if ($cargoToml -match '(?m)^version = "([^"]+)"') { $Matches[1] } else { "0.0.0" }
+            $hostArch = (& ssh -o BatchMode=yes $BuildHost "uname -m" 2>$null | Out-String).Trim()
+            $arch = if ($hostArch -match "aarch64|arm64") { "aarch64" } else { "x86_64" }
+            Write-Host "== [5/6] 生成 Linux 桌面版安装程序（GUI + RDP）..." -ForegroundColor Cyan
+            & pwsh -NoProfile -File (Join-Path $repo "scripts/package-linux-installer.ps1") `
+                -Desktop -Repo $repo -BinDir $outDir -OutDir $outDir -Version $version -Arch $arch
+            if ($LASTEXITCODE -ne 0) { throw "生成 Linux 桌面版安装程序失败" }
+        }
         Write-Host "    $outDir"
     } else {
         Write-Host "== [5/6] 跳过复制回本机" -ForegroundColor DarkGray
@@ -287,7 +312,7 @@ try {
         Invoke-Remote $DeployHost "mkdir -p taromesh-linux-bin"
         $localDir = if ($Static) { Join-Path $repo "dist\linux-static" } else { Join-Path $repo "dist\linux" }
         $deployBins = if ($Static) {
-            @("clientd", "client-web")
+            @("clientd", "client-web", "web-server")
         } elseif ($RdpOnly) {
             @("rdp-probe")
         } else {
@@ -303,11 +328,21 @@ try {
             $deployed += "taromesh-linux-bin/$bin"
         }
         # 只给**这次部署的产物**加执行位：目录里还跑着服务自己的运行时状态
-        # （taromesh.db / taromesh-identity.db / rdp-shared，通常由服务以 root
+        # （taromesh.db / rdp-shared，通常由服务以 root
         # 或别的用户身份创建），`chmod +x *` 会因无权限而整步失败，把一次
         # 成功的构建/部署判成失败。-f 让个别文件的权限问题不阻断流程。
         if ($deployed.Count -gt 0) {
             Invoke-Remote $DeployHost "chmod -f +x $($deployed -join ' ') || true; ls -lh taromesh-linux-bin"
+        }
+        if ($Static) {
+            # 安装程序也放到目标机，方便直接 `sudo sh taromesh-*.run` 验证。
+            $installers = Get-ChildItem $localDir -File |
+                Where-Object { $_.Name -like "taromesh-*-linux-*" }
+            foreach ($installer in $installers) {
+                & scp -o BatchMode=yes $installer.FullName "${DeployHost}:taromesh-linux-bin/$($installer.Name)"
+                if ($LASTEXITCODE -ne 0) { throw "部署 $($installer.Name) 失败" }
+                Invoke-Remote $DeployHost "chmod -f +x `"taromesh-linux-bin/$($installer.Name)`" || true"
+            }
         }
     } else {
         Write-Host "== [6/6] 跳过部署" -ForegroundColor DarkGray

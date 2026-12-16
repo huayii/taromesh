@@ -98,8 +98,14 @@ struct Inner {
     control_tx: StdMutex<Option<mpsc::Sender<Vec<u8>>>>,
     /// 控制流已就绪（`open_uni` 成功且魔数已写入）。
     control_ready: AtomicBool,
-    /// 对端在 `QuicHello` 里通告的能力。
-    caps: QuicCaps,
+    /// 对端在 `QuicHello` 里通告的能力。可后到/更新：只快照一次会让
+    /// 重建后迟到的 hello 永久失效，控制流再也起不来。
+    caps: StdMutex<QuicCaps>,
+    /// DATAGRAM 读循环是否已启动（caps 后到时只能补一次，不能重复 spawn）。
+    datagram_started: AtomicBool,
+    /// 测试用：控制流开流尝试次数（验证失败后可以重试）。
+    #[cfg(test)]
+    control_attempts: std::sync::atomic::AtomicUsize,
     /// 入站 DATAGRAM 通道（UDP 代理 / 未来 WireGuard/gotatun）。
     datagram_tx: Option<mpsc::Sender<(std::sync::Arc<str>, bytes::Bytes)>>,
 }
@@ -188,7 +194,10 @@ impl QuicSession {
                 dead: StdMutex::new(DeadSessions::default()),
                 control_tx: StdMutex::new(None),
                 control_ready: AtomicBool::new(false),
-                caps,
+                caps: StdMutex::new(caps),
+                datagram_started: AtomicBool::new(false),
+                #[cfg(test)]
+                control_attempts: std::sync::atomic::AtomicUsize::new(0),
                 datagram_tx,
             }),
         }
@@ -211,12 +220,27 @@ impl QuicSession {
 
     /// 启动对端能力对应的扩展通道（控制流 / DATAGRAM 接收）。
     pub fn start_extras(&self) {
-        if self.inner.caps.control {
+        let caps = *self.inner.caps.lock().expect("QUIC caps 锁中毒");
+        if caps.control {
             self.start_control_writer();
         }
-        if self.inner.caps.datagram {
+        if caps.datagram && !self.inner.datagram_started.swap(true, Ordering::AcqRel) {
             self.start_datagram_reader();
         }
+    }
+
+    /// 更新对端能力。`QuicHello` 可能在会话建好之后才到（尤其是
+    /// rebuild/rebind 之后），只快照一次会让控制流永远起不来，发布应答
+    /// 只能走 SCTP——而 relay-only 下 SCTP 通道当时可能还没就绪。
+    pub fn update_caps(&self, caps: QuicCaps) {
+        {
+            let mut guard = self.inner.caps.lock().expect("QUIC caps 锁中毒");
+            *guard = QuicCaps {
+                control: guard.control || caps.control,
+                datagram: guard.datagram || caps.datagram,
+            };
+        }
+        self.start_extras();
     }
 
     /// 控制流是否已就绪（可以安全地把控制帧改投 QUIC）。
@@ -235,7 +259,8 @@ impl QuicSession {
 
     /// UDP 业务能否走 QUIC DATAGRAM：对端能力 + 传输层协商都成立。
     pub fn datagram_ok(&self) -> bool {
-        self.inner.caps.datagram && self.inner.link.datagram_ready()
+        self.inner.caps.lock().expect("QUIC caps 锁中毒").datagram
+            && self.inner.link.datagram_ready()
     }
 
     /// 当前路径允许的单个 DATAGRAM 字节数。
@@ -255,14 +280,22 @@ impl QuicSession {
             return;
         }
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
-        *slot = Some(tx);
+        *slot = Some(tx.clone());
         drop(slot);
 
         let session = self.clone();
         tokio::spawn(async move {
+            #[cfg(test)]
+            session
+                .inner
+                .control_attempts
+                .fetch_add(1, Ordering::Relaxed);
             let (mut send, recv) = match session.inner.link.open_stream().await {
                 Ok(pair) => pair,
                 Err(error) => {
+                    // 放开槽位：迟到的 QuicHello / 下一次 start_extras 还能重试。
+                    // 旧实现把 `Some` 永久留在槽里，控制面此后只能走 SCTP。
+                    session.reset_control_writer(&tx);
                     tracing::debug!(%error, "QUIC 控制流打开失败，控制帧继续走 SCTP");
                     return;
                 }
@@ -270,6 +303,7 @@ impl QuicSession {
             // 本端不读对端在这个流上的方向；对端也不往这里写。
             drop(recv);
             if send.write_all(CONTROL_MAGIC).await.is_err() {
+                session.reset_control_writer(&tx);
                 return;
             }
             session.inner.control_ready.store(true, Ordering::Relaxed);
@@ -287,8 +321,29 @@ impl QuicSession {
                 }
             }
             session.inner.control_ready.store(false, Ordering::Relaxed);
+            // 流已结束：放开槽位，后续能力更新还有机会重开。
+            session.reset_control_writer(&tx);
             let _ = send.finish();
         });
+    }
+
+    /// 清掉控制流发送端槽位，使后续 `start_extras` 可以重新开流。
+    ///
+    /// 只在槽位仍指向本次尝试的 sender 时才清：并发出现的新尝试不能被误删。
+    fn reset_control_writer(&self, expected: &mpsc::Sender<Vec<u8>>) {
+        let mut slot = self.inner.control_tx.lock().expect("控制流锁中毒");
+        if slot
+            .as_ref()
+            .is_some_and(|current| current.same_channel(expected))
+        {
+            *slot = None;
+        }
+    }
+
+    /// 测试用：控制流开流尝试次数。
+    #[cfg(test)]
+    pub(crate) fn control_attempts(&self) -> usize {
+        self.inner.control_attempts.load(Ordering::Relaxed)
     }
 
     /// 读取对端发来的 DATAGRAM，转交给事件循环按 UDP 代理规则路由。

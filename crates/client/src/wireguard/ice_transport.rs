@@ -37,6 +37,15 @@ impl IceTransport {
     }
 
     /// 登记/更新某个 Peer 的 ICE 发送器。
+    /// 路径切换后移除旧端点：只 set 不 remove 会让路由表随抖动增长，
+    /// 且旧键可能继续命中已关闭的 socket。
+    pub fn remove_route(&self, peer: SocketAddr) {
+        self.routes
+            .lock()
+            .expect("ICE 路由锁中毒")
+            .remove(&peer);
+    }
+
     pub fn set_route(&self, peer: SocketAddr, ice: Arc<IceUdpSocket>) {
         self.routes
             .lock()
@@ -56,12 +65,18 @@ impl IceTransport {
     }
 
     fn send(&self, dest: SocketAddr, data: &[u8]) {
-        let ice = self
-            .routes
-            .lock()
-            .expect("ICE 路由锁中毒")
-            .get(&dest)
-            .cloned();
+        let routes = self.routes.lock().expect("ICE 路由锁中毒");
+        // 精确命中优先；未命中时**仅在只有一条路由时**兜底：gotatun 会按收到的
+        // 报文漫游 peer endpoint（宿主机 NAT/杂包会被误认），此时目标地址已不是
+        // 登记过的那个，按旧逻辑会**静默丢包**（表现就是组网 ping 长时间不通）。
+        // ponytail: 多 Peer 时不兜底（会把包发到别的会话 socket），需要时改成按
+        // peer 公钥分表。
+        let ice = match routes.get(&dest) {
+            Some(ice) => Some(Arc::clone(ice)),
+            None if routes.len() == 1 => routes.values().next().cloned(),
+            None => None,
+        };
+        drop(routes);
         if let Some(ice) = ice {
             ice.send_raw(dest, data);
         }

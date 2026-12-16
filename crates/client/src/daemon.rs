@@ -26,7 +26,7 @@ use client::{
         EndpointHelloState, SessionEnv, SessionManager, SessionUdpRegistry, TaggedUdpInbound,
     },
     storage::Database,
-    transport::local_candidate_ips,
+    transport::local_candidate_ips_effective,
     turn::TurnPacket,
     udp_proxy::{RoutedUdp, UdpProxyListener, UdpProxyTarget},
     wireguard::runtime::WireGuardRuntime,
@@ -42,24 +42,18 @@ fn local_peer_id() -> String {
     format!("a{suffix}")
 }
 
-/// 双写 writer：tracing 同时落到 stderr 与诊断文件。
+/// 双写 writer：tracing 同时落到 stderr 与诊断文件（按大小滚动备份）。
 struct TeeWriter {
-    file: std::sync::Arc<std::sync::Mutex<std::fs::File>>,
+    path: std::sync::Arc<std::path::PathBuf>,
 }
 
 impl std::io::Write for TeeWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         // 文件写失败不影响 stderr；stderr 在服务上下文里写失败也不影响文件。
-        if let Ok(mut file) = self.file.lock() {
-            let _ = file.write_all(buf);
-            let _ = file.flush();
-        }
+        let _ = common::log_rotate::append(&self.path, buf);
         std::io::stderr().write(buf)
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        if let Ok(mut file) = self.file.lock() {
-            let _ = file.flush();
-        }
         std::io::stderr().flush()
     }
 }
@@ -289,37 +283,41 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
     }
     let spec = effective.log_filter.clone();
     let filter = tracing_subscriber::EnvFilter::new(spec);
+    // 日志滚动策略来自 config.ini（默认 20m / 10 份备份），首次打开前生效。
+    common::log_rotate::configure(common::log_rotate::RotationPolicy {
+        max_size_bytes: effective.log_max_size,
+        max_backups: effective.log_max_backups,
+    });
     // 服务模式（SCM 拉起）stderr 无人接收，把 tracing 双写进诊断文件。
     match std::env::var("TAROMESH_LOG_FILE")
         .ok()
         .map(|path| path.trim().to_owned())
         .filter(|path| !path.is_empty())
     {
-        Some(path) => match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
-            Ok(file) => {
-                let file = std::sync::Arc::new(std::sync::Mutex::new(file));
-                // try_init：同一进程里重复 run_daemon（移动端宿主重启核心）
-                if tracing_subscriber::fmt()
-                    .with_env_filter(filter)
-                    .with_writer(move || TeeWriter {
-                        file: std::sync::Arc::clone(&file),
-                    })
-                    .try_init()
-                    .is_err()
-                {
-                    eprintln!("tracing subscriber 已安装，沿用现有配置");
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            match common::log_rotate::ensure_ready(&path) {
+                Ok(()) => {
+                    let path = std::sync::Arc::new(path);
+                    // try_init：同一进程里重复 run_daemon（移动端宿主重启核心）
+                    if tracing_subscriber::fmt()
+                        .with_env_filter(filter)
+                        .with_writer(move || TeeWriter {
+                            path: std::sync::Arc::clone(&path),
+                        })
+                        .try_init()
+                        .is_err()
+                    {
+                        eprintln!("tracing subscriber 已安装，沿用现有配置");
+                    }
+                }
+                Err(error) => {
+                    // 打不开诊断文件也不能让守护进程起不来：退回只写 stderr。
+                    eprintln!("打开 TAROMESH_LOG_FILE 失败（退回 stderr）: {error}");
+                    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
                 }
             }
-            Err(error) => {
-                // 打不开诊断文件也不能让守护进程起不来：退回只写 stderr。
-                eprintln!("打开 TAROMESH_LOG_FILE 失败（退回 stderr）: {error}");
-                let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
-            }
-        },
+        }
         None => {
             let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
         }
@@ -471,22 +469,40 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
         });
     }
 
-    // —— Peer 身份：命令行覆盖 / 本地持久化 / 服务端分配 ——
+    // —— SQLite 库：业务表与本端 Peer 身份同库，先于信令连接打开（身份要在
+    // 注册前读出、注册后写回）——
     let home = crate::cli::resolve_data_home(cli.home.as_deref(), effective.config_path.as_deref());
     if let Err(error) = std::fs::create_dir_all(&home) {
         warn!(%error, home = %home, "运行目录创建失败，继续使用");
     }
     info!(home = %home, "运行目录");
     crate::startup_error::set_home(&home);
-    let identity_db_path = env::var("TAROMESH_IDENTITY_DB").unwrap_or_else(|_| {
-        let name = std::path::Path::new(&effective.identity_database);
+    let db_path = env::var("TAROMESH_DB").unwrap_or_else(|_| {
+        let name = std::path::Path::new(&effective.database);
         if name.is_absolute() {
-            effective.identity_database.clone()
+            effective.database.clone()
         } else {
-            format!("{home}/{}", effective.identity_database)
+            format!("{home}/{}", effective.database)
         }
     });
-    let identity_db = Database::init(&identity_db_path).await?;
+    let database = Database::init(&db_path).await?;
+    // —— 升级迁移：旧版本把 Peer 身份单独存 `taromesh-identity.db`，合并后
+    // 首次启动把它搬进本库，避免老用户无谓换号；搬完删掉旧文件 ——
+    let legacy_identity = format!("{home}/taromesh-identity.db");
+    if database.migrate_legacy_identity(&legacy_identity).await? {
+        info!(legacy = %legacy_identity, "已从旧身份库迁移 Peer ID");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{legacy_identity}{suffix}"));
+        }
+    }
+    // —— 身份重置标记：移动端退出登录时会先停掉守护进程再写标记，本次
+    // 启动据此清除本端 Peer ID（下次注册向服务端申请新号），然后删掉标记 ——
+    let reset_marker = std::path::Path::new(&home).join("taromesh-reset-identity");
+    if reset_marker.exists() {
+        database.clear_peer_identity().await?;
+        let _ = std::fs::remove_file(&reset_marker);
+        info!("检测到身份重置标记，已清除本端 Peer ID");
+    }
     let now_secs = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -496,10 +512,10 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
     // 指定的 Peer ID（命令行 > 配置文件的 [Gui] node_id）覆盖本地保存的 ID
     let cli_node_id = effective.node_id.clone();
     if let Some(node_id) = cli_node_id.as_ref() {
-        identity_db.set_peer_identity(node_id, now_secs()).await?;
+        database.set_peer_identity(node_id, now_secs()).await?;
     }
     // 无参启动：沿用本地保存的 ID；都没有才是首次启动（向服务端申请）。
-    let requested_node_id = cli_node_id.clone().or(identity_db.peer_identity().await?);
+    let requested_node_id = cli_node_id.clone().or(database.peer_identity().await?);
     // 首次启动还没有正式 ID：先用一次性占位 ID 完成注册，再向服务端申请。
     let provisional_node_id = requested_node_id
         .clone()
@@ -647,7 +663,7 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
                         message: format!("该 ID 已被其它连接占用，已改用 {new_id}"),
                     });
                 }
-                identity_db.set_peer_identity(&new_id, now_secs()).await?;
+                database.set_peer_identity(&new_id, now_secs()).await?;
                 peer_id = new_id;
                 // 换了 ID 就要用新 ID 重新登记（Server 节点的身份也挂在
                 let outcome = register_again(
@@ -667,7 +683,7 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
                 if need_allocate {
                     // 服务端不可达：本地按同样规则兜底生成一个合规 ID
                     let fallback = local_peer_id();
-                    identity_db.set_peer_identity(&fallback, now_secs()).await?;
+                    database.set_peer_identity(&fallback, now_secs()).await?;
                     peer_id = fallback;
                     let outcome = register_again(
                         &mut ws,
@@ -691,7 +707,7 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
         }
     } else {
         // 用的是命令行/本地已有的 ID：确保它被持久化（下次无参启动沿用）。
-        identity_db.set_peer_identity(&peer_id, now_secs()).await?;
+        database.set_peer_identity(&peer_id, now_secs()).await?;
     }
     // 注册与 Peer ID 已就绪：清除上一次启动失败留下的错误标记，GUI 不再
     if !degraded_token {
@@ -705,16 +721,7 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
         }
     }
 
-    // —— 业务库：文件名跟着最终 Peer ID 走 ——
-    let db_path = env::var("TAROMESH_DB").unwrap_or_else(|_| {
-        let name = std::path::Path::new(&effective.database);
-        if name.is_absolute() {
-            effective.database.clone()
-        } else {
-            format!("{home}/{}", effective.database)
-        }
-    });
-    let database = Database::init(&db_path).await?;
+    // SQLite 库已在信令连接前打开（业务表与 Peer 身份同库）。
     let audit_sink = client::audit::AuditSink::start(database.clone(), effective.audit_enabled);
     client::audit::spawn_maintenance(database.clone());
     info!(%db_path, "SQLite 数据库已就绪");
@@ -1421,29 +1428,53 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
 
     // 会话共享环境：要绑定 socket 的本机地址 + 策略下发的 STUN/TURN 列表。
     let configured_relays = effective.relay_servers.clone();
+    // 测试/运维逃生口：TAROMESH_TURN_LIST 设置后**完全覆盖**其它来源，
+    // 不能与策略列表合并——否则 relay-only 测试会被带回其它 TURN 服务器，
+    // 跨服务器 CreatePermission 必然 443。
+    let relay_override = crate::turn::relay_override_from_env();
     let env_relays = common::relay_servers_from_env();
-    let relays = common::merge_relay_servers(
-        configured_relays
-            .iter()
-            .cloned()
-            .chain(env_relays.iter().cloned())
-            .chain(policy.relays.iter().cloned())
-            .chain(common::default_relay_servers()),
-    );
-    info!(
-        configured = configured_relays.len(),
-        env = env_relays.len(),
-        policy = policy.relays.len(),
-        effective = relays.len(),
-        urls = %relays
-            .iter()
-            .map(|relay| relay.url.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-        "中继列表已按优先级合并去重"
-    );
+    let relays = match relay_override.clone() {
+        Some(overrides) => {
+            info!(
+                overrides = overrides.len(),
+                "TAROMESH_TURN_LIST 覆盖生效：忽略 config/环境变量/UserPolicy/默认中继列表"
+            );
+            common::merge_relay_servers(overrides)
+        }
+        None => common::select_relay_servers(
+            configured_relays.iter().cloned(),
+            None,
+            env_relays.iter().cloned(),
+            policy.relays.iter().cloned(),
+            common::default_relay_servers(),
+        ),
+    };
+    if relay_override.is_none() {
+        info!(
+            configured = configured_relays.len(),
+            env = env_relays.len(),
+            policy = policy.relays.len(),
+            effective = relays.len(),
+            urls = %relays
+                .iter()
+                .map(|relay| relay.url.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            "中继列表已按优先级合并去重"
+        );
+    } else {
+        info!(
+            effective = relays.len(),
+            urls = %relays
+                .iter()
+                .map(|relay| relay.url.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            "中继列表使用 TAROMESH_TURN_LIST 覆盖"
+        );
+    }
     let session_env = SessionEnv {
-        local_ips: local_candidate_ips(&relays)?,
+        local_ips: local_candidate_ips_effective(&relays, &effective.wireguard_local_ip)?,
         relays,
         stuns: policy.stuns.clone(),
     };
@@ -1541,7 +1572,7 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
         let (port, (proto, addr)) = service;
         if proto == "udp" {
             udp_proxy_target.add_target(port, addr).await;
-        } else if matches!(proto.as_str(), "http" | "https") {
+        } else if common::is_web_publish_proto(&proto) {
             proxy_target.add_web_target(port, addr).await;
         } else {
             proxy_target.add_target(port, addr).await;
@@ -1682,7 +1713,6 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
         dynamic_drop,
         latency_probes,
         control_out,
-        peer_identity_db: std::sync::Arc::new(identity_db.clone()),
         service_event_tx: service_event_tx.clone(),
         config_path: effective.config_path.clone(),
         signal_url,

@@ -49,6 +49,13 @@ TAROMESH_PACKAGE_VARIANT?=compressed
 
 CARGO_BIN:=$(if $(TAROMESH_CARGO_OVERRIDE),$(TAROMESH_CARGO_OVERRIDE),$(HOME)/.cargo/bin/cargo)
 
+# Rust 工具链：固定 nightly 版本，不要用裸 +nightly。
+# sqlx 0.7.4（workspace 锁定的版本）与 Rust >=1.82 的 ! 类型推断变更不兼容，
+# 构建机默认 nightly（1.102）编译会报 "the trait bound !: Decode is not satisfied"。
+# nightly-2026-06-01（1.98）既满足 workspace 依赖的最低 1.95，又能编 sqlx 0.7.4。
+# 需要换版本时用 TAROMESH_RUST_NIGHTLY=... 覆盖。
+TAROMESH_RUST_NIGHTLY?=nightly-2026-06-01
+
 # cargo 产物目录放到 PKG_BUILD_DIR 之外（见 aarch64 变体的说明）：MIPS 一次
 # 全量重编更慢（还要 -Z build-std 现编 std），必须复用依赖缓存。
 TAROMESH_CARGO_TARGET_DIR?=$(HOME)/openwrt/cargo-target
@@ -97,7 +104,7 @@ define Build/Compile
 	  export CARGO_PROFILE_RELEASE_OPENWRT_CODEGEN_UNITS=1; \
 	  export CARGO_PROFILE_RELEASE_OPENWRT_PANIC=abort; \
 	  cd $(PKG_BUILD_DIR); \
-	  $(CARGO_BIN) +nightly build -j4 -Z build-std=std,panic_abort \
+	  $(CARGO_BIN) +$(TAROMESH_RUST_NIGHTLY) build -j4 -Z build-std=std,panic_abort \
 	    --profile $(TAROMESH_RUST_PROFILE) -p client --bin client \
 	    --no-default-features --features "$(TAROMESH_FEATURES)"; \
 	)

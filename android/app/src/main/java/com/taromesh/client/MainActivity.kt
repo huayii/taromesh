@@ -14,8 +14,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DeviceHub
@@ -23,12 +27,16 @@ import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -36,13 +44,18 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.taromesh.client.core.AppSettings
 import com.taromesh.client.core.I18n
+import com.taromesh.client.core.UpdateInfo
+import com.taromesh.client.core.UpdateManager
 import com.taromesh.client.rdp.RdpSession
 import com.taromesh.client.ui.AppViewModel
 import com.taromesh.client.ui.DiagnosticsScreen
@@ -52,6 +65,7 @@ import com.taromesh.client.ui.PublishScreen
 import com.taromesh.client.ui.TaroMeshTheme
 import com.taromesh.client.ui.RemoteDesktopScreen
 import com.taromesh.client.ui.SettingsScreen
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -150,6 +164,95 @@ private fun TaroMeshRoot(viewModel: AppViewModel) {
     }
     var tabKey by rememberSaveable { mutableStateOf(tabs.firstOrNull()?.key ?: "settings") }
     var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+
+    // 启动自动检查更新：有新版时醒目提示；强制更新（min_version）不可忽略，
+    // 引导用户下载安装（侧载 APK）或前往官网下载页。
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var pendingUpdate by remember { mutableStateOf<UpdateInfo?>(null) }
+    var updateBusy by remember { mutableStateOf(false) }
+    var updateStatus by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        val info = UpdateManager.check(context)
+        if (info.available) pendingUpdate = info
+    }
+
+    pendingUpdate?.let { info ->
+        val mandatory = info.mandatory
+        val version = info.latestVersion ?: ""
+        AlertDialog(
+            onDismissRequest = {
+                if (!mandatory && !updateBusy) pendingUpdate = null
+            },
+            title = {
+                Text(
+                    if (mandatory) I18n.t("Update required")
+                    else I18n.t("New version available: {version}", "version" to version)
+                )
+            },
+            text = {
+                Column {
+                    Text(
+                        I18n.t(
+                            "Please update to the latest version ({version}).",
+                            "version" to version,
+                        )
+                    )
+                    if (!info.notes.isNullOrBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(info.notes, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (mandatory) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            I18n.t("This update is mandatory to continue using the app."),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (updateStatus.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(updateStatus, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !updateBusy,
+                    onClick = {
+                        updateBusy = true
+                        updateStatus = I18n.t("Downloading and verifying…")
+                        scope.launch {
+                            try {
+                                UpdateManager.downloadAndInstall(context, info)
+                                updateStatus = I18n.t("Downloaded; complete installation from the system prompt")
+                                if (!mandatory) pendingUpdate = null
+                            } catch (error: Exception) {
+                                updateStatus = I18n.t("Update failed: {error}", "error" to error.message)
+                                // 侧载失败（未授权安装未知应用等）：引导到官网下载页。
+                                UpdateManager.openDownloadPage(context)
+                            } finally {
+                                updateBusy = false
+                            }
+                        }
+                    },
+                ) { Text(I18n.t("Update now")) }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { UpdateManager.openDownloadPage(context) }) {
+                        Text(I18n.t("Open download page"))
+                    }
+                    if (!mandatory) {
+                        TextButton(
+                            enabled = !updateBusy,
+                            onClick = { pendingUpdate = null },
+                        ) { Text(I18n.t("Later")) }
+                    }
+                }
+            },
+        )
+    }
 
     // 当前 tab 被配置禁用后，回到第一个可见入口。
     LaunchedEffect(tabs) {

@@ -16,21 +16,14 @@ fn log_line(dir: &std::path::Path, text: &str) {
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default();
     let line = format!("[{stamp}] {text}\n");
-    use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = file.write_all(line.as_bytes());
-    }
+    let _ = common::log_rotate::append(&path, line.as_bytes());
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(action) = args.first().map(String::as_str) else {
         eprintln!(
-            "用法: service-installer <install|restart|stop|status|uninstall> <服务目录> [--config <配置文件>] [--home <登录用户 HOME>] [--force] [--server] [--user-token <token>]"
+            "用法: service-installer <install|restart|stop|status|uninstall> <服务目录> [--config <配置文件>] [--data-dir <运行数据目录>] [--user <运行用户>] [--home <登录用户 HOME>] [--force] [--server] [--user-token <token>]"
         );
         return ExitCode::from(2);
     };
@@ -48,12 +41,18 @@ fn main() -> ExitCode {
 
     // 配置文件：绿色包里在服务目录的上一级（与 GUI 同级）。
     let mut config_path: Option<PathBuf> = None;
+    // 运行数据目录：安装程序把程序文件（只读）和 SQLite/日志/certs 分离
+    // 时显式传入；绿色包不传，沿用服务目录。
+    let mut data_dir: Option<PathBuf> = None;
     // 启动参数：服务器版要带 `--server --user-token <token>`。
     let mut launch_args: Vec<String> = Vec::new();
     let mut server_mode = false;
     let mut user_token: Option<String> = None;
     // macOS：GUI 提权安装时把登录用户的 HOME 传进来。服务仍以 root 运行
     let mut home: Option<String> = None;
+    // 显式指定服务运行用户（Linux 桌面安装器传入 SUDO_USER；否则从
+    // SUDO_USER/PKEXEC_UID 推导）。
+    let mut run_user: Option<String> = None;
     // `--force`：服务状态是 Running 但实际卡死（IPC 连不上）时的自救——
     let mut force = false;
     let mut rest = args[2..].iter();
@@ -66,8 +65,27 @@ fn main() -> ExitCode {
                 };
                 config_path = Some(PathBuf::from(value));
             }
+            "--data-dir" => {
+                let Some(value) = rest.next() else {
+                    eprintln!("--data-dir 缺少值");
+                    return ExitCode::from(2);
+                };
+                data_dir = Some(PathBuf::from(value));
+            }
             "--force" => force = true,
             "--server" => server_mode = true,
+            "--user" => {
+                let Some(value) = rest.next() else {
+                    eprintln!("--user 缺少值");
+                    return ExitCode::from(2);
+                };
+                let value = value.trim();
+                if value.is_empty() {
+                    eprintln!("--user 不能为空");
+                    return ExitCode::from(2);
+                }
+                run_user = Some(value.to_owned());
+            }
             "--home" => {
                 let Some(value) = rest.next() else {
                     eprintln!("--home 缺少值");
@@ -89,21 +107,45 @@ fn main() -> ExitCode {
         }
     }
 
-    // 配置：显式路径 > 服务目录的上一级（绿色包布局）。
+    // 运行数据目录（安装程序布局）；不存在就创建。后续日志也写到那里，
+    // 避免提权安装器往 Program Files 里写运行日志。
+    let data_dir = data_dir.map(|path| {
+        let path = std::path::absolute(&path).unwrap_or(path);
+        let _ = std::fs::create_dir_all(&path);
+        path
+    });
+    let log_dir = data_dir.clone().unwrap_or_else(|| dir.clone());
+
+    // 配置：显式路径 > 服务目录的上一级（绿色包布局）> 系统安装目录。
     let config_path = config_path
         .or_else(|| {
             dir.parent()
                 .map(|parent| parent.join(appconfig::CONFIG_FILE_NAME))
                 .filter(|path| path.exists())
         })
+        .or_else(|| appconfig::system_config_path().filter(|path| path.exists()))
         // --config 也可能是相对路径；服务的工作目录固定为 service/，必须存
         .map(|path| std::path::absolute(&path).unwrap_or(path));
     let config = match config_path.as_ref() {
         Some(path) => match appconfig::Config::load(path) {
             Ok(config) => Some(config),
             Err(error) => {
-                eprintln!("读取配置失败: {error:#}");
-                return ExitCode::FAILURE;
+                // 卸载/停止/查询必须能在配置被删坏时继续：服务名只由配置
+                // **路径**派生（instance_id），不依赖文件内容。安装/重启
+                // 仍要求配置可读，避免把错误配置带上线。
+                if matches!(action, "uninstall" | "stop" | "status") {
+                    log_line(
+                        &log_dir,
+                        &format!(
+                            "读取配置失败（{}），继续按配置路径处理: {error:#}",
+                            path.display()
+                        ),
+                    );
+                    None
+                } else {
+                    eprintln!("读取配置失败: {error:#}");
+                    return ExitCode::FAILURE;
+                }
             }
         },
         None => None,
@@ -131,7 +173,7 @@ fn main() -> ExitCode {
         launch_args.push(token);
     } else if server_mode {
         log_line(
-            &dir,
+            &log_dir,
             if has_token {
                 "Server 模式：按配置文件里的 user_token 注册（启动参数不再固化 token）"
             } else {
@@ -145,7 +187,7 @@ fn main() -> ExitCode {
         launch_args.push(path.to_string_lossy().into_owned());
     }
     log_line(
-        &dir,
+        &log_dir,
         &format!(
             "配置: path={:?} mode={} token={}",
             config_path
@@ -169,16 +211,25 @@ fn main() -> ExitCode {
             .unwrap_or(false)
     {
         log_line(
-            &dir,
+            &log_dir,
             "macOS：以 root 运行，HOME 使用调用方传入的登录用户目录",
         );
         None
     } else {
-        current_user()
+        run_user.or_else(current_user)
     };
     let mut spec = ServiceSpec::from_dir(&dir, user)
         .with_args(launch_args)
         .with_home(home);
+    // 安装程序布局：程序文件在只读目录，SQLite/日志/rdp-shared 落到运行
+    // 数据目录。显式传 `--home` 让守护进程不按可执行文件目录回退。
+    if let Some(path) = data_dir.as_ref() {
+        spec.working_dir = path.clone();
+        if !cfg!(target_os = "macos") {
+            spec.args.push("--home".to_owned());
+            spec.args.push(path.to_string_lossy().into_owned());
+        }
+    }
     if !instance.is_empty() {
         spec.name = format!("{}-{}", service::SERVICE_NAME, instance);
         if let Some(config) = config.as_ref() {
@@ -191,7 +242,7 @@ fn main() -> ExitCode {
         "install" | "restart" => {
             if force && action == "install" {
                 log_line(
-                    &dir,
+                    &log_dir,
                     "install --force：强制重启已安装的服务（停 → 必要时强杀 → 启动）",
                 );
             }
@@ -202,7 +253,7 @@ fn main() -> ExitCode {
             };
             outcome.map(|state| {
                 log_line(
-                    &dir,
+                    &log_dir,
                     &format!(
                         "{}完成：state={} platform={}",
                         if force || action == "restart" {
@@ -216,8 +267,8 @@ fn main() -> ExitCode {
                 );
                 // 恢复策略必须**写进安装日志**：上一版只打 tracing，安装器
                 match service::ensure_recovery(&spec) {
-                    Ok(()) => log_line(&dir, "失败恢复策略：已配置（异常退出后自动重启）"),
-                    Err(error) => log_line(&dir, &format!("失败恢复策略配置失败: {error:#}")),
+                    Ok(()) => log_line(&log_dir, "失败恢复策略：已配置（异常退出后自动重启）"),
+                    Err(error) => log_line(&log_dir, &format!("失败恢复策略配置失败: {error:#}")),
                 }
                 // 托盘程序与服务同权限：安装器已是管理员，直接拉起并注册登录
                 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -236,7 +287,7 @@ fn main() -> ExitCode {
         }
         "stop" => service::stop(&spec).map(|state| {
             log_line(
-                &dir,
+                &log_dir,
                 &format!(
                     "停止完成：state={} platform={}",
                     state.as_str(),
@@ -255,6 +306,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }),
         "uninstall" => service::uninstall(&spec).map(|_| {
+            #[cfg(windows)]
+            kill_processes_by_path(&spec.executable);
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             remove_tray(&instance);
             println!(
@@ -292,7 +345,7 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(error) => {
             // 失败也要留痕：提权进程没有控制台，不写日志就什么都查不到。
-            log_line(&dir, &format!("操作失败: {error:#}"));
+            log_line(&log_dir, &format!("操作失败: {error:#}"));
             eprintln!("操作失败: {error:#}");
             ExitCode::FAILURE
         }
@@ -345,6 +398,66 @@ fn remove_tray(instance: &str) {
         .args(["/Delete", "/TN", &tray_task_name(instance), "/F"])
         .creation_flags(0x0800_0000)
         .output();
+}
+
+/// 结束所有以指定可执行文件启动的进程（按完整路径匹配）。
+///
+/// 卸载时 SCM 只保证“删除注册项”；如果守护进程收尾超过 5 秒，或者服务
+/// 注册已经不存在、只剩孤儿进程，`client.exe` 会继续运行并锁住安装目录。
+/// `taskkill /IM client.exe` 名字太通用会误杀别的软件，所以这里用
+/// Toolhelp 快照按**完整路径**精确定位后终止。
+#[cfg(windows)]
+fn kill_processes_by_path(executable: &std::path::Path) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    let target = executable
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_lowercase();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry) == 0 {
+            CloseHandle(snapshot);
+            return;
+        }
+        loop {
+            let process = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                0,
+                entry.th32ProcessID,
+            );
+            if !process.is_null() {
+                let mut buffer = vec![0u16; 32 * 1024];
+                let mut length = buffer.len() as u32;
+                if QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) != 0 {
+                    let path = String::from_utf16_lossy(&buffer[..length as usize])
+                        .trim_start_matches(r"\\?\")
+                        .to_lowercase();
+                    if path == target {
+                        let _ = TerminateProcess(process, 1);
+                    }
+                }
+                CloseHandle(process);
+            }
+            if Process32NextW(snapshot, &mut entry) == 0 {
+                break;
+            }
+        }
+        CloseHandle(snapshot);
+    }
 }
 
 #[cfg(windows)]

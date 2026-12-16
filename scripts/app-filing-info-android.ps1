@@ -182,7 +182,7 @@ if ($m.Success) {
 $builtConfig = Join-Path $app "src/main/assets/config.ini"
 if (Test-Path $builtConfig) {
     $cfg = Read-Text $builtConfig
-    foreach ($key in @("signal", "auto_update_url", "control_server_url")) {
+    foreach ($key in @("signal", "auto_update_url", "website_url", "control_server_url")) {
         $v = Find-Value $cfg "(?m)^\s*$key\s*=\s*(\S+)"
         if ($v -and $v -notlike "#*") { $domains += $v }
     }

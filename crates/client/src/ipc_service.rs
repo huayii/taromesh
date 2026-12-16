@@ -535,9 +535,9 @@ fn normalize_publish(
         return Err(tr("Service name cannot be empty").to_owned());
     }
     let proto = proto.trim().to_ascii_lowercase();
-    if !matches!(proto.as_str(), "tcp" | "udp" | "http" | "https") {
+    if !matches!(proto.as_str(), "tcp" | "udp") && !common::is_web_publish_proto(&proto) {
         return Err(tf(
-            "Unsupported protocol: {proto} (only tcp / udp / http / https are supported)",
+            "Unsupported protocol: {proto} (only tcp / udp / http / https / ws / wss are supported)",
             &[("proto", &proto)],
         ));
     }
@@ -574,13 +574,14 @@ fn normalize_publish(
     ))
 }
 
-/// 归一化发布表单里的自定义域名：只有 HTTP/HTTPS 允许，逐个校验并去重。
+/// 归一化发布表单里的自定义域名：只有走泛域名入口的协议
+/// （HTTP/HTTPS/WS/WSS）允许，逐个校验并去重。
 fn normalize_publish_domains(proto: &str, domains: Vec<String>) -> Result<Vec<String>, String> {
     if domains.is_empty() {
         return Ok(Vec::new());
     }
-    if !matches!(proto, "http" | "https") {
-        return Err(tr("Only HTTP/HTTPS publishing can bind custom domains").to_owned());
+    if !common::is_web_publish_proto(proto) {
+        return Err(tr("Only HTTP/HTTPS/WS/WSS publishing can bind custom domains").to_owned());
     }
     let mut normalized: Vec<String> = Vec::new();
     for raw in domains {
@@ -896,10 +897,18 @@ async fn list_mesh_peers(inner: &Arc<Inner>) -> IpcResult {
     let snapshot = client::mesh_state::snapshot();
     tracing::info!(count = snapshot.len(), "mesh_peers 快照");
     for peer in snapshot {
-        let row = access_rows.iter().find(|row| {
-            routes.get(&row.id).map(String::as_str) == Some(peer.peer_id.as_str())
-                || (row.passive_service_id == peer.service_id && active(&row.state))
-        });
+        // 同一个 Peer 可能对应**多条**访问记录：用户重连过就会留下一条
+        // Stopped 的旧记录和一条 Connected 的新记录。这里必须优先取活的
+        // 那条 —— 原来的 `find` 按顺序取第一条，一旦旧的排在前面就会命中
+        // 已停止的记录，`include` 判成 false，列表里"已连上的对端"凭空消失
+        // （表现为：ping 已经通了，组网列表却显示未参与）。
+        let row = access_rows
+            .iter()
+            .filter(|row| {
+                routes.get(&row.id).map(String::as_str) == Some(peer.peer_id.as_str())
+                    || row.passive_service_id == peer.service_id
+            })
+            .max_by_key(|row| u8::from(active(&row.state)));
         // 又被心跳标成 live 而重新出现在「已参与」）；被动方只有运行期
         let include = match row {
             // 被动方：组网关系是否成立以 WireGuard 对端表为准，**不看**
@@ -2861,7 +2870,7 @@ async fn update_served_publish(
                 &[("id", &service_id)],
             )
         })?;
-    let web = matches!(service.proto.as_str(), "http" | "https");
+    let web = common::is_web_publish_proto(&service.proto);
     let mut new_port = 0u16;
     let mut new_cname = String::new();
     if web {
@@ -2940,7 +2949,7 @@ async fn update_served_publish(
                 port: new_port,
                 cname: new_cname.clone(),
                 domain: inner.service_manager.http_domain(),
-                web_port: if matches!(service.proto.as_str(), "http" | "https") {
+                web_port: if common::is_web_publish_proto(&service.proto) {
                     inner.service_manager.public_port_for(&service.proto)
                 } else {
                     0
@@ -3545,16 +3554,37 @@ mod tests {
         assert!(super::sample_range(200, 100, 16).is_empty());
     }
 
+    /// 泛域名入口的四种协议都接受；它们没有入口端口，`remoteport` 一律归一为 0。
     #[test]
     fn normalize_publish_accepts_web_protocols() {
-        for proto in ["http", "https", "HTTP", "HTTPS"] {
+        for proto in ["http", "https", "ws", "wss", "HTTP", "WS", "WSS"] {
             let (_, normalized, _, _, _, remoteport) =
                 normalize_publish("web", proto, "127.0.0.1", 8080, "peer-b", 0)
-                    .expect("http/https 发布应被接受");
-            assert!(normalized == "http" || normalized == "https");
-            assert_eq!(remoteport, 0, "Web 发布入口端口固定为 0");
+                    .unwrap_or_else(|error| panic!("{proto} 发布应被接受: {error}"));
+            assert_eq!(normalized, proto.to_ascii_lowercase());
+            assert_eq!(remoteport, 0, "Web/WSS 发布入口端口固定为 0");
         }
         assert!(normalize_publish("web", "smtp", "127.0.0.1", 25, "peer-b", 0).is_err());
+        assert!(normalize_publish("web", "", "127.0.0.1", 25, "peer-b", 0).is_err());
+    }
+
+    /// WS/WSS 与 HTTP/HTTPS 一样可以绑定自定义域名；tcp/udp 一律拒绝。
+    #[test]
+    fn normalize_publish_domains_accepts_websocket_protocols() {
+        for proto in ["http", "https", "ws", "wss"] {
+            let domains = super::normalize_publish_domains(
+                proto,
+                vec!["Chat.Example.com".to_owned(), "chat.example.com".to_owned()],
+            )
+            .unwrap_or_else(|error| panic!("{proto} 应允许自定义域名: {error}"));
+            assert_eq!(
+                domains,
+                vec!["chat.example.com".to_owned()],
+                "去重 + 小写归一"
+            );
+        }
+        assert!(super::normalize_publish_domains("tcp", vec!["a.example.com".to_owned()]).is_err());
+        assert!(super::normalize_publish_domains("udp", vec!["a.example.com".to_owned()]).is_err());
     }
 
     /// 探针回填：`take` 之后表里必须已移除，回填发生在**锁外**。
@@ -3614,6 +3644,54 @@ mod tests {
             ..rdp.clone()
         };
         assert!(!is_rdp_access(&mesh));
+    }
+
+    /// 回归：同一 Peer 有多条访问记录时，必须挑**活的那条**。
+    ///
+    /// 用户重连会留下一条 Stopped 的旧记录 + 一条 Connected 的新记录，两条都
+    /// 路由到同一个 Peer。旧实现用 `find` 取第一条，若旧的排在前面就会命中
+    /// 已停止的记录，于是"已经 ping 得通"的对端在组网列表里被过滤掉。
+    #[test]
+    fn mesh_row_prefers_active_access_record() {
+        let peer_id = "a20039";
+        let rows = vec![
+            AccessService {
+                id: 1,
+                name: "wireguard1".into(),
+                passive_service_id: "468581085".into(),
+                password: "123456".into(),
+                local_port: 1,
+                state: "Stopped".into(),
+                exinfo: String::new(),
+                updated_at: 0,
+            },
+            AccessService {
+                id: 4,
+                name: "wgmesh".into(),
+                passive_service_id: "526407995".into(),
+                password: "123456".into(),
+                local_port: 2,
+                state: "Connected".into(),
+                exinfo: String::new(),
+                updated_at: 0,
+            },
+        ];
+        let routes: std::collections::HashMap<i64, String> = [
+            (1_i64, peer_id.to_owned()),
+            (4_i64, peer_id.to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let pick = |state: &str| state == service_state::CONNECTED || state == service_state::CONNECTING;
+        let row = rows
+            .iter()
+            .filter(|row| {
+                routes.get(&row.id).map(String::as_str) == Some(peer_id)
+                    || row.passive_service_id == "526407995"
+            })
+            .max_by_key(|row| u8::from(pick(&row.state)))
+            .expect("必须选中一条记录");
+        assert_eq!(row.id, 4, "必须选中 Connected 的那条");
     }
 
     /// 组网状态的 JSON 形状是 GUI 的契约：running/virtual_ip 必须稳定。

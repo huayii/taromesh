@@ -38,8 +38,7 @@ object NativeBridge {
      *
      * 返回 JSON：`{"update_base_url": "…"|null, "disabled_reason": "loopback"|
      * "not_configured"|null}`。Kotlin 侧据此发起网络请求，真正做到与桌面端
-     * 同源（`TAROMESH_AUTO_UPDATE` > `auto_update_url` > control_server_url
-     * 推导 > signal 推导）。
+     * 同源（`TAROMESH_AUTO_UPDATE` > `auto_update_url` > 官方默认地址）。
      */
     @JvmStatic
     external fun updateBaseUrl(configPath: String): String

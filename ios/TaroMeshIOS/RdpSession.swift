@@ -25,7 +25,9 @@ final class RdpSession: ObservableObject {
     /// 用户是否手动改过名称：没改过时随最近连接/ID 自动刷新默认名。
     var connectNameTouched = false
     /// 编码偏好。与 macOS 端一致：局域网默认 JPEG 92（RGB，文字最清晰）；
-    @Published var codecPreference = "jpeg"
+    /// 编码档位："auto"（默认，交给被控端按链路选）/ "jpeg" / "h264"。
+    /// 与桌面端三档（自动 / JPEG / H.264）保持一致。
+    @Published var codecPreference = "auto"
     /// 远端音频（被控端麦克风，单向）。默认开启，无音频源时自动静默。
     @Published var audioEnabled = true {
         didSet { audio.isEnabled = audioEnabled }
@@ -254,7 +256,14 @@ final class RdpSession: ObservableObject {
             }
             // 与桌面端一致：先 set_codec 锁住编码（避免 quality>=90 时
             let canH264 = codecs.contains("h264") || serverCodec == "h264"
-            let codec = (codecPreference == "h264" && canH264) ? "h264" : "jpeg"
+            // 三档语义：auto 把选择权交回被控端；手动锁定则如实下发，
+            // 被控端编不出来会自己退回 JPEG，不会黑屏。
+            let codec: String
+            switch codecPreference {
+            case "h264": codec = canH264 ? "h264" : "jpeg"
+            case "jpeg": codec = "jpeg"
+            default: codec = "auto"
+            }
             // 与桌面端一致：先 set_codec 锁住编码。
             sendControl(["type": "set_codec", "codec": codec])
         case "control":

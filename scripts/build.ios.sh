@@ -30,6 +30,14 @@ REMOTE_DIR="${TAROMESH_IOS_DIR:-${TAROMESH_MACOS_DIR:-taromesh-macos}}"
 NODE_BIN="${TAROMESH_MACOS_NODE_BIN:-/usr/local/bin}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
+# Windows 上从 pwsh/CMD 调用时 PATH 里没有 Git Bash 的 /usr/bin，
+# find/scp/tar/sort/du 会命中 Windows 自带工具（find.exe 报 "Parameter format
+# not correct"；sort.exe 不认 -u）。这里把 /usr/bin 提到最前，保证同步/打包用的
+# 都是 MSYS/GNU 工具；macOS/Linux 上 /usr/bin 本就在 PATH 中，此调整无副作用。
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*) export PATH="/usr/bin:/bin:$PATH" ;;
+esac
+
 # 版本号单一真源：同步到 project.yml / Info.plist 等清单，源码同步到 Mac 前完成。
 if command -v node >/dev/null 2>&1; then
   node "$REPO/scripts/sync-version.mjs"
@@ -111,8 +119,16 @@ if [ "$SKIP_SYNC" -eq 0 ]; then
   trap cleanup_sync EXIT
 
   files="$(git ls-files -co --exclude-standard | while IFS= read -r f; do [ -e "$f" ] && printf '%s\n' "$f"; done)"
+  # Windows 上从 pwsh/CMD 调用时 PATH 里 C:\Windows\system32 的 find.exe 可能
+  # 抢占 Git Bash 的 GNU find（报 "FIND: Parameter format not correct"）；
+  # 先探测 --version（GNU find 支持，Windows find.exe 不支持），不行就用
+  # /usr/bin/find（Git Bash 自带；macOS/Linux 上 /usr/bin/find 本就是系统 find）。
+  FIND_BIN="find"
+  if ! find --version >/dev/null 2>&1; then
+    if [ -x /usr/bin/find ]; then FIND_BIN="/usr/bin/find"; fi
+  fi
   if [ -f web/dist/index.html ]; then
-    extra="$(find web/dist -type f | sed 's#^\./##')"
+    extra="$("$FIND_BIN" web/dist -type f | sed 's#^\./##')"
     files="$(printf '%s\n%s\n' "$files" "$extra" | sort -u)"
   fi
   # 开发 CA 是公开证书、且被 .gitignore 忽略：显式带上，供 iOS 包内分发。

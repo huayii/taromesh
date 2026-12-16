@@ -91,18 +91,30 @@ class RdpSession(private val repository: TaroMeshRepository) {
     /** UI 把 SurfaceView 的 Surface 交进来（H.264 解码输出）。 */
     fun attachSurface(surface: android.view.Surface?) = video.attach(surface)
 
-    /** 偏好的编码（"jpeg" / "h264"）；hello 时据此锁定，运行期可随时切换。 */
-    @Volatile private var codecPreference = "jpeg"
+    /**
+     * 偏好的编码：`"auto"`（默认，交给被控端按链路选）/ `"jpeg"` / `"h264"`。
+     * 与桌面端三档（自动 / JPEG / H.264）保持一致。
+     */
+    @Volatile private var codecPreference = "auto"
 
-    /** 运行期切换编码（被控端支持热切）。 */
+    private val _codecPreferenceFlow = MutableStateFlow("auto")
+    /** 用户选择的编码档位（auto/jpeg/h264），供界面回显。 */
+    val codecPreferenceFlow: StateFlow<String> = _codecPreferenceFlow
+
+    /** 运行期切换编码（被控端支持热切）。`auto` 把选择权交回被控端。 */
     fun setCodec(name: String) {
-        codecPreference = name
+        val normalized = if (name == "jpeg" || name == "h264") name else "auto"
+        codecPreference = normalized
+        _codecPreferenceFlow.value = normalized
         sendControl(JSONObject().apply {
             put("type", "set_codec")
-            put("codec", name)
+            put("codec", normalized)
         })
-        _notice.value =
-            if (name == "h264") I18n.t("Switched to Smooth (H.264)") else I18n.t("Switched to Sharp (JPEG)")
+        _notice.value = when (normalized) {
+            "h264" -> I18n.t("Switched to Smooth (H.264)")
+            "jpeg" -> I18n.t("Switched to Sharp (JPEG)")
+            else -> I18n.t("Codec back to auto")
+        }
     }
 
     @Volatile private var socket: WebSocket? = null
@@ -298,7 +310,13 @@ class RdpSession(private val repository: TaroMeshRepository) {
                     (0 until codecs.length()).map { codecs.optString(it) }
                 val serverCodec = objectValue.optString("codec")
                 val supportsH264 = available.contains("h264") || serverCodec == "h264"
-                val chosen = if (codecPreference == "h264" && supportsH264) "h264" else "jpeg"
+                // 三档语义：auto 把选择权交回被控端（不覆盖它的自动选择）；
+                // 手动锁定则如实下发，被控端编不出来会自己退回 JPEG。
+                val chosen = when (codecPreference) {
+                    "h264" -> if (supportsH264) "h264" else "jpeg"
+                    "jpeg" -> "jpeg"
+                    else -> "auto"
+                }
                 sendControl(JSONObject().apply {
                     put("type", "set_codec")
                     put("codec", chosen)

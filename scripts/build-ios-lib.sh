@@ -73,7 +73,9 @@ if ! rustup target list --installed 2>/dev/null | grep -qx "$TRIPLE"; then
   rustup target add "$TRIPLE"
 fi
 
-cargo build -p client --lib "${PROFILE_ARGS[@]}" --target "$TRIPLE"
+# macOS 自带 bash 3.2：set -u 下空数组 "${arr[@]}" 会报 unbound variable，
+# Debug 构建（无 --release）必须用 `${arr[@]+"${arr[@]}"}` 的兼容写法。
+cargo build -p client --lib ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} --target "$TRIPLE"
 
 mkdir -p "$SRC/target/ios-lib"
 cp "$SRC/target/$TRIPLE/$PROFILE_DIR/libclient.a" "$SRC/target/ios-lib/libclient.a"

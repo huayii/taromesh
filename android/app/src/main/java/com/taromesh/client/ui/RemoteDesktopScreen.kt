@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import com.taromesh.client.core.I18n
+import com.taromesh.client.core.UpdateManager
 import com.taromesh.client.rdp.FileChannel
 import com.taromesh.client.rdp.RemoteFile
 import kotlinx.coroutines.launch
@@ -100,6 +101,7 @@ private fun nextDefaultRdpName(names: List<String>): String {
 
 @Composable
 private fun ConnectForm(viewModel: AppViewModel, state: RdpSession.State) {
+    val context = LocalContext.current
     var serviceId by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     /** 连接记录的显示名称（默认 RdpN，用户可改；不能为空）。 */
@@ -180,6 +182,10 @@ private fun ConnectForm(viewModel: AppViewModel, state: RdpSession.State) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Spacer(Modifier.height(4.dp))
+                TextButton(onClick = { UpdateManager.openDownloadPage(context) }) {
+                    Text(I18n.t("Download client"))
+                }
             }
         }
 
@@ -315,6 +321,9 @@ private fun ConnectedView(
 
     val remoteSize by session.remoteSize.collectAsState()
     val codec by session.codec.collectAsState()
+    // 用户选择的编码档位（auto/jpeg/h264）：与桌面端三档一致，与「实际在传的
+    // 编码」codec 区分开——自动档下 codec 由被控端决定。
+    val codecPreference by session.codecPreferenceFlow.collectAsState()
     var audioOn by remember { mutableStateOf(session.audioEnabled) }
     val remoteWidth = remoteSize.first
     val remoteHeight = remoteSize.second
@@ -493,10 +502,25 @@ private fun ConnectedView(
                     audioOn = !audioOn
                     session.audioEnabled = audioOn
                 }) { Text(if (audioOn) I18n.t("Snd") else I18n.t("Mute")) }
-                // 与桌面端「画面偏好」对齐：JPEG=清晰优先，H.264=流畅优先。
+                // 编码三档（自动 / JPEG / H.264）：点一下在 自动 → JPEG → H.264
+                // 之间循环，与桌面端的编码选择保持一致。
                 SmallFloatingActionButton(onClick = {
-                    session.setCodec(if (codec == 4) "jpeg" else "h264")
-                }) { Text(if (codec == 4) I18n.t("Smooth") else I18n.t("Sharp")) }
+                    session.setCodec(
+                        when (codecPreference) {
+                            "auto" -> "jpeg"
+                            "jpeg" -> "h264"
+                            else -> "auto"
+                        },
+                    )
+                }) {
+                    Text(
+                        when (codecPreference) {
+                            "jpeg" -> "JPEG"
+                            "h264" -> "H264"
+                            else -> I18n.t("Auto")
+                        },
+                    )
+                }
                 SmallFloatingActionButton(onClick = { showFiles = true }) { Text(I18n.t("Files")) }
                 // 左键按住（拖拽/框选）：再点一次松开。
                 SmallFloatingActionButton(

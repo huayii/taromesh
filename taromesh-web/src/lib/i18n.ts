@@ -259,7 +259,7 @@ const zh = {
     notesTitle: "部署要点",
     notes: [
       "Signal 服务仅社区版进行分布式部署时才需要。独立部署版客户端直接连接 web-server，只需把 [Service] control_server_url 配置为你部署的 web-server 地址；API 与 WebSocket 都直连该地址。",
-      "自动更新入口默认指向官方 taromesh-web（https://www.taromesh.com），由它转发到你的 web-server；也可在 config.ini 覆盖。",
+      "自动更新入口默认指向官方更新入口（https://update.taromesh.com），由它转发到你的 web-server；也可在 config.ini 覆盖。",
       "完全内网 / 离线环境可关闭自动更新，只需保证客户端能访问你的控制面与中继。",
       "建议用 Caddy / Nginx 前置 HTTPS 并自动签发证书，暴露 7080。",
       "生产环境请修改默认管理员口令，并定期备份 web-server 的 SQLite 数据库。",
@@ -666,7 +666,7 @@ const en: typeof zh = {
     notesTitle: "Deployment notes",
     notes: [
       "The Signal service is only required for distributed community deployments. A standalone deployment connects clients directly to web-server: set [Service] control_server_url to your web-server address and both API and WebSocket go straight there.",
-      "Auto-update points at the official taromesh-web (https://www.taromesh.com) by default, which forwards to your web-server; override it in config.ini if needed.",
+      "Auto-update points at the official update entry (https://update.taromesh.com) by default, which forwards to your web-server; override it in config.ini if needed.",
       "Fully offline / intranet deployments can disable auto-update; clients only need to reach your control plane and relay.",
       "Put Caddy / Nginx in front for automatic HTTPS with signed certificates on port 7080.",
       "Change the default admin password and back up the web-server SQLite database regularly.",

@@ -2,19 +2,13 @@
 #![cfg(any(target_os = "ios", target_os = "macos"))]
 
 use std::ffi::c_char;
-use std::io::Write;
 use std::sync::Once;
 
 /// 把一行诊断写入 NE 日志文件（appex 的 stderr 不进统一日志，panic 只能落盘）。
 fn append_log(text: &str) {
     if let Ok(path) = std::env::var("TAROMESH_LOG_FILE") {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let _ = writeln!(file, "{text}");
-        }
+        let line = format!("{text}\n");
+        let _ = common::log_rotate::append(std::path::Path::new(&path), line.as_bytes());
     }
 }
 

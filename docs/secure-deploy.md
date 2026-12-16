@@ -143,6 +143,11 @@ tls_key_file=certs/dev-server.key
   配置文件中的值优先于 `TAROMESH_LOG`（client-gui 用 `[Gui] loglevel`，
   守护进程用 `[Service] loglevel`），例如 `loglevel=debug` 或
   `loglevel=client::signal=trace,info`。
+- 客户端诊断日志默认按大小滚动（全平台一致：Windows/Linux/macOS/OpenWrt/
+  Android/iOS）：`[Service] log_max_size`（默认 `20m`，支持 `k/m/g` 后缀）
+  超过后自动改为带 UTC 时间戳后缀的备份 `<日志名>.YYYYMMDD-HHMMSS`
+  （同秒追加 `-N`），`[Service] log_max_backups` 控制最多保留的备份个数
+  （默认 10，超出自动删除最旧；`0` = 不保留备份）。
 
 客户端连接 WSS：
 

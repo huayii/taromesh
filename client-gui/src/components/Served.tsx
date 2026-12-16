@@ -5,6 +5,7 @@ import { confirmDialog, openExternalUrl } from "../platform";
 import type { BandwidthRate, ServedPublish } from "../types";
 import { Card, Pager, usePaged } from "./ui";
 import { t } from "../i18n";
+import { isTlsWebProto, isWebProto, webDefaultPort } from "../publishProto";
 
 /** 速率文本：0 显示 "—"，其余按 KB/s / MB/s。 */
 function formatRate(value: number): string {
@@ -14,15 +15,10 @@ function formatRate(value: number): string {
   return `${value} B/s`;
 }
 
-function isWebProto(proto: string): boolean {
-  return proto === "http" || proto === "https";
-}
-
 /** 非 80/443 部署时补上端口（与发布方 GUI 的显示保持一致）。 */
 function webPortSuffix(service: ServedPublish): string {
-  const port = service.proto === "https" ? service.https_port : service.http_port;
-  const defaultPort = service.proto === "https" ? 443 : 80;
-  return port && port !== defaultPort ? `:${port}` : "";
+  const port = isTlsWebProto(service.proto) ? service.https_port : service.http_port;
+  return port && port !== webDefaultPort(service.proto) ? `:${port}` : "";
 }
 
 /** 泛域名访问地址；未分配短码时返回空串。 */

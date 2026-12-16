@@ -1176,33 +1176,38 @@ mod imp {
             xml_escape(&spec.working_dir.to_string_lossy())
         ));
         // 以装它的用户运行，并把 HOME 显式带进环境：IPC 的 Unix socket 在
+        let home_env = spec
+            .user
+            .as_deref()
+            .and_then(user_home)
+            .or_else(|| {
+                spec.home
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            });
         if let Some(user) = spec.user.as_deref() {
             plist.push_str(&format!(
                 "  <key>UserName</key><string>{}</string>\n",
                 xml_escape(user)
             ));
-            if let Some(home) = user_home(user) {
-                plist.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
-                plist.push_str(&format!(
-                    "    <key>HOME</key><string>{}</string>\n",
-                    xml_escape(&home)
-                ));
-                plist.push_str("  </dict>\n");
-            }
-        } else if let Some(home) = spec
-            .home
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            // 仍以 root 运行（组网需要建 utun），但把 HOME 指向登录用户：
-            plist.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
+        }
+        // launchd 没有控制台：诊断日志同样落 service 目录（与 Windows/Linux 一致），
+        // 由守护进程按 config.ini 的 log_max_size/log_max_backups 滚动。
+        let log_path = spec.working_dir.join("service-daemon.log");
+        plist.push_str("  <key>EnvironmentVariables</key>\n  <dict>\n");
+        if let Some(home) = home_env.as_deref() {
             plist.push_str(&format!(
                 "    <key>HOME</key><string>{}</string>\n",
                 xml_escape(home)
             ));
-            plist.push_str("  </dict>\n");
         }
+        plist.push_str(&format!(
+            "    <key>TAROMESH_LOG_FILE</key><string>{}</string>\n",
+            xml_escape(&log_path.to_string_lossy())
+        ));
+        plist.push_str("  </dict>\n");
         plist.push_str("  <key>RunAtLoad</key><true/>\n");
         plist.push_str("  <key>KeepAlive</key><true/>\n");
         plist.push_str("  <key>ProcessType</key><string>Background</string>\n");

@@ -3,48 +3,28 @@ import { Card } from "./ui";
 import { invokeTauri, isTauri } from "../platform";
 import { t } from "../i18n";
 import type { AppConfig } from "../types";
-
-/** `taromesh-updater check --output json` / web-server check 的返回结构。 */
-type UpdateCheck = {
-  update_available: boolean;
-  latest_version?: string;
-  min_version?: string;
-  notes?: string;
-  url?: string;
-  url_type?: string;
-  mandatory?: boolean;
-  message?: string;
-};
-
-/** 官方 taromesh-web 默认更新入口（与 Rust `DEFAULT_UPDATE_BASE_URL` 一致）。 */
-const DEFAULT_UPDATE_BASE_URL = "https://www.taromesh.com";
-
-/**
- * 浏览器版更新入口：`auto_update_url` > 官方 taromesh-web 默认地址。
- *
- * 桌面 Tauri 直接走 Rust `taromesh-updater`；这里只服务于 OpenWrt/无头 Web。
- * 不再由 `signal` / `control_server_url` 推导（信令节点与自建 web-server
- * 都不是稳定的更新源）。
- */
-function updateBaseUrl(value: string): string {
-  const trimmed = (value ?? "").trim().replace(/\/+$/, "");
-  return trimmed || DEFAULT_UPDATE_BASE_URL;
-}
-
-/** 浏览器环境下的平台候选（OpenWrt 的嵌入式 Web 版优先，再回退 Linux）。 */
-const BROWSER_PLATFORMS = ["openwrt", "linux"];
+import {
+  checkBrowserUpdate,
+  normalizeUpdateCheck,
+  resolveUpdateBaseUrl,
+  type UpdateCheck,
+} from "../update";
 
 /**
  * 软件更新面板：显示当前版本、检查是否有新版本，并按平台处理「更新」。
  *
- * - 桌面（Tauri）：调用 `taromesh-updater`（check/download）自动更新；
- * - 浏览器（OpenWrt 无头 Web 版）：由 `signal` 推导更新地址，直接查询
- *   web-server 的 `/api/v1/update/check`；有新版时提供「前往下载」链接
- *   （实际安装由设备上的 `taromesh-update apply` 完成）。
+ * - 桌面（Tauri）：调用 `taromesh-updater`（check/download/apply）；
+ * - 浏览器（OpenWrt 无头 Web 版）：请求更新入口 `/api/v1/update/check`，
+ *   有新版时调用守护进程 `/api/update/apply` 在后台执行 `taromesh-update apply`。
  *
  * 更新是旁路操作，不触碰数据面（见 AGENTS.md 传输效率红线）。
  */
-export default function UpdatePanel(props: { config: AppConfig | null; version: string }) {
+export default function UpdatePanel(props: {
+  config: AppConfig | null;
+  version: string;
+  /** 浏览器版是否可以后台调用设备上的自动更新器（OpenWrt）。 */
+  canApplyBrowserUpdate?: boolean;
+}) {
   const [info, setInfo] = useState<UpdateCheck | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -52,38 +32,36 @@ export default function UpdatePanel(props: { config: AppConfig | null; version: 
 
   const checkDesktop = async () => {
     const raw = await invokeTauri<string>("update_check");
-    const parsed = JSON.parse(raw) as UpdateCheck;
+    const parsed = normalizeUpdateCheck(JSON.parse(raw), props.version);
     setInfo(parsed);
     setMessage(parsed.update_available ? "" : parsed.message ?? t("You are on the latest version"));
   };
 
   const checkBrowser = async () => {
-    const base = updateBaseUrl(props.config?.auto_update_url ?? "");
-    for (const platform of BROWSER_PLATFORMS) {
-      const url = `${base}/api/v1/update/check?platform=${platform}&arch=&channel=stable&current_version=${encodeURIComponent(props.version)}`;
-      try {
-        const response = await fetch(url);
-        if (!response.ok) continue;
-        const parsed = (await response.json()) as UpdateCheck;
-        if (parsed.update_available) {
-          setInfo(parsed);
-          const raw = parsed.url ?? "";
-          const resolved = raw.startsWith("http") ? raw : `${base}${raw.startsWith("/") ? "" : "/"}${raw}`;
-          setDownloadUrl(resolved);
-          return;
-        }
-      } catch {
-        // 忽略单个平台探测失败，继续尝试下一个。
-      }
+    const base = resolveUpdateBaseUrl(props.config?.auto_update_url);
+    const parsed = await checkBrowserUpdate(base, props.version);
+    if (!parsed) {
+      setInfo(null);
+      setDownloadUrl(null);
+      setMessage(t("You are on the latest version"));
+      return;
     }
-    setInfo(null);
-    setMessage(t("You are on the latest version"));
+    setInfo(parsed);
+    const raw = parsed.url ?? "";
+    if (!raw) {
+      setDownloadUrl(null);
+    } else if (raw.startsWith("http://") || raw.startsWith("https://")) {
+      setDownloadUrl(raw);
+    } else {
+      setDownloadUrl(`${base}${raw.startsWith("/") ? "" : "/"}${raw}`);
+    }
   };
 
   const check = async () => {
     setBusy(true);
     setMessage("");
     setDownloadUrl(null);
+    setInfo(null);
     try {
       if (isTauri()) {
         await checkDesktop();
@@ -91,7 +69,7 @@ export default function UpdatePanel(props: { config: AppConfig | null; version: 
         await checkBrowser();
       }
     } catch (error) {
-      setMessage(String(error));
+      setMessage(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
     }
@@ -104,10 +82,38 @@ export default function UpdatePanel(props: { config: AppConfig | null; version: 
       const result = await invokeTauri<string>("update_apply");
       setMessage(result || t("Restarting to finish the update, please wait…"));
     } catch (error) {
-      setMessage(String(error));
+      setMessage(error instanceof Error ? error.message : String(error));
       setBusy(false);
     }
   };
+
+  /** OpenWrt：让守护进程在后台拉起 `taromesh-update apply`。 */
+  const applyBrowser = async () => {
+    setBusy(true);
+    setMessage(t("Starting the background update, please wait…"));
+    try {
+      const response = await fetch("/api/update/apply", { method: "POST" });
+      if (!response.ok) {
+        const text = await response.text().catch(() => "");
+        throw new Error(text || t("Update check returned HTTP {code}", { code: response.status }));
+      }
+      const parsed = (await response.json()) as { accepted?: boolean; message?: string };
+      if (parsed.accepted === false) {
+        setMessage(parsed.message ?? t("An update is already in progress"));
+        return;
+      }
+      setMessage(t("Background update started; the device will restart the service automatically."));
+    } catch (error) {
+      setMessage(
+        t("Failed to start the background update: {error}", {
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+      setBusy(false);
+    }
+  };
+
+  const canApplyBrowser = props.canApplyBrowserUpdate ?? false;
 
   return (
     <Card title={t("Software Update")} hint={t("Current version v{version}", { version: props.version })} icon="info">
@@ -126,6 +132,15 @@ export default function UpdatePanel(props: { config: AppConfig | null; version: 
               <button
                 type="button"
                 onClick={apply}
+                disabled={busy}
+                className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-brand-700 disabled:opacity-50"
+              >
+                {t("Update now to v{version}", { version: info.latest_version ?? "" })}
+              </button>
+            ) : canApplyBrowser ? (
+              <button
+                type="button"
+                onClick={applyBrowser}
                 disabled={busy}
                 className="rounded-lg bg-brand-600 px-4 py-2 text-sm font-medium text-white shadow-sm transition hover:bg-brand-700 disabled:opacity-50"
               >
@@ -154,9 +169,15 @@ export default function UpdatePanel(props: { config: AppConfig | null; version: 
         {message ? <p className="text-xs text-ink-500">{message}</p> : null}
         {!isTauri() && info?.update_available ? (
           <p className="text-xs text-ink-500">
-            {t("Note: for headless/OpenWrt environments, download and run ")}
-            <code>taromesh-update apply</code>
-            {t(" on the device.")}
+            {canApplyBrowser
+              ? t("Supported on this device: the backend downloads, verifies and installs the update, then restarts the service.")
+              : t("Note: for headless/OpenWrt environments, download and run ")}
+            {!canApplyBrowser ? (
+              <>
+                <code>taromesh-update apply</code>
+                {t(" on the device.")}
+              </>
+            ) : null}
           </p>
         ) : null}
       </div>

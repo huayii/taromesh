@@ -15,6 +15,9 @@ pub mod internal_token;
 /// Peer 身份的持有证明（控制面签发 `X-Peer-Signature`，Web Server 校验）。
 pub mod peer_auth;
 
+/// 诊断日志按大小滚动 + 时间戳备份 + 保留个数上限（全平台共用）。
+pub mod log_rotate;
+
 /// 节点类型：普通节点。
 pub const NODE_TYPE_NODE: &str = "node";
 
@@ -27,6 +30,26 @@ pub const PROVISIONAL_PEER_ID_PREFIX: &str = "tmp-";
 /// 该 Peer ID 是否只是占位用的临时 ID。
 pub fn is_provisional_peer_id(peer_id: &str) -> bool {
     peer_id.trim().starts_with(PROVISIONAL_PEER_ID_PREFIX)
+}
+
+/// 发布服务协议：是否走 Server 的泛域名入口（HTTP/HTTPS/WS/WSS）。
+///
+/// 这四类协议都由 80/443 的反向代理按 Host 路由到发布方回环端口，不占
+/// 公网动态端口、不建防火墙规则、没有入口端口可改。WS/WSS 的握手就是
+/// HTTP 升级请求，数据面复用同一条 TCP 双向透传，入口侧无需区分。
+pub fn is_web_publish_proto(proto: &str) -> bool {
+    matches!(
+        proto.trim().to_ascii_lowercase().as_str(),
+        "http" | "https" | "ws" | "wss"
+    )
+}
+
+/// 发布服务协议：是否使用 TLS 泛域名入口（HTTPS/WSS，都落在 443）。
+pub fn is_tls_publish_proto(proto: &str) -> bool {
+    matches!(
+        proto.trim().to_ascii_lowercase().as_str(),
+        "https" | "wss"
+    )
 }
 
 /// 语义版本字符串比较（`major.minor.patch[-pre][+build]`）。
@@ -335,6 +358,31 @@ pub fn merge_relay_servers(servers: impl IntoIterator<Item = RelayServer>) -> Ve
     merged
 }
 
+/// 计算一次会话最终使用的中继列表。
+///
+/// - `override_list = Some(...)`：测试/运维逃生口，**完全覆盖** config、
+///   环境变量、UserPolicy 与全局默认，避免 relay-only 测试被策略列表
+///   带回其它 TURN 服务器（跨服务器权限必然 443）；
+/// - `None`：按 config → env → policy → default 的顺序合并去重。
+pub fn select_relay_servers(
+    configured: impl IntoIterator<Item = RelayServer>,
+    override_list: Option<Vec<RelayServer>>,
+    env_servers: impl IntoIterator<Item = RelayServer>,
+    policy: impl IntoIterator<Item = RelayServer>,
+    defaults: impl IntoIterator<Item = RelayServer>,
+) -> Vec<RelayServer> {
+    if let Some(list) = override_list {
+        return merge_relay_servers(list);
+    }
+    merge_relay_servers(
+        configured
+            .into_iter()
+            .chain(env_servers)
+            .chain(policy)
+            .chain(defaults),
+    )
+}
+
 /// 「全局默认」中继列表——**故意为空**。
 pub fn default_relay_servers() -> Vec<RelayServer> {
     Vec::new()
@@ -351,6 +399,77 @@ mod default_relay_tests {
             default_relay_servers().is_empty(),
             "default_relay_servers 不应内置任何固定中继地址（防跨服务器中继失配）"
         );
+    }
+
+    fn relay(url: &str) -> RelayServer {
+        RelayServer {
+            url: url.to_owned(),
+            username: "u".to_owned(),
+            credential: "p".to_owned(),
+        }
+    }
+
+    /// 属性测试：只要给了 override，最终列表必须**只**来自 override，
+    /// 不能被 config/env/policy/default 重新带回来；且 URL 去重、顺序保持。
+    #[test]
+    fn property_override_relay_list_is_exclusive() {
+        let sources = [
+            relay("turn:cfg.example:3478?transport=udp"),
+            relay("turn:env.example:3478?transport=udp"),
+            relay("turn:policy.example:3478?transport=udp"),
+            relay("turn:default.example:3478?transport=udp"),
+        ];
+        for keep in 1..=4 {
+            let overrides: Vec<_> = (1..=keep)
+                .map(|index| relay(&format!("turn:override{index}.example:3478?transport=udp")))
+                .collect();
+            let selected = select_relay_servers(
+                sources.to_vec(),
+                Some(overrides.clone()),
+                sources.to_vec(),
+                sources.to_vec(),
+                sources.to_vec(),
+            );
+            assert_eq!(selected, overrides, "override 必须完全覆盖其它来源");
+            assert!(
+                selected
+                    .iter()
+                    .all(|relay| relay.url.starts_with("turn:override")),
+                "不得混入 config/env/policy/default"
+            );
+        }
+    }
+
+    /// 属性测试：没有 override 时按 config → env → policy → default 合并，
+    /// 同一 URL 只保留最先出现的一条。
+    #[test]
+    fn property_merge_order_without_override() {
+        let configured = relay("turn:a.example:3478?transport=udp");
+        let env = relay("turn:b.example:3478?transport=udp");
+        let policy = vec![
+            relay("turn:a.example:3478?transport=udp"),
+            relay("turn:c.example:3478?transport=udp"),
+        ];
+        let defaults = vec![relay("turn:d.example:3478?transport=udp")];
+        let selected = select_relay_servers(
+            vec![configured.clone()],
+            None,
+            vec![env.clone()],
+            policy,
+            defaults,
+        );
+        let urls: Vec<_> = selected.iter().map(|relay| relay.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "turn:a.example:3478?transport=udp",
+                "turn:b.example:3478?transport=udp",
+                "turn:c.example:3478?transport=udp",
+                "turn:d.example:3478?transport=udp",
+            ]
+        );
+        assert_eq!(selected[0], configured, "config 必须排在最前");
+        assert_eq!(selected[1], env, "env 次之");
     }
 }
 
@@ -744,6 +863,33 @@ pub fn normalize_custom_domain(value: &str) -> Option<String> {
         }
     }
     Some(domain)
+}
+
+#[cfg(test)]
+mod publish_proto_tests {
+    use super::*;
+
+    /// 四类泛域名协议都判为 Web 发布，其余协议一律不是。
+    #[test]
+    fn web_publish_proto_covers_http_https_ws_wss() {
+        for proto in ["http", "https", "ws", "wss", "WS", "Wss"] {
+            assert!(is_web_publish_proto(proto), "{proto} 应走泛域名入口");
+        }
+        for proto in ["tcp", "udp", "", "smtp", "ftp"] {
+            assert!(!is_web_publish_proto(proto), "{proto} 不应走泛域名入口");
+        }
+    }
+
+    /// 只有 HTTPS/WSS 落在 443 的 TLS 入口，WS 与 HTTP 落在 80。
+    #[test]
+    fn tls_publish_proto_is_https_and_wss_only() {
+        for proto in ["https", "wss", "WSS"] {
+            assert!(is_tls_publish_proto(proto), "{proto} 应走 443");
+        }
+        for proto in ["http", "ws", "tcp", "udp"] {
+            assert!(!is_tls_publish_proto(proto), "{proto} 应走 80 或动态端口");
+        }
+    }
 }
 
 #[cfg(test)]

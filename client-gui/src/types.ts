@@ -506,8 +506,10 @@ export interface AppConfig {
   page_size: number;
   /** 信令服务器地址。 */
   signal: string;
-  /** 自动更新入口（默认官方 taromesh-web，由其转发到 web-server）。 */
+  /** 自动更新入口（默认官方更新入口，由其转发到 web-server）。 */
   auto_update_url: string;
+  /** 官方网站地址（左上角/关于页图标、下载客户端链接跳转用）。 */
+  website_url: string;
   /** 二级私有化控制面地址；非空 = 独立部署（不显示会员/VIP 标识）。 */
   control_server_url: string;
   /** 绑定的用户 Token（服务器模式必填）。 */
@@ -610,6 +612,8 @@ export interface WireguardConfig {
 /** 内网穿透（发布服务）`[Publish]` 段。 */
 export interface PublishConfig {
   enabled: boolean;
+  /** 是否在协议列表里露出 WS/WSS（默认 false，仅 TCP/UDP/HTTP/HTTPS）。 */
+  show_advanced_protocols: boolean;
 }
 
 /** 内置 `_rdp` 服务的 `[Rdp]` 段。 */

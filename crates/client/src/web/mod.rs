@@ -123,7 +123,8 @@ pub async fn start(
             .route(
                 "/api/router/packages",
                 get(api_router_packages).post(api_router_package_change),
-            );
+            )
+            .route("/api/update/apply", post(api_update_apply));
     }
     let app = app
         .fallback(assets::static_handler)
@@ -281,7 +282,15 @@ async fn api_config_get(State(state): State<WebState>) -> Response {
         "loglevel": config.gui.loglevel,
         "page_size": config.gui.page_size,
         "signal": config.service.signal,
-        "auto_update_url": config.service.auto_update_url,
+        // 与桌面端/守护进程同源：环境变量覆盖 > 配置 > 官方默认地址。
+        "auto_update_url": appconfig::resolve_update_base_url(
+            std::env::var("TAROMESH_AUTO_UPDATE").ok().as_deref(),
+            &config.service.auto_update_url,
+        ),
+        "website_url": appconfig::resolve_website_url(
+            std::env::var("TAROMESH_WEBSITE_URL").ok().as_deref(),
+            &config.service.website_url,
+        ),
         "control_server_url": config.service.control_server_url,
         "user_token": config.service.user_token,
         "relay_servers": config.service.relay_servers,
@@ -332,6 +341,7 @@ async fn api_config_get(State(state): State<WebState>) -> Response {
         },
         "publish": {
             "enabled": config.publish.enabled,
+            "show_advanced_protocols": config.publish.show_advanced_protocols,
         },
         "rdp": {
             // OpenWrt 不提供远程桌面。
@@ -358,29 +368,10 @@ async fn api_config_get(State(state): State<WebState>) -> Response {
     .into_response()
 }
 
-/// 写入配置：接收扁平的 JSON patch，按已知键映射到 `config.ini` 的段/键。
-async fn api_config_save(State(state): State<WebState>, body: String) -> Response {
-    let Some(path) = state.config_path.as_ref() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            tr("Configuration file does not exist"),
-        )
-            .into_response();
-    };
-    let patch: serde_json::Value = match serde_json::from_str(&body) {
-        Ok(patch) => patch,
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                tf(
-                    "Invalid configuration format: {error}",
-                    &[("error", &error.to_string())],
-                ),
-            )
-                .into_response();
-        }
-    };
-
+/// 把配置 JSON patch 映射成 `config.ini` 的 (段, 键, 值) 写入列表。
+///
+/// 独立成纯函数：每个键落在哪个段由这里唯一决定，便于对映射做单测。
+fn config_patch_to_writes(patch: &serde_json::Value) -> Vec<(String, String, String)> {
     // (section, key, value)
     let mut writes: Vec<(String, String, String)> = Vec::new();
     let push_str =
@@ -419,17 +410,12 @@ async fn api_config_save(State(state): State<WebState>, body: String) -> Respons
             push_str(&mut writes, "Wireguard", "mtu", &mtu.to_string());
         }
     }
-    if let Some(enabled) = patch
-        .get("publish")
-        .and_then(|publish| publish.get("enabled"))
-        .and_then(|value| value.as_bool())
-    {
-        push_str(
-            &mut writes,
-            "Publish",
-            "enabled",
-            if enabled { "1" } else { "0" },
-        );
+    if let Some(publish) = patch.get("publish") {
+        for key in ["enabled", "show_advanced_protocols"] {
+            if let Some(value) = publish.get(key).and_then(|value| value.as_bool()) {
+                push_str(&mut writes, "Publish", key, if value { "1" } else { "0" });
+            }
+        }
     }
     if let Some(http) = patch.get("http") {
         if let Some(enabled) = http.get("enabled").and_then(|value| value.as_bool()) {
@@ -502,6 +488,33 @@ async fn api_config_save(State(state): State<WebState>, body: String) -> Respons
         }
     }
 
+    writes
+}
+
+/// 写入配置：接收扁平的 JSON patch，按已知键映射到 `config.ini` 的段/键。
+async fn api_config_save(State(state): State<WebState>, body: String) -> Response {
+    let Some(path) = state.config_path.as_ref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            tr("Configuration file does not exist"),
+        )
+            .into_response();
+    };
+    let patch: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(patch) => patch,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                tf(
+                    "Invalid configuration format: {error}",
+                    &[("error", &error.to_string())],
+                ),
+            )
+                .into_response();
+        }
+    };
+
+    let writes = config_patch_to_writes(&patch);
     if writes.is_empty() {
         return Json(serde_json::json!({ "saved": false, "reason": tr("Nothing to save") }))
             .into_response();
@@ -928,6 +941,76 @@ async fn api_router_packages() -> Response {
     json_result(router::packages_list().await)
 }
 
+/// 后台执行 OpenWrt 自动更新脚本（下载/校验/opkg 安装，独立于数据面）。
+///
+/// 前端的「检查更新」与启动自动检查在需要强制/一键更新时调用这里；
+/// 更新脚本重启服务会导致本连接断开，客户端随后重新连接即可。
+#[cfg(feature = "openwrt-web")]
+async fn api_update_apply(State(state): State<WebState>) -> Response {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return Json(serde_json::json!({
+            "accepted": false,
+            "message": tr("An update is already in progress"),
+        }))
+        .into_response();
+    }
+    let script = PathBuf::from("/usr/sbin/taromesh-update");
+    if !script.is_file() {
+        RUNNING.store(false, Ordering::SeqCst);
+        return (
+            StatusCode::NOT_FOUND,
+            tr("The update script is not installed on this device"),
+        )
+            .into_response();
+    }
+    let mut command = std::process::Command::new(&script);
+    command.arg("apply");
+    if let Some(path) = state.config_path.as_ref() {
+        command.env("TAROMESH_CONFIG", path);
+    }
+    // 输出落日志文件，便于排查（脚本本身只写 stdout）。
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/taromesh-update.log")
+        .ok();
+    match log.and_then(|file| file.try_clone().ok()) {
+        Some(file) => {
+            if let Ok(stderr) = file.try_clone() {
+                command.stdout(std::process::Stdio::from(file));
+                command.stderr(std::process::Stdio::from(stderr));
+            }
+        }
+        None => {
+            command.stdout(std::process::Stdio::null());
+            command.stderr(std::process::Stdio::null());
+        }
+    }
+    command.stdin(std::process::Stdio::null());
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                RUNNING.store(false, Ordering::SeqCst);
+            });
+            Json(serde_json::json!({ "accepted": true })).into_response()
+        }
+        Err(error) => {
+            RUNNING.store(false, Ordering::SeqCst);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                tf(
+                    "Failed to start the updater: {error}",
+                    &[("error", &error.to_string())],
+                ),
+            )
+                .into_response()
+        }
+    }
+}
+
 #[cfg(feature = "openwrt-web")]
 #[derive(Deserialize)]
 struct PackageBody {
@@ -1031,4 +1114,59 @@ async fn api_router_settings_set(
         "restart_required": restart_required,
     }))
     .into_response()
+}
+#[cfg(test)]
+mod config_patch_tests {
+    use super::*;
+
+    /// 转成 `(段, 键) -> 值`，方便按段/键断言。
+    fn writes_map(
+        writes: &[(String, String, String)],
+    ) -> std::collections::HashMap<(String, String), String> {
+        writes
+            .iter()
+            .map(|(section, key, value)| ((section.clone(), key.clone()), value.clone()))
+            .collect()
+    }
+
+    /// `[Publish]` 的开关必须落到 Publish 段：布尔写成 1/0。
+    #[test]
+    fn publish_switches_map_to_publish_section() {
+        let writes = config_patch_to_writes(&serde_json::json!({
+            "publish": { "enabled": false, "show_advanced_protocols": true }
+        }));
+        let map = writes_map(&writes);
+        assert_eq!(
+            map.get(&("Publish".into(), "enabled".into()))
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            map.get(&("Publish".into(), "show_advanced_protocols".into()))
+                .map(String::as_str),
+            Some("1"),
+        );
+
+        let writes = config_patch_to_writes(&serde_json::json!({
+            "publish": { "show_advanced_protocols": false }
+        }));
+        let map = writes_map(&writes);
+        assert_eq!(
+            map.get(&("Publish".into(), "show_advanced_protocols".into()))
+                .map(String::as_str),
+            Some("0"),
+        );
+        // 没给的键不该凭空生成写入。
+        assert!(!map.contains_key(&("Publish".into(), "enabled".into())));
+    }
+
+    /// 未知键静默忽略，不产生写入。
+    #[test]
+    fn unknown_keys_are_dropped() {
+        let writes = config_patch_to_writes(&serde_json::json!({
+            "publish": { "nonsense": true },
+            "unknown_top_level": 1,
+        }));
+        assert!(writes.is_empty());
+    }
 }

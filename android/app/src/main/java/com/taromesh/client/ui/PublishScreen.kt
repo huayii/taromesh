@@ -176,6 +176,7 @@ fun PublishScreen(viewModel: AppViewModel) {
             initial = editing,
             servers = viewModel.servers,
             busy = viewModel.busy,
+            showAdvancedProtocols = viewModel.features.showAdvancedProtocols,
             onDismiss = { showEditor = false },
             onSave = { id, name, proto, addr, port, peerId, remotePort ->
                 if (id == null) {
@@ -248,6 +249,7 @@ private fun PublishEditorDialog(
     initial: PublishService?,
     servers: List<ServerInfo>,
     busy: Boolean,
+    showAdvancedProtocols: Boolean,
     onDismiss: () -> Unit,
     onSave: (String?, String, String, String, Int, String, Int) -> Unit,
 ) {
@@ -257,7 +259,16 @@ private fun PublishEditorDialog(
     var localPort by remember { mutableStateOf(initial?.localPort?.toString().orEmpty()) }
     var remotePeer by remember { mutableStateOf(initial?.remotePeerId.orEmpty()) }
     var remotePort by remember { mutableStateOf(initial?.remotePort?.toString().orEmpty()) }
-    val protos = listOf("tcp", "udp", "http", "https")
+    // WS/WSS 默认隐藏：与桌面端一致，[Publish] show_advanced_protocols=1 才放出。
+    // 编辑既有 WS/WSS 服务时即使开关关闭也要保留它自己那一项。
+    val protos = buildList {
+        addAll(listOf("tcp", "udp", "http", "https"))
+        if (showAdvancedProtocols) {
+            addAll(listOf("ws", "wss"))
+        } else if (proto == "ws" || proto == "wss") {
+            add(proto)
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,

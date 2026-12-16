@@ -107,7 +107,6 @@ signal=wss://signal.example.com/ws
 mode=server
 user_token=<控制面用户 Token>
 database=taromesh.db
-identity_database=taromesh-identity.db
 ipc_port=7420
 
 [Wireguard]
@@ -307,3 +306,58 @@ GUI 首页因此显示“虚拟 IP 未就绪”。重新安装/启动服务后 `
 应出现 `taromeshwg`，IPC 的 `wireguard.running=true`，并且
 `service/service-daemon.log` 会生成（systemd 的 journal 里仍有同样的
 完整日志，但不再要求用户去翻 journal）。
+
+## 安装程序（推荐给服务器部署）
+
+静态构建产物可以直接打成带安装/卸载程序的发布包：
+
+```bash
+# Linux 本机
+pwsh -File scripts/build.ps1 -Platform linux -Static -Package
+
+# Windows 开发机（SSH 到 Linux 构建机）
+pwsh -File scripts/build-linux.ps1 -Static
+```
+
+产物：
+
+```text
+dist/linux-static/taromesh-<版本>-linux-x86_64.tar.gz
+dist/linux-static/taromesh-<版本>-linux-x86_64.run
+```
+
+安装/卸载：
+
+```bash
+sudo sh taromesh-<版本>-linux-x86_64.run          # 或解压后 sudo sh install.sh
+sudo sh taromesh-<版本>-linux-x86_64.run --lang=en
+sudo /opt/taromesh/uninstall.sh                   # 保留配置/数据
+sudo /opt/taromesh/uninstall.sh --purge           # 全删
+```
+
+安装脚本会自动识别 apt/dnf/yum/zypper/pacman/apk/opkg 安装依赖，并按
+systemd / OpenRC / SysV 注册服务；升级时先卸载旧程序、保留配置与数据。
+详见 [`docs/installers.md`](installers.md)。
+
+## Linux 桌面版（client + 远程桌面）
+
+非静态构建（需要图形会话与 GTK/WebKitGTK 运行环境）：
+
+```powershell
+# Windows 开发机 -> Linux 构建机
+pwsh -File scripts/build-linux.ps1 -BuildHost <linux-host>
+
+# Linux 本机
+pwsh -File scripts/build.ps1 -Platform linux -Package
+```
+
+产物：
+
+```text
+dist/linux/taromesh-desktop-<版本>-linux-x86_64.tar.gz
+dist/linux/taromesh-desktop-<版本>-linux-x86_64.run
+```
+
+安装器会检测 x86_64/glibc/systemd/目标用户的图形会话，并按发行版自动安装
+GTK3/WebKitGTK 4.1/XCB/ALSA/FFmpeg 等依赖；服务以桌面登录用户运行并授予
+TUN 所需 capability。详见 [`docs/installers.md`](installers.md)。

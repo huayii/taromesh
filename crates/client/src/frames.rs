@@ -95,7 +95,7 @@ fn close_dynamic_entry(
 ) -> Option<(String, u16)> {
     let removed = dynamic_entries.remove(service_id);
     if let Some((proto, port)) = &removed {
-        if !matches!(proto.as_str(), "http" | "https") {
+        if !common::is_web_publish_proto(proto) {
             client::wireguard::firewall::remove_publish_port(proto, *port);
         }
     }
@@ -559,6 +559,62 @@ async fn apply_pushed_default_allowips(
     Ok(())
 }
 
+/// 访客侧收到对端 `CloseSession` 且该会话对应一条**已过代次**的访问行时，
+/// 回收本端残留的访问入口并把行置回 `Disconnected`。
+///
+/// 死循环成因：服务方访客集合随访问结束被清空，但访客这里的行仍是
+/// `Connecting/Connected` 且 `AccessListenerHandle.generation` 还匹配旧会话代次，
+/// `send_pending_connect_requests` 因此永久跳过，只发裸 `OpenSession` 又被服务方
+/// 拒绝，只能重启守护进程自愈。
+///
+/// **代次守卫**：访客本地 TCP 正常关闭也会经监听泵发 `CloseSession`（应用退出、
+/// 连接错误、对端断开都走 `close_and_notify`），单凭一条入站 `CloseSession` 不能
+/// 断定服务方拒绝。只有 `handle.generation != 当前会话代次`（即这条会话已换链、
+/// 而入口还挂在旧代次上）才回收，避免把正常断开误判成拒绝。
+async fn recycle_stale_access_grant_after_close(
+    service_manager: &ServiceManager,
+    access_listeners: &mut HashMap<i64, AccessListenerHandle>,
+    access_routes: &HashMap<i64, String>,
+    service_id: &str,
+    sender: &str,
+    current_generation: u64,
+) {
+    for row in service_manager.access_services().await {
+        if row.passive_service_id != service_id {
+            continue;
+        }
+        let already_active =
+            row.state == service_state::CONNECTING || row.state == service_state::CONNECTED;
+        if !already_active {
+            continue;
+        }
+        // 代次守卫：入口仍挂当前代次说明会话仍有效，正常断开走正常收尾。
+        let stale = access_listeners
+            .get(&row.id)
+            .is_some_and(|handle| handle.generation != current_generation);
+        if !stale {
+            continue;
+        }
+        if let Some(handle) = access_listeners.remove(&row.id) {
+            handle.close();
+        }
+        service_manager
+            .set_access_state(
+                row.id,
+                service_state::DISCONNECTED,
+                access_routes.get(&row.id).cloned(),
+            )
+            .await;
+        info!(
+            row_id = row.id,
+            service_id = %service_id,
+            %sender,
+            generation = current_generation,
+            "对端关闭会话且入口代次已过期：回收本地入口并重置为 Disconnected，等待重新握手"
+        );
+    }
+}
+
 pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8>) -> Result<()> {
     let FrameCtx {
         sessions,
@@ -644,14 +700,14 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
             cname: requested_cname,
             domains: raw_domains,
         }) => {
-            // 自定义域名只允许 HTTP/HTTPS；归一化并去重，非法/冲突直接拒绝。
+            // 自定义域名只允许泛域名入口的协议（HTTP/HTTPS/WS/WSS）；归一化并去重。
             let mut domains: Vec<String> = Vec::new();
-            if !raw_domains.is_empty() && !matches!(proto.as_str(), "http" | "https") {
+            if !raw_domains.is_empty() && !common::is_web_publish_proto(&proto) {
                 let frame = RoutedFrame {
                     target: RouteTarget::Peer(sender.clone()),
                     frame: ProxyFrame::PublishReject {
                         service_id,
-                        reason: "只有 HTTP/HTTPS 发布可以绑定自定义域名".to_owned(),
+                        reason: "只有 HTTP/HTTPS/WS/WSS 发布可以绑定自定义域名".to_owned(),
                     },
                 };
                 let _ = proxy_out_tx.send(frame);
@@ -710,7 +766,7 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                     port,
                 } => {
                     debug!(%service_id, %name, port, "接受对端发布请求");
-                    let web_service = matches!(proto.as_str(), "http" | "https");
+                    let web_service = common::is_web_publish_proto(&proto);
                     // 服务端“经我发布”里可能已经改过入口端口（发布方当时
                     // 离线没收到下发）：以服务端记录为准，重连后仍用新端口。
                     let requested_port = if web_service {
@@ -753,7 +809,7 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                             let mut fresh_port = 0;
                             for candidate in candidates {
                                 let bound = match proto.as_str() {
-                                    "tcp" | "http" | "https" => {
+                                    "tcp" | "http" | "https" | "ws" | "wss" => {
                                         let bind_ip =
                                             if web_service { "127.0.0.1" } else { "0.0.0.0" };
                                         match TcpProxyListener::bind(
@@ -964,7 +1020,7 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                     // 被动托管流量**不在** Publish/Access 统计范围内，不打
                     if service.proto == "udp" {
                         udp_proxy_target.add_target(port, addr).await;
-                    } else if matches!(service.proto.as_str(), "http" | "https") {
+                    } else if common::is_web_publish_proto(&service.proto) {
                         // Web 发布：本地后端可能是 HTTPS（如 Tomcat 8443），
                         proxy_target.add_web_target(port, addr).await;
                         // 发布成功后立刻在后台预热协议探测，避免第一个真实
@@ -1607,6 +1663,10 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                     let local = wireguard_local_identity(service_manager, wireguard).await;
                     // 推送给主动方的默认允许网段（`_wireguard.exinfo.pushRoutes`）：
                     let mut pushed_defaults: Vec<String> = Vec::new();
+                    // 本端 WG 隧道没起来时 `apply_peer` 会失败：此时绝不能回执
+                    // `success`，否则主动方显示“组网成功”，但数据面 100% 不通、
+                    // 被动方列表里也不显示对端（`has_peer=false`）。
+                    let mut apply_error: Option<String> = None;
                     let message = match local {
                         Some(local) => {
                             // 被动方向：用户可能给这个对端单独设过"允许网段"；
@@ -1667,8 +1727,9 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                                 warn!(
                                     %error,
                                     peer_ip = %applied.peer_virtual_ip,
-                                    "组网对端加入隧道失败"
+                                    "组网对端加入隧道失败，回执失败"
                                 );
+                                apply_error = Some(format!("{error:#}"));
                             }
                             // 被动方同样要出现在「已参与组网」。列表里的
                             let guest_service_id = match &config {
@@ -1730,11 +1791,17 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                         }
                         None => "本端未启用组网，未应用".to_owned(),
                     };
+                    // `apply_peer` 失败 = 本端隧道没就绪：回执 `success=false`，
+                    // 让主动方如实报错，而不是“假成功 + ping 不通 + 列表不显示”。
+                    let (success, message) = match apply_error {
+                        Some(error) => (false, format!("本端组网隧道未就绪：{error}")),
+                        None => (true, message),
+                    };
                     RoutedFrame {
                         target: RouteTarget::Peer(sender.clone()),
                         frame: ProxyFrame::WireGuardPeerConfigAck {
                             service_id: peer_service_id.clone(),
-                            success: true,
+                            success,
                             message,
                             default_allowips: pushed_defaults,
                         },
@@ -1930,6 +1997,8 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                     if !proxy_out_tx.send(close) {
                         warn!("关闭会话帧未送达");
                     }
+                    // 服务方拒绝 = 授权已失效。回收在**访客侧**完成：这里的
+                    // `access_services` 属于被控端，没有对应的访问行，回收是空操作。
                     return Ok(());
                 }
             }
@@ -1995,12 +2064,16 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                 }
                 _ => {}
             }
-            // 入站 CloseSession 转发后摘除归属。
+            // 入站 CloseSession 转发后摘除归属。转发前先取出本条会话的
+            // service_id 归属：访客侧借此把**已过代次**的访问行重置、触发重新握手。
             let closed_session = if let ProxyFrame::CloseSession { session_id } = &frame {
                 Some(session_id.clone())
             } else {
                 None
             };
+            let closed_service = closed_session
+                .as_ref()
+                .and_then(|session_id| tcp_session_service.get(session_id).cloned());
             // 对端关闭会话：**立刻**丢掉本端待发队列里属于它的数据帧。
             if let Some(session_id) = &closed_session {
                 if let Some(session) = sessions.get_mut(&sender) {
@@ -2024,6 +2097,23 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                     if let Some(quic) = session.quic.as_ref() {
                         quic.close_session(&session_id);
                     }
+                }
+                // 访客侧：本条会话曾携带 service_id，且入口代次已过期时回收，
+                // 让 `send_pending_connect_requests` 在下一轮重新握手。
+                if let Some(service_id) = closed_service {
+                    let current_generation = sessions
+                        .get(&sender)
+                        .map(|session| session.generation)
+                        .unwrap_or(0);
+                    recycle_stale_access_grant_after_close(
+                        service_manager,
+                        access_listeners,
+                        access_routes,
+                        &service_id,
+                        &sender,
+                        current_generation,
+                    )
+                    .await;
                 }
             }
         }
@@ -2186,6 +2276,147 @@ mod tests {
             }),
             "",
             "数据帧没有 service_id"
+        );
+    }
+
+    /// 访客侧收到对端 `CloseSession`、且该会话对应的访问行入口代次已过期时，
+    /// 必须回收本地入口并把行置回 Disconnected，否则 `send_pending_connect_requests`
+    /// 会因「已激活且 handle.generation 匹配」永久跳过，只发裸 OpenSession 又被服务方
+    /// 拒绝，形成死循环（只能重启守护进程自愈）。
+    ///
+    /// 代次守卫是本修复的核心：入口代次与当前会话代次一致说明会话仍有效，
+    /// 这条 CloseSession 只是正常断开，绝不能回收；只有代次过期（会话已换链、
+    /// 入口还挂在旧代次上）才回收。这是对真实事故的属性测试。
+    #[tokio::test]
+    async fn stale_access_grant_recycled_only_on_generation_mismatch() {
+        use crate::service_manager::AccessRoute;
+        use crate::storage::{AccessService, Database};
+
+        let manager = ServiceManager::new(Database::init(":memory:").await.expect("内存库"))
+            .await
+            .expect("管理器");
+        let access = |passive: &str, port: i64| AccessService {
+            id: 0,
+            name: format!("access-{passive}"),
+            passive_service_id: passive.into(),
+            password: "pw".into(),
+            local_port: port,
+            state: service_state::CONNECTED.into(),
+            exinfo: String::new(),
+            updated_at: 0,
+        };
+        // 三条行：过期目标行、同服务的当前代次行、不同服务的无关行。
+        let stale_id = manager
+            .add_access_service(access("svc-target", 39001))
+            .await
+            .expect("过期目标行");
+        let fresh_id = manager
+            .add_access_service(access("svc-target", 39003))
+            .await
+            .expect("当前代次行");
+        let other_id = manager
+            .add_access_service(access("svc-other", 39002))
+            .await
+            .expect("无关行");
+        manager
+            .apply_access_routes(vec![
+                AccessRoute {
+                    id: stale_id,
+                    peer_id: "peer_a".into(),
+                    virtual_ip: "100.64.0.11".into(),
+                },
+                AccessRoute {
+                    id: fresh_id,
+                    peer_id: "peer_a".into(),
+                    virtual_ip: "100.64.0.13".into(),
+                },
+                AccessRoute {
+                    id: other_id,
+                    peer_id: "peer_b".into(),
+                    virtual_ip: "100.64.0.12".into(),
+                },
+            ])
+            .await;
+
+        let mut access_listeners: HashMap<i64, AccessListenerHandle> = HashMap::new();
+        let stale_shutdown = Arc::new(tokio::sync::Notify::new());
+        let fresh_shutdown = Arc::new(tokio::sync::Notify::new());
+        let other_shutdown = Arc::new(tokio::sync::Notify::new());
+        access_listeners.insert(
+            stale_id,
+            AccessListenerHandle {
+                port: 39001,
+                generation: 7,
+                shutdown: Arc::clone(&stale_shutdown),
+            },
+        );
+        // 同一服务但入口代次 == 当前代次（8）：会话仍有效，不得回收。
+        access_listeners.insert(
+            fresh_id,
+            AccessListenerHandle {
+                port: 39003,
+                generation: 8,
+                shutdown: Arc::clone(&fresh_shutdown),
+            },
+        );
+        access_listeners.insert(
+            other_id,
+            AccessListenerHandle {
+                port: 39002,
+                generation: 7,
+                shutdown: Arc::clone(&other_shutdown),
+            },
+        );
+        let access_routes: HashMap<i64, String> = [
+            (stale_id, "peer_a".to_owned()),
+            (fresh_id, "peer_a".to_owned()),
+            (other_id, "peer_b".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+
+        recycle_stale_access_grant_after_close(
+            &manager,
+            &mut access_listeners,
+            &access_routes,
+            "svc-target",
+            "peer_a",
+            8,
+        )
+        .await;
+
+        // 过期目标行的入口已被关闭并回收，状态回到 Disconnected。
+        assert!(
+            !access_listeners.contains_key(&stale_id),
+            "代次过期的访客行残留入口必须回收"
+        );
+        let notified = stale_shutdown.notified();
+        let ready = tokio::time::timeout(std::time::Duration::from_millis(50), notified).await;
+        assert!(ready.is_ok(), "关闭句柄必须真正触发监听任务退出");
+        assert_eq!(
+            manager.access_service(stale_id).await.map(|row| row.state),
+            Some(service_state::DISCONNECTED.to_owned()),
+            "代次过期的访客行必须回到 Disconnected 才能触发重新握手"
+        );
+        // 当前代次行不受影响（代次守卫：正常断开不是拒绝）。
+        assert!(
+            access_listeners.contains_key(&fresh_id),
+            "代次匹配（会话仍有效）的入口不得被回收"
+        );
+        assert_eq!(
+            manager.access_service(fresh_id).await.map(|row| row.state),
+            Some(service_state::CONNECTED.to_owned()),
+            "代次匹配的访客行状态保持不变"
+        );
+        // 无关行不受影响。
+        assert!(
+            access_listeners.contains_key(&other_id),
+            "无关访客行的入口不得被误回收"
+        );
+        assert_eq!(
+            manager.access_service(other_id).await.map(|row| row.state),
+            Some(service_state::CONNECTED.to_owned()),
+            "无关访客行状态保持不变"
         );
     }
 }

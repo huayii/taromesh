@@ -20,6 +20,7 @@ import {
   describeProfile,
   initialProfile,
   step,
+  type Codec,
   type Controller,
   type Environment,
   type Profile,
@@ -249,6 +250,9 @@ export default function RemoteDesktopWindow(props: {
   const [quality, setQuality] = useState<number>(85);
   const [fps, setFps] = useState<number>(30);
   const [autoMode, setAutoMode] = useState(true);
+  // 编码锁定：null=自动（由自动档位选），jpeg/h264=用户手动锁定。
+  const [codecLock, setCodecLock] = useState<Codec | null>(null);
+  const codecLockRef = useRef<Codec | null>(null);
   const [profileNote, setProfileNote] = useState("");
   const [hud, setHud] = useState<HudState>({ fps: 0, rtt: null, mbps: 0 });
   const [audioOn, setAudioOn] = useState(false);
@@ -331,6 +335,7 @@ export default function RemoteDesktopWindow(props: {
       canDecodeH264: h264Supported.current,
       forceJpeg: softwareRender.current,
       preferClear: preferClear.current,
+      lockedCodec: codecLockRef.current,
       viewportPixelWidth,
       rttMs: median(rttSamples.current.slice(-5)),
     };
@@ -342,7 +347,12 @@ export default function RemoteDesktopWindow(props: {
     noteTimer.current = window.setTimeout(() => setProfileNote(""), 5000);
   };
 
-  const applyProfile = (profile: Profile, origin: "auto" | "manual") => {
+  const applyProfile = (incoming: Profile, origin: "auto" | "manual") => {
+    // 单一收口：用户锁定编码后，任何来源（自动档位/其它手动操）都不许改编码。
+    // 在唯一入口挡一次，比在每个调用点重复判断更可靠。
+    const profile: Profile = codecLockRef.current
+      ? { ...incoming, codec: codecLockRef.current }
+      : incoming;
     profileRef.current = profile;
     fpsRef.current = profile.fps;
     setResolution(profile.maxWidth);
@@ -369,13 +379,34 @@ export default function RemoteDesktopWindow(props: {
     if (rttSamples.current.length === 0) ping();
   };
 
+  /// 手动切换编码：空 = 自动（交回自动档位），jpeg/h264 = 锁定。
+  /// 锁定后自动档位只调画质/分辨率/帧率，不再改编码。
+  const chooseCodec = (value: string) => {
+    const next: Codec | null = value === "jpeg" || value === "h264" ? value : null;
+    codecLockRef.current = next;
+    setCodecLock(next);
+    if (next) {
+      // 锁定：立即生效，之后自动档位也不会再改编码。
+      applyProfile({ ...profileRef.current, codec: next }, "manual");
+      note(t("Codec locked to {codec}", { codec: next === "jpeg" ? "JPEG" : "H.264" }));
+      return;
+    }
+    // 自动：解除锁定。自动档位开着就让它重新决策，否则把选择权交回被控端。
+    if (autoRef.current) {
+      autoProbe();
+    } else {
+      sendControl({ type: "set_codec", codec: "auto" });
+    }
+    note(t("Codec back to auto"));
+  };
+
   const manualProfile = (patch: Partial<Profile>) => {
     autoRef.current = false;
     setAutoMode(false);
     const base = profileRef.current;
     const next: Profile = { ...base, ...patch };
-    // 手动选择高画质时回到 RGB JPEG，保证文字清晰。
-    if (next.quality >= 90 && !softwareRender.current) next.codec = "jpeg";
+    // 手动选择高画质时回到 RGB JPEG，保证文字清晰；但用户显式锁定编码时不动。
+    if (!codecLockRef.current && next.quality >= 90 && !softwareRender.current) next.codec = "jpeg";
     if (softwareRender.current) next.codec = "jpeg";
     applyProfile(next, "manual");
   };
@@ -1255,6 +1286,16 @@ export default function RemoteDesktopWindow(props: {
               {label ? t(label) : t("{px}px · Auto", { px: value })}
             </option>
           ))}
+        </select>
+        <select
+          className={selectClass}
+          value={codecLock ?? ""}
+          onChange={(event) => chooseCodec(event.target.value)}
+          title={t("Video codec (Auto follows the link and both ends' decoding capability)")}
+        >
+          <option value="">{t("Codec · Auto")}</option>
+          <option value="jpeg">JPEG</option>
+          <option value="h264">H.264</option>
         </select>
         <select
           className={selectClass}

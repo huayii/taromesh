@@ -69,7 +69,7 @@ impl SelfPublishHandle {
     /// 停止监听并清理入口（防火墙规则 / 泛域名记录）。
     async fn stop(&self, service_manager: &ServiceManager, own_peer_id: &str) {
         self.shutdown.notify_waiters();
-        if matches!(self.proto.as_str(), "http" | "https") {
+        if common::is_web_publish_proto(&self.proto) {
             // 泛域名短码 → 回环端口的记录随进程内的入口一起失效。
             service_manager
                 .remove_served_publish(own_peer_id, &self.id)
@@ -164,7 +164,7 @@ async fn start_local_entry(
     bandwidth: &Arc<BandwidthTracker>,
 ) -> anyhow::Result<SelfPublishHandle> {
     let proto = service.proto.as_str();
-    let web = matches!(proto, "http" | "https");
+    let web = common::is_web_publish_proto(proto);
     let local_ip: IpAddr = service
         .localaddr
         .trim()

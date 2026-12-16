@@ -85,36 +85,25 @@ impl QuicHub {
         local_sockets: &[LocalSocket],
         turn: Option<&TurnClient>,
     ) -> Result<(QuicEndpoint, Arc<IceUdpSocket>), QuicBuildError> {
-        let relayed = path.local_kind == EndpointKind::Relay;
-        let direct = if relayed {
-            None
-        } else {
-            // **源地址必须能到达目的地。** 多网卡机器上 ICE 提名的本地候选
-            let by_subnet = local_sockets
-                .iter()
-                .find(|entry| same_subnet(entry.local.ip(), path.remote.ip()));
-            by_subnet
-                .or_else(|| local_sockets.iter().find(|entry| entry.local == path.local))
-                .map(|entry| Arc::clone(&entry.socket))
-        };
-        let turn_tx = if relayed {
-            turn.map(TurnClient::packet_sender)
-        } else {
-            None
-        };
-        if direct.is_none() && turn_tx.is_none() {
-            return Err(QuicBuildError::Bind(std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                "ICE 路径上没有可用的发送 socket（本地地址不匹配且无 TURN 分配）",
-            )));
-        }
-        let socket = IceUdpSocket::new(direct, turn_tx, path.local);
-        let endpoint = QuicEndpoint::server_with_socket(
+        let socket = build_ice_socket(path, local_sockets, turn)?;
+        let endpoint = self.build_endpoint_on(socket.clone())?;
+        Ok((endpoint, socket))
+    }
+
+    /// 用**已有的**原始 ICE socket 建 QUIC 端点。
+    ///
+    /// relay-only 下不启用 QUIC 数据面，但 WireGuard 仍需要这条原始 socket；
+    /// 只要 socket 与 QUIC 端点解耦，就不会出现“没有 QUIC hub 就没有 WG”
+    /// 的耦合缺陷。这里只负责在同一 socket 上挂 QUIC 端点。
+    pub fn build_endpoint_on(
+        &self,
+        socket: Arc<IceUdpSocket>,
+    ) -> Result<QuicEndpoint, QuicBuildError> {
+        QuicEndpoint::server_with_socket(
             self.config.clone(),
             self.config.server_shared(Arc::clone(&self.server_config)),
-            socket.clone(),
-        )?;
-        Ok((endpoint, socket))
+            socket,
+        )
     }
 
     /// 主动拨号（SDP Offerer）。成功后经 `ready_tx` 交给事件循环挂载。
@@ -253,6 +242,23 @@ impl QuicHub {
 
     /// 事件循环把建好的 QUIC 会话挂到对应的 Peer 上。
     pub fn attach(&self, sessions: &mut SessionManager, ready: ReadySession) {
+        // 中继路径（TURN）保持 SCTP：QUIC over TURN 在纯中继下会出现
+        // 控制流就绪但数据不流动（WG/RDP 文件通道挂起）。SCTP 已验证可用，
+        // 直连 P2P 仍走 QUIC，不受影响。
+        let path = sessions
+            .get(&ready.peer_id)
+            .and_then(|session| session.quic_path);
+        if !quic_allowed_on_path(crate::engine::relay_only(), path) {
+            info!(
+                peer = %ready.peer_id,
+                "中继路径不启用 QUIC 数据面，保持 SCTP 通道"
+            );
+            // 不能让这条被丢弃的 QUIC 会话继续跑 accept 循环：它的入站帧
+            // 仍会经 quic_in_rx 进入事件循环，而出站根本没有挂到会话上，
+            // 表现为“请求能到、应答永远发不出”。直接关掉连接。
+            ready.session.shutdown(0, "relay path keeps SCTP");
+            return;
+        }
         match sessions.get_mut(&ready.peer_id) {
             Some(session) => {
                 session.quic = Some(ready.session);
@@ -263,6 +269,59 @@ impl QuicHub {
             }
         }
     }
+}
+
+/// 只按 ICE 路径创建**原始 UDP 发送 socket**（WireGuard 用），不依赖 QUIC。
+///
+/// 这个 socket 曾经只能由 [`QuicHub::build_endpoint`] 顺带创建，导致
+/// `TAROMESH_TRANSPORT=sctp`、relay-only、或 offerer 的 QuicHello 缺失时
+/// `quic_socket=None`，WireGuard 对端拿不到 endpoint（`gotatun: No endpoint`，
+/// 组网 100% 丢包）。原始 WG 传输与 QUIC 数据面必须是两条独立的依赖链。
+pub fn build_ice_socket(
+    path: &ActivePath,
+    local_sockets: &[LocalSocket],
+    turn: Option<&TurnClient>,
+) -> Result<Arc<IceUdpSocket>, QuicBuildError> {
+    let relayed = path.local_kind == EndpointKind::Relay;
+    let direct = if relayed {
+        None
+    } else {
+        // **源地址必须能到达目的地。** 多网卡机器上 ICE 提名的本地候选
+        let by_subnet = local_sockets
+            .iter()
+            .find(|entry| same_subnet(entry.local.ip(), path.remote.ip()));
+        by_subnet
+            .or_else(|| local_sockets.iter().find(|entry| entry.local == path.local))
+            .map(|entry| Arc::clone(&entry.socket))
+    };
+    let turn_tx = if relayed {
+        turn.map(TurnClient::packet_sender)
+    } else {
+        None
+    };
+    if direct.is_none() && turn_tx.is_none() {
+        return Err(QuicBuildError::Bind(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "ICE 路径上没有可用的发送 socket（本地地址不匹配且无 TURN 分配）",
+        )));
+    }
+    Ok(IceUdpSocket::new(direct, turn_tx, path.local))
+}
+
+/// QUIC 数据面是否允许挂到这条 ICE 路径上。
+///
+/// 中继（TURN）路径保持 SCTP：QUIC over TURN 在纯中继下会出现控制流就绪
+/// 但数据不流动（WG / RDP 文件通道挂起）。直连 P2P 不受影响。
+pub(crate) fn quic_allowed_on_path(
+    relay_only: bool,
+    path: Option<(EndpointKind, EndpointKind)>,
+) -> bool {
+    if relay_only {
+        return false;
+    }
+    !path.is_some_and(|(local, remote)| {
+        local == EndpointKind::Relay || remote == EndpointKind::Relay
+    })
 }
 
 /// 两个 IPv4 地址是否在同一 /24（IPv6 比较前 4 段）。
@@ -347,5 +406,74 @@ mod test {
         client_socket.close();
         server_socket.close();
         Ok(())
+    }
+
+    /// 属性测试：只有两端都不是 Relay 的直连路径才允许挂 QUIC；
+    /// relay-only 模式下一律保持 SCTP。
+    #[test]
+    fn property_quic_only_on_direct_paths() {
+        let kinds = [
+            EndpointKind::Host,
+            EndpointKind::Srflx,
+            EndpointKind::Relay,
+            EndpointKind::Unknown,
+        ];
+        for local in kinds {
+            for remote in kinds {
+                let allowed = quic_allowed_on_path(false, Some((local, remote)));
+                assert_eq!(
+                    allowed,
+                    local != EndpointKind::Relay && remote != EndpointKind::Relay,
+                    "local={local:?} remote={remote:?}"
+                );
+            }
+        }
+        assert!(
+            !quic_allowed_on_path(true, Some((EndpointKind::Host, EndpointKind::Host))),
+            "relay-only 模式不得启用 QUIC 数据面"
+        );
+        assert_eq!(
+            quic_allowed_on_path(false, None),
+            true,
+            "路径类型未知时保持原行为"
+        );
+    }
+
+    /// 回归：原始 WG socket 必须与 QUIC 数据面解耦。
+    ///
+    /// 直连路径取同网段的会话 socket（不依赖 TURN/hub）；relay 路径没有
+    /// TURN 分配时必须明确失败，而不是让调用方拿到一个“能建但发不出”的
+    /// 端点（WG 会安静地 100% 丢包）。
+    #[tokio::test]
+    async fn property_build_ice_socket_independent_of_quic_hub() {
+        let socket = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind"),
+        );
+        let local = socket.local_addr().expect("addr");
+        let local_sockets = vec![LocalSocket {
+            socket: Arc::clone(&socket),
+            local,
+        }];
+        let direct = ActivePath {
+            local,
+            local_kind: EndpointKind::Host,
+            remote: "127.0.0.2:9".parse().expect("remote"),
+            remote_kind: EndpointKind::Host,
+        };
+        let built = build_ice_socket(&direct, &local_sockets, None).expect("direct socket");
+        assert_eq!(built.local_addr(), local, "直连必须复用会话 UDP socket");
+
+        let relay = ActivePath {
+            local,
+            local_kind: EndpointKind::Relay,
+            remote: "8.8.8.8:3478".parse().expect("remote"),
+            remote_kind: EndpointKind::Relay,
+        };
+        assert!(
+            build_ice_socket(&relay, &local_sockets, None).is_err(),
+            "relay 路径没有 TURN 分配时必须失败，不能返回不可用的 socket"
+        );
     }
 }

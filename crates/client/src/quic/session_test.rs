@@ -639,6 +639,33 @@ async fn control_frames_use_a_dedicated_stream() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// 回归：控制流**开流失败后必须允许重试**。
+///
+/// 旧实现失败时把 `control_tx` 槽位永久留在 `Some`，之后即使
+/// `update_caps` 再被调用也不会重新开流，控制面只能一直退回 SCTP。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_writer_retries_after_open_failure() -> anyhow::Result<()> {
+    let (a, b, _rx_a, _rx_b, _guard) = connected_pair().await?;
+    // 关掉连接：`open_stream` 必定失败，走到失败清理分支。
+    a.shutdown(0, "test");
+    // 反复触发 `start_extras`：只有槽位在失败后被清掉，才会出现第 2 次尝试。
+    let retried = tokio::time::timeout(Duration::from_secs(10), async {
+        while a.control_attempts() < 2 {
+            a.start_extras();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    anyhow::ensure!(
+        retried.is_ok(),
+        "控制流开流失败后没有重试（control_tx 槽位未清空），实际尝试 {} 次",
+        a.control_attempts()
+    );
+    assert!(!a.control_ready(), "连接已关闭，控制流不应就绪");
+    b.shutdown(0, "test");
+    Ok(())
+}
+
 /// **Phase 3 回归**：DATAGRAM 双向可达（UDP 代理 / WireGuard 的基础）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn datagrams_roundtrip_both_ways() -> anyhow::Result<()> {

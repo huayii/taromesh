@@ -1082,9 +1082,9 @@ impl ServiceManager {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// HTTP/HTTPS 发布对外展示的端口：取实际监听端口；80/443 由前端省略。
+    /// 泛域名入口发布（HTTP/HTTPS/WS/WSS）对外展示的端口：取实际监听端口；80/443 由前端省略。
     pub fn public_port_for(&self, proto: &str) -> u16 {
-        if proto == "https" {
+        if common::is_tls_publish_proto(proto) {
             self.public_https_port().unwrap_or(0)
         } else {
             self.public_http_port().unwrap_or(0)
@@ -1243,8 +1243,8 @@ impl ServiceManager {
             .served_publish(peer_id, service_id)
             .await
             .ok_or_else(|| "发布服务不存在或已下线".to_owned())?;
-        if matches!(service.proto.as_str(), "http" | "https") {
-            return Err("HTTP/HTTPS 发布不使用入口端口，请修改短码".to_owned());
+        if common::is_web_publish_proto(&service.proto) {
+            return Err("HTTP/HTTPS/WS/WSS 发布不使用入口端口，请修改短码".to_owned());
         }
         if let Some((begin, end)) = self.server_port_range().await {
             if port < begin || port > end {
@@ -1278,7 +1278,7 @@ impl ServiceManager {
             .ok_or_else(|| "发布服务不存在或已下线".to_owned())
     }
 
-    /// Server 端修改 HTTP/HTTPS 发布的 5 位短码（形成新的泛域名）。
+    /// Server 端修改泛域名入口发布（HTTP/HTTPS/WS/WSS）的 5 位短码（形成新的泛域名）。
     pub async fn set_served_publish_cname(
         &self,
         peer_id: &str,
@@ -1293,8 +1293,8 @@ impl ServiceManager {
             .served_publish(peer_id, service_id)
             .await
             .ok_or_else(|| "发布服务不存在或已下线".to_owned())?;
-        if !matches!(service.proto.as_str(), "http" | "https") {
-            return Err("只有 HTTP/HTTPS 发布才有短码".to_owned());
+        if !common::is_web_publish_proto(&service.proto) {
+            return Err("只有 HTTP/HTTPS/WS/WSS 发布才有短码".to_owned());
         }
         let taken = self
             .database
@@ -2257,16 +2257,17 @@ impl ServiceManager {
         if let Some(reason) = denied {
             return reject(&format!("Peer {remote_peer} {}", reason.message()));
         }
-        if !matches!(proto, "tcp" | "udp" | "http" | "https") {
+        let web = common::is_web_publish_proto(proto);
+        if !matches!(proto, "tcp" | "udp") && !web {
             return reject(&format!("不支持的协议类型: {proto}"));
         }
-        if proto == "http" && !self.http_publish_enabled() {
+        if web && !common::is_tls_publish_proto(proto) && !self.http_publish_enabled() {
             return reject(
                 "目标服务器未启用 HTTP 泛域名发布（http_listen 为空或 [Http] enabled=0）",
             );
         }
-        if proto == "https" && !self.https_publish_enabled() {
-            return reject("目标服务器未启用 HTTPS 入口（缺少证书或 https_listen 为空）");
+        if web && common::is_tls_publish_proto(proto) && !self.https_publish_enabled() {
+            return reject("目标服务器未启用 HTTPS/WSS 入口（缺少证书或 https_listen 为空）");
         }
         // 发布不再要求发布方绑定用户；数量限制由发布方按自己的
         let candidates = self.publish_port_candidates(remoteport).await;
@@ -2640,6 +2641,53 @@ mod tests {
                 .is_err(),
             "非法短码必须拒绝"
         );
+    }
+
+    /// WS/WSS 与 HTTP/HTTPS 共用泛域名入口：不改入口端口、可以分配短码，
+    /// 对外展示端口也分别落在 80（ws）/443（wss）。
+    #[tokio::test]
+    async fn websocket_publish_shares_the_wildcard_entry() {
+        let manager = manager().await;
+        manager.set_http_domain("example.com");
+        manager.set_public_ports(Some(8080), Some(8443));
+
+        for (proto, expected, want_short) in [("ws", 8080, "chatw"), ("wss", 8443, "chats")] {
+            manager
+                .record_served_publish(
+                    "peer-ws",
+                    format!("svc-{proto}").as_str(),
+                    "chat",
+                    proto,
+                    9090,
+                    "",
+                    &[],
+                )
+                .await
+                .expect("记录 websocket 发布");
+            assert_eq!(
+                manager.public_port_for(proto),
+                expected,
+                "{proto} 的对外端口"
+            );
+            // 泛域名入口没有入口端口可改。
+            let error = manager
+                .set_served_publish_port("peer-ws", format!("svc-{proto}").as_str(), 20001)
+                .await
+                .expect_err("ws/wss 不应允许改入口端口");
+            assert!(error.contains("入口端口"), "{error}");
+            // 短码照常分配，且路由回环后端。
+            let (row, short) = manager
+                .set_served_publish_cname("peer-ws", format!("svc-{proto}").as_str(), want_short)
+                .await
+                .expect("ws/wss 允许分配短码");
+            assert_eq!(row.cname, want_short);
+            assert_eq!(row.proto, proto);
+            assert_eq!(
+                manager.http_backend(&short).await,
+                Some(9090),
+                "{proto} 的短码必须路由到发布方回环端口",
+            );
+        }
     }
 
     fn passive(id: &str, port: i64) -> PassiveService {
@@ -3270,6 +3318,37 @@ mod tests {
             .handle_publish_request("peer_a", "svc-web", "web2", "https", 0)
             .await;
         assert!(matches!(action, PublishAction::Accept { .. }));
+
+        // WS/WSS 与 HTTP/HTTPS 共用同一条泛域名入口，入口可用性规则完全一致：
+        // ws 要 80 入口，wss 要 443 TLS 入口。
+        manager.set_http_publish_enabled(false);
+        manager.set_https_publish_enabled(false);
+        for (proto, need) in [("ws", "HTTP"), ("wss", "HTTPS")] {
+            let action = manager
+                .handle_publish_request("peer_a", "svc-ws", "chat", proto, 0)
+                .await;
+            assert!(
+                matches!(action, PublishAction::Reject { ref reason, .. } if reason.contains(need)),
+                "{proto} 应被拒绝: {action:?}"
+            );
+        }
+        manager.set_http_publish_enabled(true);
+        manager.set_https_publish_enabled(true);
+        for proto in ["ws", "wss"] {
+            let action = manager
+                .handle_publish_request("peer_a", "svc-ws", "chat", proto, 0)
+                .await;
+            assert_eq!(
+                action,
+                PublishAction::Accept {
+                    service_id: "svc-ws".into(),
+                    name: "chat".into(),
+                    proto: proto.into(),
+                    port: 0,
+                },
+                "{proto} 入口可用时应放行并保留协议名"
+            );
+        }
 
         manager
             .database

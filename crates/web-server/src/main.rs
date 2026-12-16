@@ -2605,7 +2605,7 @@ impl AppState {
 
         // 恢复节点在线快照（`signal_id` 不落盘，首次对账/心跳填回）。
         for record in state.db.list_peers().await? {
-            info!(peer_id = %record.peer_id, is_online = record.is_online, "从 SQLite 恢复节点");
+            info!(peer_id = %record.peer_id, is_online = record.is_online, "从数据库恢复节点");
             state.online.insert(
                 record.peer_id.clone(),
                 PeerStateEvent {
@@ -2624,7 +2624,7 @@ impl AppState {
         }
         // 恢复 Signal 节点登记表；可能残留上一次运行的 Online 状态，
         for record in state.db.list_signal_nodes().await? {
-            info!(id = %record.id, status = %record.status, "从 SQLite 恢复 Signal 节点");
+            info!(id = %record.id, status = %record.status, "从数据库恢复 Signal 节点");
             state.signal_nodes.insert(record.id.clone(), record);
         }
         // Optional server-side retention. Unlike the client's fixed 5-day local
@@ -2880,7 +2880,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> AuthOutcome {
     else {
         return AuthOutcome::Unauthorized;
     };
-    // 查库确认账号仍在、角色以库为准（SQLite 是进程内池，微秒级）。
+    // 查库确认账号仍在、角色以库为准（数据库是进程内池，微秒级）。
     let role = match state.db.user_by_account(&account).await {
         Ok(Some(user)) => user.role,
         _ => return AuthOutcome::Unauthorized,
@@ -3434,7 +3434,7 @@ async fn get_policy(State(state): State<AppState>, headers: HeaderMap) -> Json<U
         Ok(Some(policy)) => policy,
         Ok(None) => mock_policy(&user_type),
         Err(error) => {
-            warn!(%error, %user_type, "读取 SQLite 策略失败，回退内置默认");
+            warn!(%error, %user_type, "读取数据库策略失败，回退内置默认");
             mock_policy(&user_type)
         }
     };
@@ -3455,9 +3455,8 @@ struct PolicySaveRequest {
     user_type: String,
     max_connections: u32,
     max_publish_ports: u32,
-    /// `null` / 字段缺省 = 不限速；当前所有角色强制不限速，字段仅保留兼容。
+    /// `null` / 字段缺省 = 不限速；`0` = 封禁（不下发任何字节）。
     #[serde(default)]
-    #[allow(dead_code)]
     rate_limit_kbps: Option<u32>,
     /// 中继服务器列表：给了数组（可为空 = 不配中继）就校验后落盘；
     #[serde(default)]
@@ -3519,7 +3518,7 @@ struct PolicySaveResponse {
     policy: UserPolicy,
 }
 
-/// 保存某个套餐的策略到 SQLite，`GET /api/v1/policy` 随即读到新值。
+/// 保存某个套餐的策略到数据库，`GET /api/v1/policy` 随即读到新值。
 async fn save_policy(
     State(state): State<AppState>,
     Json(request): Json<PolicySaveRequest>,
@@ -3561,8 +3560,8 @@ async fn save_policy(
     let policy = UserPolicy {
         max_connections: request.max_connections,
         max_publish_ports: request.max_publish_ports,
-        // 需求 #1：所有角色一律不限速。即使请求里带了限速值也忽略，
-        rate_limit_kbps: None,
+        // None = 不限速（落库为 NULL，绝不能写 0）；Some(0) = 封禁。
+        rate_limit_kbps: request.rate_limit_kbps,
         relays,
         stuns,
     };
@@ -3584,12 +3583,12 @@ async fn save_policy(
         .save_policy(&request.user_type, &policy, unix_now())
         .await
     {
-        warn!(%error, user_type = %request.user_type, "策略写入 SQLite 失败");
+        warn!(%error, user_type = %request.user_type, "策略写入数据库失败");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(PolicySaveResponse {
                 success: false,
-                message: format!("策略写入 SQLite 失败: {error}"),
+                message: format!("策略写入数据库失败: {error}"),
                 policy,
             }),
         );
@@ -3735,14 +3734,14 @@ async fn signal_register(
     )
 }
 
-/// 更新一个 Signal 节点记录：内存为准，SQLite 尽力而为。
+/// 更新一个 Signal 节点记录：内存为准，数据库尽力而为。
 async fn update_signal_node(state: &AppState, node: &SignalNodeRecord) {
     if let Err(error) = state
         .db
         .upsert_signal_node(&node.id, &node.address, &node.status, node.last_sync_at)
         .await
     {
-        warn!(%error, id = %node.id, "Signal 节点状态写入 SQLite 失败（下次心跳自愈）");
+        warn!(%error, id = %node.id, "Signal 节点状态写入数据库失败（下次心跳自愈）");
     }
     state.signal_nodes.insert(node.id.clone(), node.clone());
 }
@@ -4211,7 +4210,7 @@ async fn align_once(state: &AppState) -> Result<(), String> {
             .upsert_peer(&peer_id, &event.remote_ip, true, snapshot_at)
             .await
         {
-            warn!(%error, %peer_id, "对齐节点状态写入 SQLite 失败");
+            warn!(%error, %peer_id, "对齐节点状态写入数据库失败");
         }
         state.online.insert(peer_id, event);
     }
@@ -4240,7 +4239,7 @@ async fn align_once(state: &AppState) -> Result<(), String> {
             .upsert_peer(&peer_id, &remote_ip, false, snapshot_at)
             .await
         {
-            warn!(%error, %peer_id, "对齐节点状态写入 SQLite 失败");
+            warn!(%error, %peer_id, "对齐节点状态写入数据库失败");
         }
     }
 
@@ -4902,7 +4901,7 @@ async fn peer_event(
         .upsert_peer(&event.peer_id, &event.remote_ip, is_online, unix_now())
         .await
     {
-        warn!(%error, peer_id = %event.peer_id, "节点状态写入 SQLite 失败");
+        warn!(%error, peer_id = %event.peer_id, "节点状态写入数据库失败");
     }
     if is_online {
         info!(peer_id = %event.peer_id, remote_ip = %event.remote_ip, "Signal 节点上线");
@@ -4961,7 +4960,7 @@ async fn peers_sync(
             .upsert_peer(&event.peer_id, &event.remote_ip, true, connected_at)
             .await
         {
-            warn!(%error, peer_id = %event.peer_id, "对账快照写入 SQLite 失败");
+            warn!(%error, peer_id = %event.peer_id, "对账快照写入数据库失败");
         }
         state.online.insert(event.peer_id.clone(), event);
     }
@@ -4991,7 +4990,7 @@ async fn peers_sync(
             .upsert_peer(peer_id, &remote_ip, false, snapshot_at)
             .await
         {
-            warn!(%error, %peer_id, "对账快照写入 SQLite 失败");
+            warn!(%error, %peer_id, "对账快照写入数据库失败");
         }
     }
 
@@ -5105,13 +5104,13 @@ async fn disconnect_peer(
     }
 }
 
-/// 管理命令的等待时长：Peer 端执行（本地 SQLite 读写）很快，留足余量即可。
+/// 管理命令的等待时长：Peer 端执行（本地数据库读写）很快，留足余量即可。
 const PEER_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `POST /api/v1/peers/command` 的请求体。
 #[derive(Debug, Deserialize)]
 struct PeerCommandRequest {
-    /// 命令的执行者（必须是在线 Peer）：命令在它的本地 SQLite 上生效。
+    /// 命令的执行者（必须是在线 Peer）：命令在它的本地数据库上生效。
     peer_id: String,
     /// 命令名（Peer 侧白名单 fail-closed）：
     command: String,
@@ -5614,7 +5613,7 @@ async fn create_user(
         )
         .await
     {
-        warn!(%error, %account, "创建用户写入 SQLite 失败");
+        warn!(%error, %account, "创建用户写入数据库失败");
         return fail_with(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("写入数据库失败: {error}"),
@@ -5851,7 +5850,7 @@ async fn update_user(
             )
         }
         Err(error) => {
-            warn!(%error, %account, "修改用户写入 SQLite 失败");
+            warn!(%error, %account, "修改用户写入数据库失败");
             return fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("写入数据库失败: {error}"),
@@ -7474,7 +7473,7 @@ async fn save_policy_max_peers(
 }
 
 fn mock_policy(user_type: &str) -> UserPolicy {
-    // 需求 #1：所有角色都不限速；最大连接数 no_user=100 / free_user=200 /
+    // 出厂默认不限速（管理员可在控制台配 [Publish]/策略页改）；最大连接数 no_user=100 / free_user=200 /
     match user_type {
         "free_user" => UserPolicy {
             max_connections: 200,
@@ -8502,7 +8501,7 @@ mod tests {
     }
 
     /// 测试访问底层连接池（仅用于直接写库的场景，如角色降级）。
-    fn pool_of(state: &AppState) -> &sqlx::SqlitePool {
+    fn pool_of(state: &AppState) -> &sqlx::AnyPool {
         state.db.pool()
     }
 
@@ -8811,7 +8810,7 @@ mod tests {
             .await
             .expect("建号");
         // 给普通用户一个口令，让他能登录（拿到合法票据、只是角色不够）。
-        sqlx::query("UPDATE users SET password_hash = ? WHERE account = 'viewer'")
+        sqlx::query("UPDATE users SET password_hash = $1 WHERE account = 'viewer'")
             .bind(storage::hash_password("viewer-pw").expect("哈希"))
             .execute(pool_of(&state))
             .await
@@ -8966,7 +8965,7 @@ mod tests {
         assert_eq!(before.status().as_u16(), StatusCode::OK.as_u16());
 
         // 库里把 admin 降级为普通角色，但票据本身仍然"没过期"。
-        sqlx::query("UPDATE users SET role = ? WHERE account = 'admin'")
+        sqlx::query("UPDATE users SET role = $1 WHERE account = 'admin'")
             .bind(storage::ROLE_FREE)
             .execute(pool_of(&state))
             .await
@@ -9025,7 +9024,7 @@ mod tests {
         let live = peers
             .iter()
             .find(|peer| peer.peer_id == "live-peer")
-            .expect("节点信息应从 SQLite 恢复");
+            .expect("节点信息应从数据库恢复");
         assert_eq!(live.public_address, "10.0.0.9");
         assert_eq!(live.status, "Online", "恢复出来的在线状态应与落盘一致");
 
@@ -9100,14 +9099,14 @@ mod tests {
         let Json(after) = get_policy(State(state.clone()), policy_headers("vip_user")).await;
         assert_eq!(after.max_connections, 42, "保存后 GET 必须读到新值");
         assert_eq!(after.max_publish_ports, 3);
-        assert_eq!(after.rate_limit_kbps, None, "所有角色强制不限速");
+        assert_eq!(after.rate_limit_kbps, Some(768), "保存的限速值必须原样生效");
         assert!(
             after.relays.is_empty(),
             "出厂中继为空时，保存策略也不能凭空写回固定地址"
         );
         assert!(!after.stuns.is_empty(), "保存策略不应清空 STUN 列表");
 
-        // 不限速必须存成 NULL，而不是 0。
+        // 再存 None = 恢复不限速；必须落成 NULL，而不是 0（0 表示封禁）。
         let (status, _) = save_policy(
             State(state.clone()),
             Json(PolicySaveRequest {
@@ -9122,7 +9121,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
         let Json(after) = get_policy(State(state.clone()), policy_headers("vip_user")).await;
-        assert_eq!(after.rate_limit_kbps, None);
+        assert_eq!(after.rate_limit_kbps, None, "显式存 None 必须回到不限速");
 
         // 其它套餐不受影响，仍取内置默认。
         let Json(other) = get_policy(State(state), policy_headers("free_user")).await;
@@ -9613,6 +9612,11 @@ mod tests {
         assert_eq!(received.len(), 1, "只有在线节点收到推送");
         assert_eq!(received[0].user_type, "free_user");
         assert_eq!(received[0].policy.max_connections, 33);
+        assert_eq!(
+            received[0].policy.rate_limit_kbps,
+            Some(512),
+            "限速值必须随推送下发到 Signal 缓存"
+        );
         assert!(
             !received[0].policy.stuns.is_empty(),
             "推送必须携带完整策略（STUN 列表）"

@@ -73,7 +73,9 @@ $excludeFiles = @(
 )
 $excludeGlobs = @(
     "scripts/relay-*",
-    "scripts/rdp-*-test.*"
+    "scripts/rdp-*-test.*",
+    # 本地临时脚本可能含签名/设备信息，不得进入公开树。
+    ".tmp-*"
 )
 
 function Test-Excluded([string]$rel) {

@@ -22,6 +22,17 @@ object ConfigIni {
         return value !in setOf("0", "false", "no", "off", "disabled")
     }
 
+    /**
+     * 读取指定段的指定布尔键；空/缺省取默认值。
+     *
+     * 与桌面端 `crates/appconfig` 的 `bool_or` 保持一致：`[Publish]
+     * show_advanced_protocols` 默认关闭，所以这里默认传 false。
+     */
+    fun readBool(file: File, section: String, key: String, default: Boolean): Boolean {
+        val value = read(file, section, key).trim().lowercase()
+        return if (value in setOf("", "0", "false", "no", "off", "disabled")) default else true
+    }
+
     fun read(file: File, section: String, key: String): String {
         if (!file.exists()) return ""
         var inSection = false

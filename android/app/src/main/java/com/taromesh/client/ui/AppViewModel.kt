@@ -37,6 +37,8 @@ data class FeatureFlags(
     val wireguard: Boolean = true,
     val publish: Boolean = true,
     val rdp: Boolean = true,
+    /** `[Publish] show_advanced_protocols`：是否在发布协议里露出 WS/WSS。 */
+    val showAdvancedProtocols: Boolean = false,
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -138,6 +140,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 wireguard = ConfigIni.isEnabled(file, "Wireguard"),
                 publish = ConfigIni.isEnabled(file, "Publish"),
                 rdp = ConfigIni.isEnabled(file, "Rdp"),
+                showAdvancedProtocols = ConfigIni.readBool(
+                    file, "Publish", "show_advanced_protocols", false),
             )
         }.getOrDefault(FeatureFlags())
     }
@@ -445,9 +449,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * 只清 `user_token` 不够：服务端把 peer_id 绑在该用户名下，匿名注册会被
      * 永久拒绝（"Peer a20013 已绑定用户 …，注册必须携带该用户的 token"），
      * 守护进程卡在启动流程、界面永远"正在启动"。所以要同时：
-     *   1. 停掉守护进程（identity 库还被 SQLite 占用，文件删不掉）；
+     *   1. 停掉守护进程；
      *   2. 清 `user_token` 与 `[Gui] node_id`；
-     *   3. 删除 identity 库（下次启动向服务端申请全新匿名 Peer ID）；
+     *   3. 写下身份重置标记（守护进程下次启动清除本端 Peer ID，
+     *      向服务端申请全新匿名 Peer ID）；
      *   4. 清掉旧 Peer 的 VIP 缓存并重启服务。
      */
     fun logout() {
@@ -462,7 +467,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val config = AppFiles.configFile(context)
                 ConfigIni.write(config, "Service", "user_token", "")
                 ConfigIni.write(config, "Gui", "node_id", "")
-                AppFiles.deleteIdentity(context)
+                AppFiles.requestIdentityReset(context)
                 context.getSharedPreferences("taromesh", android.content.Context.MODE_PRIVATE)
                     .edit().remove("virtual_ip").apply()
                 userInfo = null

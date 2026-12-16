@@ -33,7 +33,7 @@ impl Capturer {
         let mut duplication = ptr::null_mut();
         let mut desc = unsafe { mem::uninitialized() };
 
-        if unsafe {
+        let device_result = unsafe {
             D3D11CreateDevice(
                 &mut **display.adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
@@ -46,10 +46,19 @@ impl Capturer {
                 &mut D3D_FEATURE_LEVEL_9_1,
                 &mut context,
             )
-        } != S_OK
-        {
-            // Unknown error.
-            return Err(io::ErrorKind::Other.into());
+        };
+        if device_result != S_OK {
+            // TaroMesh: 保留原始 HRESULT。旧代码返回裸 Other，日志里只剩
+            // "other error"，被控端因此长期无法定位 DXGI 失败原因。
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!(
+                    "D3D11CreateDevice 失败 HRESULT=0x{:08X} size={}x{}",
+                    device_result as u32,
+                    display.width(),
+                    display.height()
+                ),
+            ));
         }
 
         let res = wrap_hresult(unsafe {
@@ -396,7 +405,7 @@ impl Drop for Display {
 
 fn wrap_hresult(x: HRESULT) -> io::Result<()> {
     use std::io::ErrorKind::*;
-    Err((match x {
+    let kind = match x {
         S_OK => return Ok(()),
         DXGI_ERROR_ACCESS_LOST => ConnectionReset,
         DXGI_ERROR_WAIT_TIMEOUT => TimedOut,
@@ -406,6 +415,8 @@ fn wrap_hresult(x: HRESULT) -> io::Result<()> {
         DXGI_ERROR_NOT_CURRENTLY_AVAILABLE => Interrupted,
         DXGI_ERROR_SESSION_DISCONNECTED => ConnectionAborted,
         _ => Other,
-    })
-    .into())
+    };
+    // TaroMesh: 把原始 HRESULT 带进 io::Error，否则映射不到的错误在日志里只有
+    // "other error"，无法判断是 DuplicateOutput 被占用、驱动不支持还是别的原因。
+    Err(io::Error::new(kind, format!("DXGI HRESULT=0x{:08X}", x as u32)))
 }

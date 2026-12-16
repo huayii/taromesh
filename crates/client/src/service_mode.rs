@@ -1,7 +1,6 @@
 //! Windows 服务运行模式：让守护进程能被服务控制管理器（SCM）拉起。
 
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -45,9 +44,6 @@ pub fn spawn_restart_helper() {
     }
 }
 
-/// 日志文件句柄（进程内共享一份，panic 钩子与服务逻辑写同一个文件）。
-static LOG_FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
-
 fn log_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?;
@@ -55,6 +51,7 @@ fn log_path() -> Option<PathBuf> {
 }
 
 /// 服务模式专用日志：带时间戳追加到 `<exe目录>/service-daemon.log`。
+/// 与守护进程 tracing 共用按大小滚动/保留备份的逻辑。
 pub fn service_log(text: &str) {
     let Some(path) = log_path() else { return };
     let stamp = std::time::SystemTime::now()
@@ -62,29 +59,7 @@ pub fn service_log(text: &str) {
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or_default();
     let line = format!("[{stamp}] {text}\n");
-    // 复用共享句柄（没开过就开一次）；写失败则退回单次追加。
-    let mut guard = LOG_FILE.lock().ok();
-    if let Some(guard) = guard.as_mut() {
-        if guard.is_none() {
-            **guard = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .ok();
-        }
-        if let Some(file) = guard.as_mut() {
-            let _ = file.write_all(line.as_bytes());
-            let _ = file.flush();
-            return;
-        }
-    }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        let _ = file.write_all(line.as_bytes());
-    }
+    let _ = common::log_rotate::append(&path, line.as_bytes());
 }
 
 /// 安装 panic 钩子：服务上下文里 panic 走 FFI 边界会直接 abort，

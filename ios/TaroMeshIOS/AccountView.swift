@@ -236,7 +236,7 @@ final class AccountController: ObservableObject {
         }
     }
 
-    /// 恢复路径：清空本机 Peer ID 与身份库，让服务端分配一个新 ID。
+    /// 恢复路径：清空本机 Peer ID，让服务端分配一个新 ID。
     func resetIdentity(tunnel: TunnelController) async {
         busy = true
         errorMessage = nil
@@ -249,10 +249,10 @@ final class AccountController: ObservableObject {
         }
         ConfigBootstrap.clearNodeId()
         ConfigBootstrap.setUserToken("")
+        // Peer 身份已与业务库合并，改为写重置标记：守护进程下次启动时
+        // 清除本端 Peer ID（不能像以前那样直接删库文件）。
         if let dataDir = TaroMeshAppGroup.dataDir {
-            for name in ["taromesh-identity.db", "taromesh-identity.db-wal", "taromesh-identity.db-shm"] {
-                try? FileManager.default.removeItem(at: dataDir.appendingPathComponent(name))
-            }
+            try? Data().write(to: dataDir.appendingPathComponent("taromesh-reset-identity"))
         }
         tunnel.connect()
         for _ in 0..<30 {
@@ -347,24 +347,34 @@ struct AccountView: View {
     private func brandSection(_ brand: UserBrand) -> some View {
         Section {
             HStack(spacing: 12) {
-                if let logo = brand.logo {
-                    Image(uiImage: logo)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 48, height: 48)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                } else {
-                    Image(systemName: "app.dashed")
-                        .font(.system(size: 32))
-                        .frame(width: 48, height: 48)
-                        .foregroundStyle(.secondary)
+                Button {
+                    _ = UpdateManager.openWebsite()
+                } label: {
+                    if let logo = brand.logo {
+                        Image(uiImage: logo)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 48, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    } else {
+                        Image(systemName: "app.dashed")
+                            .font(.system(size: 32))
+                            .frame(width: 48, height: 48)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+                .buttonStyle(.plain)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(brand.name).font(.headline)
                     if !brand.text.isEmpty {
                         Text(brand.text).font(.caption).foregroundStyle(.secondary)
                     }
                 }
+            }
+            HStack {
+                Button(L10n.t("Open website")) { _ = UpdateManager.openWebsite() }
+                Spacer()
+                Button(L10n.t("Download client")) { _ = UpdateManager.openDownloadPage() }
             }
             if !brand.email.isEmpty {
                 contactRow(L10n.t("Email"), brand.email)

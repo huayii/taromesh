@@ -6,7 +6,7 @@
 #   taromesh-update apply     下载、校验并安装新版本
 #
 # 更新基地址（与桌面端同源）：TAROMESH_AUTO_UPDATE 环境变量 >
-#   [Service] auto_update_url > 官方 taromesh-web 默认地址。
+#   [Service] auto_update_url > 官方更新入口默认地址。
 #   独立部署也走官方入口，避免自建 web-server 版本滞后导致更新失效。
 #
 # 定时检查（可选）：在 /etc/crontabs/root 加一行
@@ -33,17 +33,18 @@ config_value() { # $1=key
     ' "$CONFIG"
 }
 
-# 官方 taromesh-web 对外地址（与 Rust DEFAULT_UPDATE_BASE_URL 一致）。
-DEFAULT_UPDATE_BASE_URL="https://www.taromesh.com"
+# 官方更新入口对外地址（与 Rust DEFAULT_UPDATE_BASE_URL 一致）。
+DEFAULT_UPDATE_BASE_URL="https://update.taromesh.com"
 
-# 更新基地址：env > auto_update_url > 官方 taromesh-web。
+# 更新基地址：env > auto_update_url > 官方更新入口。
 base_url() {
     if [ -n "${TAROMESH_AUTO_UPDATE:-}" ]; then
         printf '%s' "$TAROMESH_AUTO_UPDATE"
         return 0
     fi
-    explicit="$(config_value auto_update_url)"
-    if [ -n "$explicit" ]; then
+    explicit="$(config_value auto_update_url | sed 's:/*$::')"
+    # 存量配置里的旧默认地址（官网主域）视同未配置，迁移到新默认入口。
+    if [ -n "$explicit" ] && [ "$explicit" != "https://www.taromesh.com" ]; then
         printf '%s' "$explicit"
         return 0
     fi

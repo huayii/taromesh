@@ -11,6 +11,95 @@ use encoding_rs::{GB18030, UTF_16BE, UTF_16LE};
 /// 配置文件名（放在 GUI 可执行文件同级）。
 pub const CONFIG_FILE_NAME: &str = "config.ini";
 
+/// 官方自动更新入口默认地址。
+///
+/// 官网 `www.taromesh.com` 可能因备案/网络环境不可达；更新服务单独走
+/// `update.taromesh.com`（对外页面/接口路径与官网一致，由 DNS/CDN 指向同一站点）。
+pub const DEFAULT_UPDATE_BASE_URL: &str = "https://update.taromesh.com";
+
+/// 官方网站默认地址（界面图标/下载客户端跳转用）。
+pub const DEFAULT_WEBSITE_URL: &str = "https://www.taromesh.com";
+
+/// 旧版本写进 `config.ini` 的默认更新地址（官网主域）。
+///
+/// 升级后的存量设备（尤其 OpenWrt 的 conffiles 不覆盖用户配置）仍保留该值；
+/// 把它视同“未配置”迁移到 `DEFAULT_UPDATE_BASE_URL`，避免继续打到不可达地址。
+const LEGACY_DEFAULT_UPDATE_BASE_URL: &str = "https://www.taromesh.com";
+
+/// 守护进程诊断日志默认单文件大小上限（20 MiB）。
+pub const DEFAULT_LOG_MAX_SIZE_BYTES: u64 = 20 * 1024 * 1024;
+
+/// 守护进程诊断日志默认保留的历史备份个数。
+pub const DEFAULT_LOG_MAX_BACKUPS: usize = 10;
+
+/// 解析日志大小配置：支持 `k` / `m` / `g` 后缀（可带 `b`，大小写不敏感），
+/// 纯数字按字节解释。空值/非法值/0 返回 `None`（调用方回落到默认 20m）。
+pub fn parse_log_size(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let (digits, multiplier) = if let Some(rest) = lower.strip_suffix("kb").or_else(|| lower.strip_suffix('k')) {
+        (rest, 1024u64)
+    } else if let Some(rest) = lower.strip_suffix("mb").or_else(|| lower.strip_suffix('m')) {
+        (rest, 1024u64 * 1024)
+    } else if let Some(rest) = lower.strip_suffix("gb").or_else(|| lower.strip_suffix('g')) {
+        (rest, 1024u64 * 1024 * 1024)
+    } else if let Some(rest) = lower.strip_suffix('b') {
+        (rest, 1u64)
+    } else {
+        (lower.as_str(), 1u64)
+    };
+    let digits = digits.trim();
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number = digits.parse::<u64>().ok()?;
+    let bytes = number.checked_mul(multiplier)?;
+    (bytes > 0).then_some(bytes)
+}
+
+fn is_legacy_default_update_url(value: &str) -> bool {
+    value
+        .trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(LEGACY_DEFAULT_UPDATE_BASE_URL)
+}
+
+/// 解析自动更新基地址：环境变量 `TAROMESH_AUTO_UPDATE` > 配置
+/// `[Service] auto_update_url` > 官方默认地址。空值视为未配置。
+///
+/// 配置里若仍是旧默认 `https://www.taromesh.com`，自动迁移到新默认
+/// `https://update.taromesh.com`。
+pub fn resolve_update_base_url(env_value: Option<&str>, configured: &str) -> String {
+    let explicit = env_value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(value) = explicit {
+        return value;
+    }
+    let configured = configured.trim();
+    if !configured.is_empty() && !is_legacy_default_update_url(configured) {
+        return configured.to_owned();
+    }
+    DEFAULT_UPDATE_BASE_URL.to_owned()
+}
+
+/// 解析官网地址：环境变量 `TAROMESH_WEBSITE_URL` > 配置
+/// `[Service] website_url` > 官方默认地址。空值视为未配置。
+pub fn resolve_website_url(env_value: Option<&str>, configured: &str) -> String {
+    let pick = |value: &str| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    env_value
+        .and_then(pick)
+        .or_else(|| pick(configured))
+        .unwrap_or_else(|| DEFAULT_WEBSITE_URL.to_owned())
+}
+
 /// 后台服务的运行模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceMode {
@@ -66,8 +155,10 @@ pub struct ServiceConfig {
     pub signal: String,
     /// 二级私有化/社区控制面基地址（如 `https://control.example:7080`）。
     pub control_server_url: String,
-    /// 自动更新的 Web Server 基地址，默认指向官方 taromesh-web
+    /// 自动更新的 Web Server 基地址，默认指向官方更新入口
     pub auto_update_url: String,
+    /// 官方网站基地址（界面图标/下载客户端跳转用）
+    pub website_url: String,
     /// 自动更新完成后是否保留更新器产生的目录（下载暂存/回滚备份）。
     pub keep_update_files: bool,
     /// 信令 CA 证书路径（wss 自签时用）。
@@ -82,10 +173,12 @@ pub struct ServiceConfig {
     pub relay_servers: String,
     /// 日志级别。
     pub loglevel: String,
-    /// 业务库文件名（落在运行目录里）。
+    /// 诊断日志单文件大小上限（字节）；超过后自动滚动成带时间戳的备份。
+    pub log_max_size: u64,
+    /// 历史日志备份保留个数上限（超出删除最旧；0 = 不保留备份）。
+    pub log_max_backups: usize,
+    /// SQLite 库文件名（落在运行目录里）。本端 Peer ID 与业务表同库。
     pub database: String,
-    /// 身份库文件名（落在运行目录里）。
-    pub identity_database: String,
     /// IPC 回环兜底端口。
     pub ipc_port: u16,
     /// 服务在系统里的注册名（空 = 按实例目录派生）。
@@ -99,7 +192,8 @@ impl Default for ServiceConfig {
             // 独立部署只需填写 `control_server_url`（优先级高于本项）。
             signal: "wss://signal.example.com:8081/ws".to_owned(),
             control_server_url: String::new(),
-            auto_update_url: "https://www.taromesh.com".to_owned(),
+            auto_update_url: DEFAULT_UPDATE_BASE_URL.to_owned(),
+            website_url: DEFAULT_WEBSITE_URL.to_owned(),
             keep_update_files: false,
             // 社区服务器的 WSS 证书由开发 CA 签发；绿色包会随附该公开 CA。
             signal_ca_file: "certs/dev-ca.crt".to_owned(),
@@ -108,8 +202,9 @@ impl Default for ServiceConfig {
             user_token: String::new(),
             relay_servers: String::new(),
             loglevel: "info".to_owned(),
+            log_max_size: DEFAULT_LOG_MAX_SIZE_BYTES,
+            log_max_backups: DEFAULT_LOG_MAX_BACKUPS,
             database: "taromesh.db".to_owned(),
-            identity_database: "taromesh-identity.db".to_owned(),
             ipc_port: 7420,
             service_name: String::new(),
         }
@@ -166,6 +261,12 @@ pub struct WireguardConfig {
     pub mtu: u16,
     /// TUN 接口名。
     pub iface: String,
+    /// 组网传输优先使用的本地网卡 IP（可留空 = 自动）。
+    ///
+    /// 多网卡/多虚拟机环境中，自动选路可能把组网流量发到错误的网卡（例如
+    /// 走 WLAN 的 NAT 回环而非与对端同网段的直连网卡）。填本机某网卡 IP 可
+    /// 强制用它；等价于环境变量 `TAROMESH_LOCAL_IP`（环境变量优先）。
+    pub local_ip: String,
 }
 
 impl Default for WireguardConfig {
@@ -175,6 +276,7 @@ impl Default for WireguardConfig {
             backend: default_wireguard_backend().to_owned(),
             mtu: 1400,
             iface: "taromeshwg".to_owned(),
+            local_ip: String::new(),
         }
     }
 }
@@ -257,11 +359,20 @@ impl Default for RdpConfig {
 pub struct PublishConfig {
     /// 是否启用内网穿透（发布服务）模块（等价于 `TAROMESH_PUBLISH=1`）。
     pub enabled: bool,
+    /// 是否在界面的协议列表里放出 WS/WSS（WebSocket）。
+    ///
+    /// 默认关闭：这两类协议走与 HTTP/HTTPS 相同的泛域名入口，只是握手带
+    /// HTTP Upgrade 头，多数用户不需要自己选，露出来反而增加认知负担。
+    /// 供需要按协议区分调试的专业用户打开。
+    pub show_advanced_protocols: bool,
 }
 
 impl Default for PublishConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self {
+            enabled: true,
+            show_advanced_protocols: false,
+        }
     }
 }
 
@@ -490,6 +601,7 @@ impl Config {
                 string_or(section, "control_server_url", &service.control_server_url);
             service.auto_update_url =
                 string_or(section, "auto_update_url", &service.auto_update_url);
+            service.website_url = string_or(section, "website_url", &service.website_url);
             service.keep_update_files =
                 bool_or(section, "keep_update_files", service.keep_update_files);
             service.signal_ca_file = string_or(section, "signal_ca_file", &service.signal_ca_file);
@@ -499,9 +611,30 @@ impl Config {
             service.user_token = string_or(section, "user_token", &service.user_token);
             service.relay_servers = string_or(section, "relay_servers", &service.relay_servers);
             service.loglevel = string_or(section, "loglevel", &service.loglevel);
+            if let Some(raw) = section.get("log_max_size") {
+                if !raw.trim().is_empty() {
+                    match parse_log_size(raw) {
+                        Some(bytes) => service.log_max_size = bytes,
+                        None => tracing::warn!(
+                            value = %raw.trim(),
+                            "配置项 log_max_size 不是合法大小（如 20m/20MB），按缺省 20m 处理"
+                        ),
+                    }
+                }
+            }
+            if let Some(raw) = section.get("log_max_backups") {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    match trimmed.parse::<usize>() {
+                        Ok(count) => service.log_max_backups = count,
+                        Err(_) => tracing::warn!(
+                            value = trimmed,
+                            "配置项 log_max_backups 不是合法整数，按缺省 10 处理"
+                        ),
+                    }
+                }
+            }
             service.database = string_or(section, "database", &service.database);
-            service.identity_database =
-                string_or(section, "identity_database", &service.identity_database);
             service.ipc_port = number_or(section, "ipc_port", service.ipc_port);
             service.service_name = string_or(section, "name", &service.service_name);
             config.service = service;
@@ -538,6 +671,7 @@ impl Config {
             }
             wireguard.mtu = number_or(section, "mtu", wireguard.mtu);
             wireguard.iface = string_or(section, "iface", &wireguard.iface);
+            wireguard.local_ip = string_or(section, "local_ip", &wireguard.local_ip);
             config.wireguard = wireguard;
         }
         if let Some(section) = sections.get("Rdp") {
@@ -569,6 +703,11 @@ impl Config {
         if let Some(section) = sections.get("Publish") {
             let mut publish = config.publish.clone();
             publish.enabled = bool_or(section, "enabled", publish.enabled);
+            publish.show_advanced_protocols = bool_or(
+                section,
+                "show_advanced_protocols",
+                publish.show_advanced_protocols,
+            );
             config.publish = publish;
         }
         if let Some(section) = sections.get("Web") {
@@ -719,7 +858,10 @@ pub fn instance_id(config_path: &Path) -> String {
     format!("{:08x}", hash & 0xffff_ffff)
 }
 
-/// 找配置文件：显式路径 > `<目录>/config.ini`。
+/// 找配置文件：显式路径 > `<目录>/config.ini` > 系统安装目录。
+///
+/// 系统安装目录只在**程序目录及其上一级都没有配置**时兜底，因此绿色包
+/// （配置跟程序放一起）永远优先，不会被机器上另一份安装“抢走”配置。
 pub fn discover(explicit: Option<&str>, dir: &Path) -> Option<PathBuf> {
     if let Some(path) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(path));
@@ -734,7 +876,79 @@ pub fn discover(explicit: Option<&str>, dir: &Path) -> Option<PathBuf> {
             return Some(up);
         }
     }
+    system_config_path().filter(|path| path.exists())
+}
+
+/// 安装程序布局下配置文件的固定位置（不是安装目录里的可写副本）：
+///
+/// - Windows：`%ProgramData%\TaroMesh\config.ini`
+/// - Linux：`/etc/taromesh/config.ini`
+///
+/// 其它平台（macOS / iOS / Android）没有系统级安装布局，返回 `None`。
+pub fn system_config_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let program_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        return Some(program_data.join("TaroMesh").join(CONFIG_FILE_NAME));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return Some(PathBuf::from("/etc/taromesh").join(CONFIG_FILE_NAME));
+    }
+    #[allow(unreachable_code)]
     None
+}
+
+/// 安装程序布局下的运行数据目录（SQLite / rdp-shared / 日志）。
+///
+/// 优先读安装清单 `/var/lib/taromesh/install.ini`（Linux）或
+/// `%ProgramData%\TaroMesh\install.ini`（Windows）里的 `[Install] data_dir`；
+/// 清单不存在时退回默认目录（目录存在才算数）。绿色包不会走到这里：
+/// GUI 会先发现程序目录里的 config.ini，并使用同目录的 service/。
+pub fn system_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let program_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        let root = program_data.join("TaroMesh");
+        return manifest_data_dir(&root.join("install.ini")).or_else(|| {
+            if root.is_dir() {
+                Some(root)
+            } else {
+                None
+            }
+        });
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let root = PathBuf::from("/var/lib/taromesh");
+        return manifest_data_dir(&root.join("install.ini")).or_else(|| {
+            if root.is_dir() {
+                Some(root)
+            } else {
+                None
+            }
+        });
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// 从安装清单文件里取 `[Install] data_dir`。
+fn manifest_data_dir(path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let sections = ini::parse(&text).ok()?;
+    sections
+        .get("Install")
+        .and_then(|section| section.get("data_dir"))
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 /// 读一个字符串项（空值视为未设置 → 用缺省）。
@@ -972,10 +1186,12 @@ signal=
 ## 二级私有化控制面：非空时 API + WebSocket 统一直连该 Web Server。
 ## 独立部署只需填这一项，客户端直连该 Web Server；Signal 仅社区版分布式部署使用。
 control_server_url=
-## 自动更新地址：默认走官方 taromesh-web（由它转发到各 web-server），
+## 自动更新地址：默认走官方更新入口（由它转发到各 web-server），
 ## 独立部署也用它，避免用户自建 web-server 版本滞后导致更新失效。
-## 测试环境改成可达的 taromesh-web 即可（如 http://198.18.18.5:3000）。
-auto_update_url=https://www.taromesh.com
+## 测试环境改成可达的更新入口即可（如 http://198.18.18.5:3000）。
+auto_update_url=https://update.taromesh.com
+## 官方网站地址（点击左上角/关于页图标、下载客户端链接跳转用）。
+website_url=https://www.taromesh.com
 ## 更新完成后是否保留更新器目录（下载暂存/回滚备份）：1=保留（调试用），0=删除。
 keep_update_files=0
 ## wss 自签证书的 CA 文件（相对本目录，或写绝对路径）。
@@ -993,10 +1209,13 @@ user_token=
 #relay_servers=turn:127.0.0.1:3478?transport=udp|user|pass
 ## 守护进程的日志级别
 loglevel=info
-## 业务库文件名（落在 service/ 目录里）
+## 单个日志文件大小上限（如 20m / 20MB，默认 20m）；超过后自动滚动为
+## 带 UTC 时间戳后缀的备份（<日志名>.YYYYMMDD-HHMMSS）。
+log_max_size=20m
+## 历史日志备份保留个数上限（默认 10；超出自动删除最旧备份，0=不保留）。
+log_max_backups=10
+## SQLite 库文件名（落在 service/ 目录里；本端 Peer ID 与业务表同库）
 database=taromesh.db
-## 身份库文件名（落在 service/ 目录里）
-identity_database=taromesh-identity.db
 ## IPC 回环兜底端口（命名管道/UDS 不可用时用）
 ipc_port=7420
 ## 系统服务注册名（留空 = 按本目录自动派生，保证多实例不打架）
@@ -1059,6 +1278,10 @@ video_mode=clear
 ## 其它 Peer 发布到本节点；已保存的发布服务保留，重新启用后恢复。
 ## 等价于 TAROMESH_PUBLISH=0/1。组网、远程桌面、内网穿透至少启用一项。
 enabled=1
+## 协议列表是否放出 WS/WSS（WebSocket）。默认 0 = 只显示 TCP/UDP/HTTP/HTTPS。
+## WS/WSS 走与 HTTP/HTTPS 相同的泛域名入口（80/443 反向代理），只是握手
+## 带 HTTP Upgrade 头；专业用户按协议区分调试时再置 1。
+show_advanced_protocols=0
 
 [Web]
 ## 内嵌 HTTP 管理界面（OpenWrt）的登录凭据。
@@ -1172,6 +1395,7 @@ audio_device=Microphone
 
 [Publish]
 enabled=1
+show_advanced_protocols=1
 
 [Http]
 enabled=1
@@ -1300,6 +1524,33 @@ batch_size=50
             .expect("组网默认开启时仍满足至少一项");
     }
 
+    /// WS/WSS 默认不在协议列表里露出；只有 `[Publish] show_advanced_protocols=1` 才显示。
+    #[test]
+    fn advanced_publish_protocols_default_hidden_and_can_be_shown() {
+        let config = Config::from_text("[Service]\nmode=normal\n").expect("解析");
+        assert!(!config.publish.show_advanced_protocols, "默认不显示 WS/WSS");
+        assert!(config.publish.enabled, "默认仍启用发布服务");
+
+        let config = Config::from_text("[Publish]\nshow_advanced_protocols=1\n")
+            .expect("解析");
+        assert!(config.publish.show_advanced_protocols, "配置后显示 WS/WSS");
+
+        // 兼容常见写法。
+        for raw in ["on", "true", "yes", "0", "off"] {
+            let text = format!("[Publish]\nshow_advanced_protocols={raw}\n");
+            let config = Config::from_text(&text).expect("解析");
+            let expected = matches!(raw, "on" | "true" | "yes");
+            assert_eq!(config.publish.show_advanced_protocols, expected, "{raw}");
+        }
+    }
+
+    /// 内置模板本身必须合法，且模板里写的是关闭（默认隐藏）。
+    #[test]
+    fn default_config_text_hides_advanced_protocols() {
+        let config = Config::from_text(&default_config_text()).expect("内置模板可解析");
+        assert!(!config.publish.show_advanced_protocols);
+    }
+
     /// 组网、远程桌面、内网穿透三者不能同时关闭。
     #[test]
     fn at_least_one_core_feature_must_stay_enabled() {
@@ -1419,6 +1670,23 @@ batch_size=50
         assert_eq!(config.wireguard.mtu, 1400);
     }
 
+    /// `[Wireguard] local_ip`：指定组网出口网卡（多网卡/虚拟机环境的受支持方式）。
+    #[test]
+    fn wireguard_local_ip_is_parsed() {
+        let text = SAMPLE.replace(
+            "[Wireguard]\nenabled=1\nmtu=1400",
+            "[Wireguard]\nenabled=1\nlocal_ip=198.18.243.1",
+        );
+        let config = Config::from_text(&text).expect("解析");
+        assert_eq!(config.wireguard.local_ip, "198.18.243.1");
+        // 缺省为空（自动选路）。
+        assert!(Config::from_text(SAMPLE)
+            .expect("解析")
+            .wireguard
+            .local_ip
+            .is_empty());
+    }
+
     /// `[Wireguard]` 段：开关 / 后端 / MTU / 接口名。
     #[test]
     fn wireguard_section_drives_the_tun_setup() {
@@ -1521,5 +1789,191 @@ batch_size=50
         let updated = set_value(SAMPLE, "Gui", "extra", "1").expect("追加");
         let gui = updated.split("[Service]").next().unwrap_or_default();
         assert!(gui.contains("extra=1"), "{updated}");
+    }
+
+    /// 安装程序把配置放在系统目录；`discover` 必须优先显式路径/绿色包本地
+    /// 配置，只有两者都不存在时才回退到系统安装目录。
+    #[test]
+    fn discover_prefers_explicit_and_local_config_over_system_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "taromesh-discover-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let local = dir.join(CONFIG_FILE_NAME);
+        std::fs::write(&local, "[Service]\n").expect("写本地配置");
+        assert_eq!(discover(None, &dir), Some(local.clone()));
+
+        let explicit = dir.join("custom.ini");
+        assert_eq!(
+            discover(Some(explicit.to_str().expect("UTF-8 临时路径")), &dir),
+            Some(explicit)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 系统安装目录与安装程序/打包脚本必须一致，避免 GUI 找不到配置。
+    #[test]
+    fn system_config_path_matches_installer_layout() {
+        let path = system_config_path();
+        #[cfg(windows)]
+        {
+            let path = path.expect("Windows 应有系统安装配置路径");
+            assert_eq!(
+                path.file_name(),
+                Some(std::ffi::OsStr::new(CONFIG_FILE_NAME))
+            );
+            assert!(
+                path.parent()
+                    .and_then(|parent| parent.file_name())
+                    .is_some_and(|name| name == std::ffi::OsStr::new("TaroMesh")),
+                "{}",
+                path.display()
+            );
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(path, Some(PathBuf::from("/etc/taromesh/config.ini")));
+        #[cfg(not(any(windows, target_os = "linux")))]
+        assert!(path.is_none());
+    }
+
+    /// 安装清单里的 data_dir 决定 GUI 的运行数据目录（rdp-shared/SQLite）。
+    #[test]
+    fn install_manifest_data_dir_is_read() {
+        let path = std::env::temp_dir().join(format!(
+            "taromesh-install-manifest-{}-{}.ini",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(
+            &path,
+            "[Install]\nversion=0.1.2\ninstall_dir=/opt/taromesh\n\
+             config=/etc/taromesh/config.ini\ndata_dir=/var/lib/taromesh\n",
+        )
+        .expect("写安装清单");
+        assert_eq!(
+            manifest_data_dir(&path),
+            Some(PathBuf::from("/var/lib/taromesh"))
+        );
+        std::fs::write(&path, "[Install]\nversion=0.1.2\n").expect("写无 data_dir 清单");
+        assert_eq!(manifest_data_dir(&path), None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 日志滚动配置：默认 20m / 10 份备份，支持 k/m/g 后缀与显式覆盖。
+    #[test]
+    fn log_rotation_config_defaults_and_parsing() {
+        let defaults = ServiceConfig::default();
+        assert_eq!(defaults.log_max_size, 20 * 1024 * 1024);
+        assert_eq!(defaults.log_max_backups, 10);
+
+        // 大小后缀解析：kb/k、mb/m、gb/g、纯数字（字节）、大小写不敏感。
+        for (raw, expected) in [
+            ("20m", 20 * 1024 * 1024),
+            ("20M", 20 * 1024 * 1024),
+            ("20MB", 20 * 1024 * 1024),
+            (" 20 mb ", 20 * 1024 * 1024),
+            ("512k", 512 * 1024),
+            ("2g", 2 * 1024 * 1024 * 1024),
+            ("1048576", 1_048_576),
+        ] {
+            assert_eq!(parse_log_size(raw), Some(expected), "{raw}");
+        }
+        for invalid in ["", "0", "0m", "abc", "-1m", "1.5m", "m"] {
+            assert_eq!(parse_log_size(invalid), None, "{invalid}");
+        }
+
+        let config = Config::from_text(
+            "[Service]\nlog_max_size=5m\nlog_max_backups=3\n",
+        )
+        .expect("解析");
+        assert_eq!(config.service.log_max_size, 5 * 1024 * 1024);
+        assert_eq!(config.service.log_max_backups, 3);
+
+        // 非法值回落到缺省，不影响启动。
+        let invalid = Config::from_text(
+            "[Service]\nlog_max_size=bad\nlog_max_backups=oops\n",
+        )
+        .expect("解析");
+        assert_eq!(invalid.service.log_max_size, DEFAULT_LOG_MAX_SIZE_BYTES);
+        assert_eq!(invalid.service.log_max_backups, DEFAULT_LOG_MAX_BACKUPS);
+
+        // 默认配置模板必须包含两个新项。
+        let text = default_config_text();
+        assert!(text.contains("log_max_size=20m"), "{text}");
+        assert!(text.contains("log_max_backups=10"), "{text}");
+    }
+
+    /// 默认更新入口与官网地址：更新走独立子域，官网默认 www。
+    #[test]
+    fn service_url_defaults_and_overrides() {
+        let defaults = ServiceConfig::default();
+        assert_eq!(defaults.auto_update_url, "https://update.taromesh.com");
+        assert_eq!(defaults.website_url, "https://www.taromesh.com");
+
+        let config = Config::from_text(
+            "[Service]\nauto_update_url=https://update.example\nwebsite_url=https://www.example\n",
+        )
+        .expect("解析");
+        assert_eq!(config.service.auto_update_url, "https://update.example");
+        assert_eq!(config.service.website_url, "https://www.example");
+
+        // 环境变量优先于配置；空白值视为未设置并回落到默认值。
+        assert_eq!(
+            resolve_update_base_url(
+                Some("https://env-update.example"),
+                config.service.auto_update_url.as_str()
+            ),
+            "https://env-update.example"
+        );
+        assert_eq!(
+            resolve_update_base_url(Some("  "), "  "),
+            DEFAULT_UPDATE_BASE_URL
+        );
+        assert_eq!(
+            resolve_website_url(
+                Some("https://env-site.example"),
+                config.service.website_url.as_str()
+            ),
+            "https://env-site.example"
+        );
+        assert_eq!(resolve_website_url(None, ""), DEFAULT_WEBSITE_URL);
+    }
+
+    /// 存量配置里的旧默认更新地址必须自动迁移到新的 update 子域。
+    #[test]
+    fn legacy_default_update_url_migrates_to_update_subdomain() {
+        for legacy in [
+            "https://www.taromesh.com",
+            "https://www.taromesh.com/",
+            " https://WWW.taromesh.com ",
+        ] {
+            assert_eq!(
+                resolve_update_base_url(None, legacy),
+                DEFAULT_UPDATE_BASE_URL,
+                "{legacy} 应迁移"
+            );
+        }
+        // 自定义地址不受影响，环境变量仍最高优先。
+        assert_eq!(
+            resolve_update_base_url(None, "https://custom.example"),
+            "https://custom.example"
+        );
+        assert_eq!(
+            resolve_update_base_url(Some("https://env.example"), "https://www.taromesh.com"),
+            "https://env.example"
+        );
+        // 显式环境变量即使写成旧地址也必须原样生效（只迁移配置文件里的旧默认值）。
+        assert_eq!(
+            resolve_update_base_url(Some("https://www.taromesh.com"), ""),
+            "https://www.taromesh.com"
+        );
     }
 }

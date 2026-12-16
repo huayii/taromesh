@@ -35,13 +35,15 @@ async fn main() -> Result<()> {
         "host" => run_host(parse_options(args)).await,
         "client" => run_client(parse_options(args)).await,
         "file-bench" => run_file_bench(parse_options(args)).await,
+        "codec-switch" => run_codec_switch(parse_options(args)).await,
         "-h" | "--help" | "help" => {
             println!(
                 "rdp-probe host --bind 0.0.0.0:47123 --password <pw> \
                  [--source display:0|window:<id>|camera:<index>] [--codec h264] [--audio]\n\
                  rdp-probe client --addr <ip:port> --password <pw> [--timeout 15] \
                  [--expect-codec h264] [--verify-whiteboard] [--file-mb 64]\n\
-                 rdp-probe file-bench --addr <ip:port> --password <pw> [--file-mb 64]"
+                 rdp-probe file-bench --addr <ip:port> --password <pw> [--file-mb 64]\n\
+                 rdp-probe codec-switch --addr <ip:port> --password <pw> [--timeout 15]"
             );
             Ok(())
         }
@@ -435,3 +437,97 @@ fn parse_source(value: &str) -> Result<CaptureSource> {
     }
     anyhow::bail!("--source 必须是 display:N / window:ID / camera:N")
 }
+
+/// 在线验证「自动 / JPEG / H.264」三档手动切换：逐档发 `set_codec` 并观察
+/// 被控端实际下发的编码是否随之改变（自动档要求回到被控端自己的选择）。
+async fn run_codec_switch(options: std::collections::HashMap<String, String>) -> Result<()> {
+    use rdp::client::RdpClient;
+
+    let addr: SocketAddr = options
+        .get("addr")
+        .context("codec-switch 必须提供 --addr <ip:port>")?
+        .parse()
+        .context("--addr 不是合法的 ip:port")?;
+    let password = options
+        .get("password")
+        .cloned()
+        .context("codec-switch 必须提供 --password")?;
+    let timeout = options
+        .get("timeout")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(10);
+
+    let mut client = RdpClient::connect(addr, &password).await?;
+    println!(
+        "RDP_CODEC_START addr={addr} codecs={:?} initial={:?}",
+        client.info.codecs, client.info.codec
+    );
+    let supports_h264 = client
+        .info
+        .codecs
+        .iter()
+        .any(|codec| *codec == CodecId::H264);
+    // 顺序即产品交互顺序：自动 → JPEG → H.264 → 自动。
+    let mut steps: Vec<(&str, Option<CodecId>)> = vec![("auto", None), ("jpeg", Some(CodecId::Jpeg))];
+    if supports_h264 {
+        steps.push(("h264", Some(CodecId::H264)));
+    } else {
+        println!("RDP_CODEC_SKIP h264 (被控端未上报 H.264 编码能力)");
+    }
+    steps.push(("auto", None));
+
+    let mut failures = Vec::new();
+    for (name, expected) in steps {
+        client.send(ControlEvent::SetCodec {
+            codec: name.to_owned(),
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(timeout);
+        let mut observed = None;
+        let mut seen: Vec<String> = Vec::new();
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(remaining, client.video_rx.recv()).await {
+                Ok(Some(VideoEvent::Packet(packet))) => {
+                    if packet.len() >= 24 && &packet[..4] == b"RFV1" {
+                        let header = rdp::protocol::VideoHeader::decode(&packet[..24])?;
+                        seen.push(format!("{:?}", header.codec));
+                        // 自动档 = 被控端自选，只要求能出帧；锁定档必须命中。
+                        if expected.is_none() || header.codec == expected.unwrap() {
+                            observed = Some(header.codec);
+                            break;
+                        }
+                    }
+                }
+                Ok(Some(VideoEvent::Error(message))) => anyhow::bail!("视频通道错误: {message}"),
+                Ok(Some(VideoEvent::Closed)) | Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+        match observed {
+            Some(codec) => {
+                let want = expected.map(|codec| format!("{codec:?}"));
+                println!(
+                    "RDP_CODEC_SWITCH want={name} expected={} observed={codec:?} ok=true seen={seen:?}",
+                    want.unwrap_or_else(|| "auto".to_owned())
+                );
+                if let Some(expected) = expected {
+                    if codec != expected {
+                        failures.push(format!("{name}: 期望 {expected:?} 实际 {codec:?}"));
+                    }
+                }
+            }
+            None => {
+                println!("RDP_CODEC_SWITCH want={name} observed=none ok=false seen={seen:?}");
+                failures.push(format!("{name}: {timeout} 秒内没有收到匹配编码的视频帧"));
+            }
+        }
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "编码切换校验失败: {}",
+        failures.join("；")
+    );
+    println!("RDP_CODEC_OK steps={}", if supports_h264 { 4 } else { 3 });
+    Ok(())
+}
+
