@@ -558,6 +558,99 @@ async fn service_status() -> Result<String, String> {
     Ok(text)
 }
 
+/// 选择并准备更新暂存目录：优先与原安装目录同级的 <name>.update（绿色包），
+/// 不可写时回退到同卷的运行数据目录（安装程序布局）。
+///
+/// 返回的目录必须已存在且当前用户可写；updater 下载步骤不再需要提权。
+fn prepare_update_stage(root: &Path, runtime: &Path) -> Result<PathBuf, String> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| "绿色目录无父目录".to_owned())?;
+    let name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| "绿色目录无名称".to_owned())?;
+    let mut candidates = vec![parent.join(format!("{name}.update"))];
+    let fallback = runtime.join("update-stage");
+    // 回退目录不能在 root 内：updater 会先把 root 改名备份，暂存目录若
+    // 跟着被移走，第二步 rename(stage, root) 就找不到源目录。
+    if !fallback.starts_with(root) && !candidates.contains(&fallback) {
+        candidates.push(fallback);
+    }
+    let mut last_error = String::new();
+    for stage in candidates {
+        let _ = std::fs::remove_dir_all(&stage);
+        if let Err(error) = std::fs::create_dir_all(&stage) {
+            last_error = format!("{}: {error}", stage.display());
+            continue;
+        }
+        // create_dir_all 对已存在但不可写的目录也返回 Ok；实际写一个探针文件确认。
+        let probe = stage.join(format!(".write-test-{}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+        {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                return Ok(stage);
+            }
+            Err(error) => {
+                last_error = format!("{}: {error}", stage.display());
+                let _ = std::fs::remove_dir_all(&stage);
+            }
+        }
+    }
+    Err(format!("无法创建可写的更新暂存目录（{last_error}）"))
+}
+
+#[cfg(test)]
+mod update_stage_tests {
+    use super::prepare_update_stage;
+    use std::path::PathBuf;
+
+    fn temp_base(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "taromesh-update-stage-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    /// 回归：安装在 Program Files 时，<Program Files>\TaroMesh.update 不可写，
+    /// 非提权下载必须回退到运行数据目录，否则自动更新在下载阶段就 Access denied。
+    #[test]
+    fn installed_layout_falls_back_to_runtime_dir_when_sibling_is_blocked() {
+        let base = temp_base("installed");
+        let root = base.join("ProgramFiles").join("TaroMesh");
+        let runtime = base.join("ProgramData").join("TaroMesh");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&runtime).unwrap();
+        // 用同名文件占位，模拟父目录不可创建目录（比 ACL 跨平台/可重复）。
+        std::fs::write(base.join("ProgramFiles").join("TaroMesh.update"), b"x").unwrap();
+        let stage = prepare_update_stage(&root, &runtime).unwrap();
+        assert_eq!(stage, runtime.join("update-stage"));
+        assert!(stage.is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 绿色包：优先与原目录同级的 <name>.update，绝不把 stage 放进 root 内。
+    #[test]
+    fn portable_layout_prefers_sibling_stage_outside_root() {
+        let base = temp_base("portable");
+        let root = base.join("green").join("TaroMesh");
+        let runtime = root.join("service");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let stage = prepare_update_stage(&root, &runtime).unwrap();
+        assert_eq!(stage, root.parent().unwrap().join("TaroMesh.update"));
+        assert!(!stage.starts_with(&root));
+        assert!(stage.is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
 /// 更新结束后是否保留更新目录（`[Service] keep_update_files`，默认 false）。
 fn keep_update_files() -> bool {
     config_path()
@@ -615,16 +708,10 @@ async fn update_apply() -> Result<String, String> {
         return Err(format!("缺少更新器: {}", updater.display()));
     }
     let root = gui_dir();
-    let parent = root
-        .parent()
-        .ok_or_else(|| "绿色目录无父目录".to_owned())?
-        .to_path_buf();
-    let name = root
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| "绿色目录无名称".to_owned())?;
-    let stage = parent.join(format!("{name}.update"));
-    let _ = std::fs::remove_dir_all(&stage);
+    // 安装到 Program Files / /opt 时普通用户不能写安装目录的父目录；
+    // 必须回退到同卷且用户可写的运行数据目录（ProgramData\TaroMesh /
+    // /var/lib/taromesh）暂存，再由提权后的 updater 原子替换。
+    let stage = prepare_update_stage(&root, &runtime_dir())?;
 
     // 1) 下载并解压到暂存目录（无需提权）。
     let mut download = std::process::Command::new(&updater);

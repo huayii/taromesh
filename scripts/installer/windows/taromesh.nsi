@@ -25,6 +25,10 @@ ManifestDPIAwareness PerMonitorV2
 !ifndef VERSION4
   !define VERSION4 "0.0.0.0"
 !endif
+; x64 / arm64：仅在编译期决定拒绝错误系统架构。
+!ifndef ARCH
+  !define ARCH "x64"
+!endif
 !ifndef STAGE
   !error "必须通过 /DSTAGE=<安装暂存目录> 指定文件来源"
 !endif
@@ -96,6 +100,8 @@ LangString TAROMESH_RUN_APP ${LANG_SIMPCHINESE} "运行 TaroMesh 界面"
 LangString TAROMESH_RUN_APP ${LANG_ENGLISH} "Run TaroMesh"
 LangString TAROMESH_X64_REQUIRED ${LANG_SIMPCHINESE} "TaroMesh 仅支持 64 位 Windows。"
 LangString TAROMESH_X64_REQUIRED ${LANG_ENGLISH} "TaroMesh requires 64-bit Windows."
+LangString TAROMESH_ARM64_REQUIRED ${LANG_SIMPCHINESE} "此安装包适用于 Windows ARM64。"
+LangString TAROMESH_ARM64_REQUIRED ${LANG_ENGLISH} "This package is for Windows on ARM64."
 LangString TAROMESH_DETECT_OLD ${LANG_SIMPCHINESE} "检测到已安装的 TaroMesh，先卸载旧程序（保留配置与数据）："
 LangString TAROMESH_DETECT_OLD ${LANG_ENGLISH} "Existing TaroMesh installation found; uninstalling the old program first (config and data are preserved):"
 LangString TAROMESH_CONFIG_CREATED ${LANG_SIMPCHINESE} "已创建配置文件："
@@ -146,10 +152,19 @@ Function .onInit
   ; $APPDATA 在 all 上下文下解析为 C:\ProgramData。
   SetShellVarContext all
 
+!if "${ARCH}" == "arm64"
+  ; x86 NSIS 壳在 ARM64 上以仿真运行，PROCESSOR_ARCHITEW6432 才是原生架构。
+  ReadEnvStr $0 "PROCESSOR_ARCHITEW6432"
+  ${If} $0 != "ARM64"
+    MessageBox MB_ICONSTOP "$(TAROMESH_ARM64_REQUIRED)"
+    Abort
+  ${EndIf}
+!else
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "$(TAROMESH_X64_REQUIRED)"
     Abort
   ${EndIf}
+!endif
 
   ; WebView2 Runtime：Tauri 桌面端依赖。Windows 11 默认内置，旧 Win10
   ; 可能没有；这里只提示，不阻断安装（服务端组件不依赖它）。

@@ -286,10 +286,13 @@ try {
             $cargoToml = Get-Content (Join-Path $repo "Cargo.toml") -Raw
             $version = if ($cargoToml -match '(?m)^version = "([^"]+)"') { $Matches[1] } else { "0.0.0" }
             $arch = if ($MuslTarget -match "aarch64|arm64") { "aarch64" } else { "x86_64" }
-            Write-Host "== [5/6] 生成 Linux 安装程序（依赖/服务/卸载器）..." -ForegroundColor Cyan
+            Write-Host "== [5/6] 生成 Linux 服务器节点 / Web Server 安装程序..." -ForegroundColor Cyan
             & pwsh -NoProfile -File (Join-Path $repo "scripts/package-linux-installer.ps1") `
                 -Repo $repo -BinDir $outDir -OutDir $outDir -Version $version -Arch $arch
-            if ($LASTEXITCODE -ne 0) { throw "生成 Linux 安装程序失败" }
+            if ($LASTEXITCODE -ne 0) { throw "生成 Linux 服务器节点安装程序失败" }
+            & pwsh -NoProfile -File (Join-Path $repo "scripts/package-linux-installer.ps1") `
+                -WebServer -Repo $repo -BinDir $outDir -OutDir $outDir -Version $version -Arch $arch
+            if ($LASTEXITCODE -ne 0) { throw "生成 Web Server 安装程序失败" }
         }
         if (-not $Static -and -not $RdpOnly -and -not $SkipGui) {
             # 桌面版：client（含 RDP）+ client-gui + 托盘 + 依赖检测。

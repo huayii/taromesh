@@ -8,6 +8,7 @@ export const SITE = {
 };
 
 export const NAV = [
+  { href: "/docs", label: "文档" },
   { href: "/features", label: "功能" },
   { href: "/download", label: "下载" },
   { href: "/self-host", label: "独立部署" },
@@ -75,22 +76,176 @@ export const STEPS = [
   { title: "开始安全访问", desc: "设备自动建立加密连接，输入 ID 与密码即可远程桌面、传输文件、访问内网服务。" },
 ];
 
+/** 当前官网展示的发布版本（与 GitHub Release 的制品文件名保持一致）。 */
+export const RELEASE_VERSION = "0.1.3";
+
+/** 某个 Release 制品的直链（跟随 latest release）。 */
+export function githubDownloadUrl(repo: string, asset: string): string {
+  return `${githubBase(repo)}/releases/latest/download/${asset}`;
+}
+
+/** 某个 Release 制品的固定版本直链（用于排查 / 历史版本引用）。 */
+export function githubVersionedAssetUrl(repo: string, version: string, asset: string): string {
+  return `${githubBase(repo)}/releases/download/v${version}/${asset}`;
+}
+
+export type DownloadVariant =
+  | "installer"
+  | "portable"
+  | "run"
+  | "zip"
+  | "apk"
+  | "releases"
+  | "store";
+
+export type PlatformDownload = {
+  /** 显示用的版本 / 架构标签（如 x64、x86_64、universal）。 */
+  arch?: string;
+  variant: DownloadVariant;
+  format: string;
+  /** Release 制品文件名；与 href 二选一。 */
+  asset?: string;
+  href?: string;
+  /** App Store 等尚未上架的占位链接。 */
+  soon?: boolean;
+};
+
 export type Platform = {
-  key: string;
+  key: "windows" | "linux" | "macos" | "ios" | "android" | "openwrt";
   name: string;
   icon: IconName;
   arch: string;
   format: string;
-  kind: "release" | "store";
+  /** 对应的安装说明章节。 */
+  docsHref: string;
+  downloads: PlatformDownload[];
 };
 
+/**
+ * 客户端下载清单。
+ *
+ * - 桌面客户端带远程桌面（glibc 动态链接），服务端请用 SERVER_PRODUCTS；
+ * - 服务端节点 / Web Server 仅提供 Linux amd64(x86_64) / arm64(aarch64)；
+ * - iOS 尚未上架，App Store 链接是占位。
+ */
 export const PLATFORMS: Platform[] = [
-  { key: "windows", name: "Windows", icon: "desktop", arch: "x64 · arm64", format: ".zip / .exe", kind: "release" },
-  { key: "linux", name: "Linux", icon: "opensource", arch: "x64 · arm64 · mips", format: ".tar.gz", kind: "release" },
-  { key: "macos", name: "macOS", icon: "desktop", arch: "Apple Silicon · Intel", format: ".dmg / .zip", kind: "release" },
-  { key: "ios", name: "iOS", icon: "devices", arch: "arm64", format: "App Store", kind: "store" },
-  { key: "android", name: "Android", icon: "devices", arch: "arm64 · armv7", format: ".apk", kind: "release" },
-  { key: "openwrt", name: "OpenWrt", icon: "network", arch: "aarch64 · mips", format: ".ipk", kind: "release" },
+  {
+    key: "windows",
+    name: "Windows",
+    icon: "desktop",
+    arch: "x64 · arm64",
+    format: ".exe / .zip",
+    docsHref: "/docs/clients#windows",
+    downloads: [
+      { variant: "installer", arch: "x64", format: ".exe", asset: `TaroMesh-Setup-${RELEASE_VERSION}-x64.exe` },
+      { variant: "installer", arch: "arm64", format: ".exe", asset: `TaroMesh-Setup-${RELEASE_VERSION}-arm64.exe` },
+      { variant: "portable", arch: "x64", format: ".zip", asset: `TaroMesh-${RELEASE_VERSION}-x64.zip` },
+      { variant: "portable", arch: "arm64", format: ".zip", asset: `TaroMesh-${RELEASE_VERSION}-arm64.zip` },
+    ],
+  },
+  {
+    key: "linux",
+    name: "Linux",
+    icon: "opensource",
+    arch: "x86_64 · aarch64",
+    format: ".run / .zip",
+    docsHref: "/docs/clients#linux",
+    downloads: [
+      { variant: "run", arch: "x86_64", format: ".run", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-x86_64.run` },
+      { variant: "run", arch: "aarch64", format: ".run", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-aarch64.run` },
+      { variant: "zip", arch: "x86_64", format: ".zip", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-x86_64.zip` },
+      { variant: "zip", arch: "aarch64", format: ".zip", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-aarch64.zip` },
+    ],
+  },
+  {
+    key: "openwrt",
+    name: "OpenWrt",
+    icon: "network",
+    arch: "x86_64 · aarch64 · mipsel",
+    format: ".ipk",
+    docsHref: "/docs/clients#openwrt",
+    downloads: [{ variant: "releases", format: ".ipk" }],
+  },
+  {
+    key: "android",
+    name: "Android",
+    icon: "devices",
+    arch: "universal · Android 8+",
+    format: ".apk",
+    docsHref: "/docs/clients#android",
+    downloads: [
+      { variant: "apk", arch: "universal", format: ".apk", asset: `taromesh-android-release-universal-${RELEASE_VERSION}.apk` },
+    ],
+  },
+  {
+    key: "ios",
+    name: "iOS",
+    icon: "devices",
+    arch: "iOS 15+ · arm64",
+    format: "App Store",
+    docsHref: "/docs/clients#ios",
+    downloads: [
+      { variant: "store", format: "App Store", href: "https://apps.apple.com/app/taromesh", soon: true },
+    ],
+  },
+  {
+    key: "macos",
+    name: "macOS",
+    icon: "desktop",
+    arch: "Apple Silicon · Intel",
+    format: ".dmg / .zip",
+    docsHref: "/docs/clients",
+    downloads: [{ variant: "releases", format: ".dmg / .zip" }],
+  },
+];
+
+export type ServerProduct = {
+  key: "webServer" | "serverNode";
+  icon: IconName;
+  docsHref: string;
+  arch: { label: string; arch: "x86_64" | "aarch64"; runAsset: string; zipAsset: string }[];
+};
+
+/** 服务端（自托管）下载清单：仅 Linux，musl 静态，amd64 / arm64。 */
+export const SERVER_PRODUCTS: ServerProduct[] = [
+  {
+    key: "webServer",
+    icon: "globe",
+    docsHref: "/docs/web-server",
+    arch: [
+      {
+        label: "x86_64 (amd64)",
+        arch: "x86_64",
+        runAsset: `taromesh-web-server-${RELEASE_VERSION}-linux-x86_64.run`,
+        zipAsset: `taromesh-web-server-${RELEASE_VERSION}-linux-x86_64.zip`,
+      },
+      {
+        label: "aarch64 (arm64)",
+        arch: "aarch64",
+        runAsset: `taromesh-web-server-${RELEASE_VERSION}-linux-aarch64.run`,
+        zipAsset: `taromesh-web-server-${RELEASE_VERSION}-linux-aarch64.zip`,
+      },
+    ],
+  },
+  {
+    key: "serverNode",
+    icon: "network",
+    docsHref: "/docs/server",
+    arch: [
+      {
+        label: "x86_64 (amd64)",
+        arch: "x86_64",
+        runAsset: `taromesh-server-${RELEASE_VERSION}-linux-x86_64.run`,
+        zipAsset: `taromesh-server-${RELEASE_VERSION}-linux-x86_64.zip`,
+      },
+      {
+        label: "aarch64 (arm64)",
+        arch: "aarch64",
+        runAsset: `taromesh-server-${RELEASE_VERSION}-linux-aarch64.run`,
+        zipAsset: `taromesh-server-${RELEASE_VERSION}-linux-aarch64.zip`,
+      },
+    ],
+  },
 ];
 
 export type Plan = {

@@ -136,8 +136,12 @@ OpenWrt）由 `scripts/sync-version.mjs` 同步，CI 用 `--check` 拦截漂移�
 6. 下载或提权失败时，GUI/更新器会清掉未完成的暂存目录（`keep_update_files=1`
    除外）。
 
-注意：stage 必须是 root 的**同卷兄弟目录**（如 `<root>.update`），否则 rename
-跨卷会失败；updater 由 GUI 复制到临时目录后提权拉起，避免锁住自身所在的绿色目录。
+注意：stage 必须与 root **同卷**，否则 rename 跨卷会失败。GUI 优先使用
+`<root>.update`（绿色目录同级）；安装到 `Program Files` / `/opt` 时普通用户
+不可写程序目录，GUI 会自动回退到同卷的运行数据目录（Windows
+`%ProgramData%\TaroMesh\update-stage`、Linux `/var/lib/taromesh/update-stage`）
+完成非提权下载，再由 updater 提权应用。updater 由 GUI 复制到临时目录后提权
+拉起，避免锁住自身所在的绿色目录。
 
 ## 验证
 
@@ -152,8 +156,10 @@ OpenWrt）由 `scripts/sync-version.mjs` 同步，CI 用 `--check` 拦截漂移�
 
 推送形如 `v0.1.1` 的 tag 会触发 `.github/workflows/release.yml`，产出：
 
-- Windows / Linux / macOS 桌面包；
-- Linux 静态服务端（`clientd` + `client-web`）；
+- Windows 安装器与绿色 zip（`TaroMesh-Setup-<版本>-<x64|arm64>.exe`、`TaroMesh-<版本>-<x64|arm64>.zip`）；
+- Linux 桌面版 `taromesh-desktop-<版本>-linux-<x86_64|aarch64>.run/.zip`；
+- Linux 静态节点 `taromesh-server-<版本>-linux-<x86_64|aarch64>.run/.zip`（`clientd` + `client-web`）；
+- Linux Web Server `taromesh-web-server-<版本>-linux-<x86_64|aarch64>.run/.zip`；
 - Android APK（Android job 成功时）；
 - OpenWrt `x86_64` / `aarch64_cortex-a53` / `mipsel_24kc` 的 `plain` 与 `compressed`
   两种 `.ipk`；

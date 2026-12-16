@@ -1,7 +1,11 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-  组装 TaroMesh Windows 安装程序（NSIS），供 scripts/build.ps1 -Package 调用。
+  组装 TaroMesh Windows 安装程序（NSIS）和绿色版 zip，供 scripts/build.ps1 -Package 调用。
+
+  每个架构只产出两份文件：
+    TaroMesh-Setup-<版本>-<x64|arm64>.exe  安装程序
+    TaroMesh-<版本>-<x64|arm64>.zip        绿色文件夹（与安装目录同布局，可自动更新）
 
 .DESCRIPTION
   安装布局：
@@ -42,6 +46,9 @@ param(
     [string]$OutDir = "",
     [string]$Version = "",
     [string]$OutputFile = "",
+    # x64 / arm64：决定默认输出文件名和安装器架构校验。
+    [ValidateSet("x64", "arm64")]
+    [string]$Arch = "x64",
     # debug 构建：输出文件名加 -debug 后缀
     [ValidateSet("release", "debug")]
     [string]$Mode = "release",
@@ -62,6 +69,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "archive-utils.ps1")
 if (-not $Repo) { $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path }
 $Repo = (Resolve-Path $Repo).Path
 
@@ -178,10 +186,11 @@ $version4 = $versionParts -join '.'
 
 $suffix = if ($Mode -eq "debug") { "-debug" } else { "" }
 if (-not $OutputFile) {
-    $OutputFile = Join-Path $outDir "TaroMesh-Setup-$Version-x64$suffix.exe"
+    $OutputFile = Join-Path $outDir "TaroMesh-Setup-$Version-$Arch$suffix.exe"
 } elseif (-not [System.IO.Path]::IsPathRooted($OutputFile)) {
     $OutputFile = Join-Path $Repo $OutputFile
 }
+$zipFile = Join-Path (Split-Path -Parent $OutputFile) "TaroMesh-$Version-$Arch$suffix.zip"
 
 # ---- 文件清单（桌面绿色包布局；clientd 是服务器版独立守护进程，不能放进
 # 桌面安装包——service-installer 会优先选 clientd，桌面端就变成服务器节点了）----
@@ -248,6 +257,7 @@ try {
         "-INPUTCHARSET", "UTF8",
         "/DVERSION=$Version",
         "/DVERSION4=$version4",
+        "/DARCH=$Arch",
         "/DSTAGE=$stage",
         "/DOUTFILE=$OutputFile",
         "/DICONFILE=$icon",
@@ -264,6 +274,14 @@ try {
         throw "makensis 完成但未生成 $OutputFile"
     }
     Invoke-AuthenticodeSign $OutputFile
+    # 绿色包与安装器使用同一份 staged 布局（service/ 子目录、wintun.dll、
+    # 配置模板与 CA），这样 updater apply 可直接对绿色目录原子替换，
+    # 也避免再额外复制 Tauri 的 setup.exe / msi。
+    Write-Host "== 生成 Windows 绿色包（zip）" -ForegroundColor Cyan
+    Remove-Item -LiteralPath $zipFile -Force -ErrorAction SilentlyContinue
+    New-ZipFromDirectory -SourceDir $stage -ZipPath $zipFile
+    $zipSize = (Get-Item $zipFile).Length / 1MB
+    Write-Host ("   完成：{0}（{1:N1} MB）" -f $zipFile, $zipSize) -ForegroundColor Green
     $size = (Get-Item $OutputFile).Length / 1MB
     Write-Host ("   完成：{0}（{1:N1} MB）" -f $OutputFile, $size) -ForegroundColor Green
     return $OutputFile

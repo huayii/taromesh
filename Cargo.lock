@@ -179,7 +179,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "appconfig"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "encoding_rs",
@@ -1138,7 +1138,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "client"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "appconfig",
@@ -1239,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "common"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "rustls 0.23.45",
@@ -3481,7 +3481,7 @@ checksum = "8e537132deb99c0eb4b752f0346b6a836200eaaa3516dd7e5514b63930a09e5d"
 
 [[package]]
 name = "ipc"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "bytes",
  "futures-util",
@@ -5498,7 +5498,7 @@ dependencies = [
 
 [[package]]
 name = "rdp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6213,7 +6213,7 @@ dependencies = [
 
 [[package]]
 name = "service"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "tracing",
@@ -6276,7 +6276,7 @@ dependencies = [
 
 [[package]]
 name = "shared_control"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "common",
@@ -6301,7 +6301,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "signal"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "appconfig",
@@ -8025,7 +8025,7 @@ dependencies = [
 
 [[package]]
 name = "web-server"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "appconfig",

@@ -160,12 +160,14 @@ has_graphical_session() {
 
 # ---------------------------------------------------------------- 环境检查
 check_support() {
-    case "$(uname -m)" in
-        x86_64|amd64) ;;
-        *) die "桌面版目前只支持 x86_64（当前 $(uname -m)）" "desktop installer supports x86_64 only (found $(uname -m))" ;;
+    host_arch=$(uname -m)
+    case "$host_arch" in
+        x86_64|amd64) host_arch="x86_64" ;;
+        aarch64|arm64) host_arch="aarch64" ;;
+        *) die "桌面版支持 x86_64 与 aarch64（当前 $host_arch）" "desktop installer supports x86_64 and aarch64 (found $host_arch)" ;;
     esac
-    if [ -n "$PKG_ARCH" ] && [ "$PKG_ARCH" != "x86_64" ]; then
-        die "安装包架构是 $PKG_ARCH，与当前系统不匹配" "package architecture $PKG_ARCH does not match this system"
+    if [ -n "$PKG_ARCH" ] && [ "$PKG_ARCH" != "$host_arch" ]; then
+        die "安装包架构是 $PKG_ARCH，当前系统是 $host_arch" "package architecture $PKG_ARCH does not match system $host_arch"
     fi
     # 不能只看 musl loader 是否存在（很多 glibc 构建机也装了 musl 工具链）；
     # 以 ldd 自己报告的 libc 为准。

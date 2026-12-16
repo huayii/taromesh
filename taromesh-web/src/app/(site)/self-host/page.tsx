@@ -13,6 +13,7 @@ export async function generateMetadata(): Promise<Metadata> {
 export default async function SelfHostPage() {
   const locale = await getLocale();
   const m = t(locale).selfHost;
+  const docs = t(locale).docs;
 
   return (
     <div className="container-page py-20">
@@ -45,6 +46,26 @@ export default async function SelfHostPage() {
         </ul>
       </div>
 
+      <div className="mx-auto mt-16 max-w-4xl">
+        <h2 className="text-center text-lg font-semibold text-white">{m.docsTitle}</h2>
+        <div className="mt-5 grid gap-4 sm:grid-cols-3">
+          {m.docs.map((doc) => (
+            <Link
+              key={doc.href}
+              href={doc.href}
+              className="card group block p-5 transition hover:border-white/20 hover:bg-white/[0.05]"
+            >
+              <span className="text-sm font-semibold text-white">{doc.label}</span>
+              <span className="mt-1.5 block text-xs leading-relaxed text-slate-400">{doc.desc}</span>
+              <span className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-brand-300">
+                {docs.read}
+                <Icon name="arrow" className="h-3.5 w-3.5 transition group-hover:translate-x-0.5" />
+              </span>
+            </Link>
+          ))}
+        </div>
+      </div>
+
       <div className="mx-auto mt-16 max-w-3xl">
         <div className="card flex flex-col gap-6 p-8 sm:flex-row sm:items-center sm:justify-between">
           <div>
@@ -73,6 +94,10 @@ export default async function SelfHostPage() {
         <Link href="/download" className="btn-primary">
           <Icon name="download" className="h-4 w-4" />
           {m.ctaDownload}
+        </Link>
+        <Link href="/docs/web-server" className="btn-ghost">
+          <Icon name="files" className="h-4 w-4" />
+          {docs.read}
         </Link>
         <Link href="/support" className="btn-ghost">
           {m.ctaSupport}

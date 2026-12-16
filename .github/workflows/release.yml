@@ -41,7 +41,15 @@ jobs:
 
   windows:
     needs: meta
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -68,46 +76,53 @@ jobs:
           pnpm --dir client-gui build
           cargo build --release -p client --features server --bin client --bin clientd --bin taromesh-tray
           cargo build --release -p client --features update --bin taromesh-updater
-          cargo build --release -p client --bin rdp-probe
-          cargo build --release -p web-server
-          cargo build --release -p ipc --bins
           cargo build --release -p service --bins
-          cargo build --release -p rdp --features host --bin taromesh-input
           cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
-      - name: Package
+      - name: Prepare wintun
         shell: pwsh
         run: |
-          $ver = "${{ needs.meta.outputs.version }}"
-          $dir = "release/taromesh-windows-x86_64-$ver"
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          $files = @(
-            "target/release/client.exe", "target/release/clientd.exe",
-            "target/release/client-web.exe", "target/release/web-server.exe",
-            "target/release/taromesh-updater.exe", "target/release/taromesh-tray.exe",
-            "target/release/service-installer.exe", "target/release/ipc-probe.exe",
-            "target/release/rdp-probe.exe", "target/release/taromesh-input.exe",
-            "client-gui/src-tauri/target/release/client-gui.exe"
-          )
-          foreach ($f in $files) { if (Test-Path $f) { Copy-Item $f $dir } }
-          New-Item -ItemType Directory -Force -Path "$dir/certs" | Out-Null
-          Copy-Item "certs/dev-ca.crt" "$dir/certs/dev-ca.crt"
-          try {
-            Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip -UseBasicParsing
-            Expand-Archive -Path wintun.zip -DestinationPath wintun -Force
-            $dll = Get-ChildItem -Path wintun -Recurse -Filter wintun.dll |
-              Where-Object { $_.FullName -match 'amd64' } | Select-Object -First 1
-            if ($dll) { Copy-Item $dll.FullName "$dir/wintun.dll" }
-          } catch { Write-Warning "wintun download skipped: $_" }
-          Compress-Archive -Path "$dir/*" -DestinationPath "release/taromesh-windows-x86_64-$ver.zip"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip -UseBasicParsing
+          Expand-Archive -Path wintun.zip -DestinationPath wintun -Force
+          $label = if ("${{ matrix.arch }}" -eq "arm64") { "arm64" } else { "amd64" }
+          $dll = Get-ChildItem -Path wintun -Recurse -Filter wintun.dll |
+            Where-Object { $_.FullName -match "[\\/]$label[\\/]" } | Select-Object -First 1
+          if (-not $dll) { throw "wintun dll for $label not found" }
+          Copy-Item $dll.FullName wintun.dll -Force
+      - name: Install NSIS
+        shell: pwsh
+        run: choco install nsis -y --no-progress
+      - name: Package installer + portable zip
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/package-windows-installer.ps1 `
+            -CargoDir target/release `
+            -TauriDir client-gui/src-tauri/target/release `
+            -OutDir release `
+            -Arch ${{ matrix.arch }} `
+            -NoSign
       - uses: actions/upload-artifact@v4
         with:
-          name: release-windows
-          path: release/taromesh-windows-x86_64-*.zip
+          name: release-windows-${{ matrix.arch }}
+          path: |
+            release/TaroMesh-Setup-*-x64.exe
+            release/TaroMesh-*-x64.zip
+            release/TaroMesh-Setup-*-arm64.exe
+            release/TaroMesh-*-arm64.zip
           if-no-files-found: error
 
   linux:
     needs: meta
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+            rust_target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            rust_target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -121,6 +136,8 @@ jobs:
             web/app/pnpm-lock.yaml
             client-gui/pnpm-lock.yaml
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
       - uses: Swatinem/rust-cache@v2
       - name: Native dependencies
         run: |
@@ -128,61 +145,71 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libssl-dev libgtk-3-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
-            patchelf libxdo-dev libxcb-shm0-dev libxcb-randr0-dev \
+            libdbus-1-dev patchelf libxdo-dev libxcb-shm0-dev libxcb-randr0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxtst-dev \
             libasound2-dev libx11-dev libxcb1-dev ffmpeg musl-tools file
-          rustup target add x86_64-unknown-linux-musl
       - name: Frontend dependencies
         run: |
           pnpm --dir web/app install --frozen-lockfile
           pnpm --dir client-gui install --frozen-lockfile
-      - name: Build
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+      - name: Configure musl linker
+        shell: bash
         run: |
+          set -euo pipefail
+          target="${{ matrix.rust_target }}"
+          echo "CC_${target//-/_}=musl-gcc" >> "$GITHUB_ENV"
+          upper="$(echo "$target" | tr '[:lower:]-' '[:upper:]_')"
+          echo "CARGO_TARGET_${upper}_LINKER=musl-gcc" >> "$GITHUB_ENV"
+      - name: Build glibc desktop + musl static servers
+        shell: bash
+        run: |
+          set -euo pipefail
+          target="${{ matrix.rust_target }}"
           pnpm --dir web/app build
           pnpm --dir client-gui build
           cargo build --release -p client --features server,web-ui \
             --bin client --bin clientd --bin client-web --bin taromesh-tray
           cargo build --release -p client --features update --bin taromesh-updater
-          cargo build --release -p client --bin rdp-probe
-          cargo build --release -p web-server
-          cargo build --release -p ipc --bins
           cargo build --release -p service --bins
-          cargo build --release -p rdp --features host --bin taromesh-input
+          cargo build --release -p ipc --bins
           cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
-          cargo build --release --target x86_64-unknown-linux-musl \
-            --no-default-features --features server,web-ui \
+          cargo build --release --target "$target" --no-default-features --features server,web-ui \
             -p client --bin clientd --bin client-web
-      - name: Package
+          cargo build --release --target "$target" -p web-server
+      - name: Package Linux installers and portable folders
         shell: bash
         run: |
           set -euo pipefail
-          ver="${{ needs.meta.outputs.version }}"
-          out="release"; mkdir -p "$out"
-          stage="$(mktemp -d)"; mkdir -p "$stage"
-          for b in client clientd client-web web-server taromesh-updater taromesh-tray \
-                   service-installer ipc-probe rdp-probe taromesh-input; do
-            [ -f "target/release/$b" ] && cp "target/release/$b" "$stage/"
+          arch="${{ matrix.arch }}"
+          target="${{ matrix.rust_target }}"
+          mkdir -p dist/linux dist/linux-static release
+          for b in client taromesh-updater taromesh-tray service-installer ipc-probe; do
+            [ -f "target/release/$b" ] || { echo "missing target/release/$b"; exit 1; }
+            cp "target/release/$b" dist/linux/
           done
-          [ -f client-gui/src-tauri/target/release/client-gui ] && \
-            cp client-gui/src-tauri/target/release/client-gui "$stage/"
-          cp README.md LICENSE.md config.example.ini config.secure.example.ini "$stage/" 2>/dev/null || true
-          mkdir -p "$stage/certs"; cp certs/dev-ca.crt "$stage/certs/"
-          tar -C "$stage" -czf "$out/taromesh-linux-x86_64-$ver.tar.gz" .
-          srv="$(mktemp -d)"; mkdir -p "$srv"
-          cp target/x86_64-unknown-linux-musl/release/clientd "$srv/"
-          cp target/x86_64-unknown-linux-musl/release/client-web "$srv/"
-          cp config.example.ini config.secure.example.ini "$srv/"
-          mkdir -p "$srv/certs"; cp certs/dev-ca.crt "$srv/certs/"
-          tar -C "$srv" -czf "$out/taromesh-server-linux-x86_64-$ver.tar.gz" .
+          cp target/release/client-gui dist/linux/client-gui
+          for b in clientd client-web; do
+            [ -f "target/$target/release/$b" ] || { echo "missing target/$target/release/$b"; exit 1; }
+            cp "target/$target/release/$b" dist/linux-static/
+          done
+          [ -f "target/$target/release/web-server" ] || { echo "missing static web-server"; exit 1; }
+          cp "target/$target/release/web-server" dist/linux-static/web-server
+          pwsh -NoProfile -File scripts/package-linux-installer.ps1 -Desktop -BinDir dist/linux -OutDir release -Arch "$arch"
+          pwsh -NoProfile -File scripts/package-linux-installer.ps1 -BinDir dist/linux-static -OutDir release -Arch "$arch"
+          pwsh -NoProfile -File scripts/package-linux-installer.ps1 -WebServer -BinDir dist/linux-static -OutDir release -Arch "$arch"
+          chmod +x release/*.run
+          ls -lh release
+          file dist/linux-static/clientd dist/linux-static/web-server
       - uses: actions/upload-artifact@v4
         with:
-          name: release-linux
+          name: release-linux-${{ matrix.arch }}
           path: |
-            release/taromesh-linux-x86_64-*.tar.gz
-            release/taromesh-server-linux-x86_64-*.tar.gz
+            release/taromesh-desktop-*.run
+            release/taromesh-desktop-*.zip
+            release/taromesh-server-*.run
+            release/taromesh-server-*.zip
+            release/taromesh-web-server-*.run
+            release/taromesh-web-server-*.zip
           if-no-files-found: error
 
   macos:

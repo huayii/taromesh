@@ -25,6 +25,13 @@ export default async function PricingPage() {
         <div>
           <p className="section-eyebrow !text-emerald-300">{m.freeTitle}</p>
           <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-300">{m.freeDesc}</p>
+          <Link
+            href="/docs"
+            className="mt-2 inline-flex items-center gap-1.5 text-xs font-medium text-brand-300 transition hover:text-brand-200"
+          >
+            <Icon name="files" className="h-3.5 w-3.5" />
+            {t(locale).docs.read}
+          </Link>
         </div>
         <Link href="/download" className="btn-primary shrink-0">
           <Icon name="download" className="h-4 w-4" />

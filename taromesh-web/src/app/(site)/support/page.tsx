@@ -4,6 +4,7 @@ import { Icon } from "@/components/icons";
 import { SectionHeading } from "@/components/section-heading";
 import { t } from "@/lib/i18n";
 import { getLocale } from "@/lib/i18n-server";
+import { getDoc } from "@/lib/docs";
 
 const SUPPORT_EMAIL = "support@example.com";
 
@@ -15,6 +16,11 @@ export async function generateMetadata(): Promise<Metadata> {
 export default async function SupportPage() {
   const locale = await getLocale();
   const m = t(locale).supportPage;
+  const docs = t(locale).docs;
+  const docLinks = ["web-server", "server", "clients"].map((slug) => ({
+    slug,
+    title: getDoc(locale, slug)?.title ?? slug,
+  }));
 
   return (
     <div className="container-page py-20">
@@ -49,6 +55,18 @@ export default async function SupportPage() {
             </Link>
           </div>
         ))}
+      </div>
+
+      <div className="mx-auto mt-14 max-w-3xl rounded-2xl border border-white/10 bg-white/[0.02] px-5 py-4 text-center">
+        <p className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">{docs.sidebarTitle}</p>
+        <div className="mt-2 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-sm">
+          {docLinks.map((doc) => (
+            <Link key={doc.slug} href={`/docs/${doc.slug}`} className="text-brand-300 transition hover:text-brand-200">
+              {doc.title}
+            </Link>
+          ))}
+        </div>
+        <p className="mt-2 text-xs leading-relaxed text-slate-500">{docs.helpDesc}</p>
       </div>
 
       <div className="mx-auto mt-16 max-w-2xl text-center">

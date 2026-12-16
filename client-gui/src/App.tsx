@@ -30,6 +30,12 @@ import { Icon } from "./components/icons";
 import { visibleNav, type Tab } from "./nav";
 import { PageHeader, ToastStack, formatBytes, useToasts } from "./components/ui";
 import {
+  SERVER_PROBE_INTERVAL_MS,
+  RECONNECT_COUNTDOWN_SECONDS,
+  connectionNoticeAfterProbe,
+  tickReconnectCountdown,
+} from "./connection.ts";
+import {
   checkBrowserUpdate,
   normalizeUpdateCheck,
   resolveUpdateBaseUrl,
@@ -223,7 +229,7 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
   useEffect(() => {
     if (!connNotice) return;
     const timer = window.setInterval(() => {
-      setRetryIn((current) => (current <= 1 ? 0 : current - 1));
+      setRetryIn((current) => tickReconnectCountdown(current));
     }, 1000);
     return () => window.clearInterval(timer);
   }, [connNotice]);
@@ -232,6 +238,31 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
     if (!connNotice || retryIn > 0) return;
     void probeNow();
   }, [connNotice, retryIn, probeNow]);
+
+  // 在线心跳：守护进程/界面本身正常时，也必须主动发现控制面断网。
+  // 断网期间不显示任何提示是历史 bug：此前只有用户操作报错才进入
+  // connNotice；静默断网 10 分钟界面仍显示正常。这里每 10 秒探测一次，
+  // 失败即进入与启动失败相同的自动重连倒计时（connNotice 存在时由上面的
+  // 倒计时逻辑每 5 秒重试，避免重复探测）。
+  useEffect(() => {
+    if (!connected || !config || connNotice) return;
+    let alive = true;
+    const probe = async () => {
+      try {
+        await api.probeServer();
+      } catch {
+        if (alive) {
+          setConnNotice(connectionNoticeAfterProbe(false));
+          setRetryIn(RECONNECT_COUNTDOWN_SECONDS);
+        }
+      }
+    };
+    const timer = window.setInterval(() => void probe(), SERVER_PROBE_INTERVAL_MS);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [connected, config, connNotice]);
 
   // 连接状态轮询：守护进程可能后启动、也可能重启。
   useEffect(() => {
@@ -701,7 +732,7 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
         </div>
       ) : null}
       <p className="mt-3 text-center text-[10px] text-ink-300">
-        {brandName} v0.1.2
+        {brandName} v0.1.3
       </p>
     </aside>
   );
@@ -765,14 +796,14 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
               <span className="min-w-0">
                 {connNotice === "daemon"
                   ? t("The backend service is starting, please wait…")
-                  : t("Connection to the server failed, retrying later…")}
+                  : t("Connection lost; reconnecting automatically…")}
               </span>
               <button
                 type="button"
                 className="shrink-0 rounded-lg border border-bad/30 bg-white px-3 py-1 text-xs font-medium text-bad transition hover:bg-bad-soft disabled:opacity-60"
                 onClick={() => void probeNow()}
               >
-                {t("Connect ({seconds}s)", { seconds: retryIn })}
+                {t("Reconnect ({seconds}s)", { seconds: retryIn })}
               </button>
             </div>
           ) : null}

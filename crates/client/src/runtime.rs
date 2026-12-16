@@ -354,6 +354,9 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
     }
     // 信令保活：Signal 端按「收到任何入站帧」判断连接是否活跃（默认 120s
     let mut next_signal_ping = tokio::time::Instant::now() + SIGNAL_PING_INTERVAL;
+    // 客户端侧读活性：仅发 Ping 不够，断网时 TCP 可能半开很久，收不到任何
+    // 入站帧（含 Pong）就按 SIGNAL_DEAD_AFTER 判定连接失效并重连。
+    let mut last_signal_rx = tokio::time::Instant::now();
     // 发布到本机（目标 == 本端 Peer ID）的本地入口集合：按发布服务表对账，
     // 绑定/关闭本地端口，数据面不进 P2P 通道。
     let mut self_publisher = crate::self_publish::SelfPublisher::new();
@@ -1106,13 +1109,28 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
             }
             // B：信令消息可能更改会话状态，也可能需要立即回送 SDP Answer。
             frame = async {
-                match prelude.pop_front() {
-                    Some(text) => Some(Ok(Message::Text(text))),
-                    None => ws.next().await,
+                let next = async {
+                    match prelude.pop_front() {
+                        Some(text) => Some(Ok(Message::Text(text))),
+                        None => ws.next().await,
+                    }
+                };
+                let deadline = last_signal_rx + SIGNAL_DEAD_AFTER;
+                tokio::select! {
+                    frame = next => frame,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        // 半开连接：合成 Close 复用下面的统一重连/会话重建路径。
+                        warn!(
+                            timeout_s = SIGNAL_DEAD_AFTER.as_secs(),
+                            "信令连接长时间未收到任何帧（无 Pong），判定断网并重连"
+                        );
+                        Some(Ok(Message::Close(None)))
+                    }
                 }
             } => {
                 match frame {
                     Some(Ok(Message::Text(text))) => {
+                        last_signal_rx = tokio::time::Instant::now();
                         ws_transient_failures = 0;
                         match serde_json::from_str::<SignalMessage>(&text) {
                             Ok(message) => {
@@ -1664,6 +1682,7 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                         };
                         ws = next_ws;
                         ws_transient_failures = 0;
+                        last_signal_rx = tokio::time::Instant::now();
                         // 信令重连成功：断线期间对端可能已重启并重发过 Offer
                         rebuild_all_sessions(&mut sessions, &host.env)?;
                         offers_sent.clear();
@@ -1718,6 +1737,7 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                             };
                             ws = next_ws;
                             ws_transient_failures = 0;
+                            last_signal_rx = tokio::time::Instant::now();
                             // 与 Close/None 分支一致：所有会话销毁重建
                             rebuild_all_sessions(&mut sessions, &host.env)?;
                             offers_sent.clear();
@@ -1757,7 +1777,9 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                         return Err(error).context("信令 WebSocket 连接中断");
                     }
                     Some(Ok(_)) => {
+                        // Ping/Pong/Binary 等控制帧也是链路存活的证据。
                         ws_transient_failures = 0;
+                        last_signal_rx = tokio::time::Instant::now();
                     }
                 }
             }
@@ -2726,6 +2748,10 @@ pub const REGISTRATION_RETRY_DELAY: Duration = Duration::from_secs(15);
 
 /// WebSocket 信令保活间隔。必须显著小于 Signal 的 `idle_timeout`
 pub const SIGNAL_PING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// 客户端判定信令半开连接的超时：连续收不到任何入站帧（含 Ping 的 Pong）。
+/// 2.5 个 Ping 周期，显著小于 Signal 默认 120s 空闲回收，断网恢复后能快速重连。
+pub const SIGNAL_DEAD_AFTER: Duration = Duration::from_secs(75);
 
 /// 定时向服务端查询远端在线状态（稳态周期）。
 pub const PEER_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
@@ -3979,6 +4005,17 @@ mod tests {
         );
         assert_eq!(owner.get("s2").map(String::as_str), Some("peer_a"));
         assert!(!service.contains_key("s2"), "无 service_id 的发布会话不得记账");
+    }
+
+    /// 回归：信令半开连接必须能在数秒~数十秒内被客户端发现；超时既要覆盖
+    /// 至少两个丢失的 Ping/Pong 周期，又要早于服务端 120s 空闲回收。
+    #[test]
+    fn signaling_liveness_timeout_fits_between_ping_cycles_and_server_idle() {
+        assert!(SIGNAL_DEAD_AFTER > SIGNAL_PING_INTERVAL * 2);
+        assert!(SIGNAL_DEAD_AFTER < Duration::from_secs(120));
+        // 明确钉住数值，避免将来只改 Ping 间隔时把断网检测拖到数分钟。
+        assert_eq!(SIGNAL_PING_INTERVAL, Duration::from_secs(30));
+        assert_eq!(SIGNAL_DEAD_AFTER, Duration::from_secs(75));
     }
 
     /// 回归：对端离线时后续每轮刷新都触发“会话已失效，销毁重建”并刷屏。

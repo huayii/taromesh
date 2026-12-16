@@ -4,9 +4,9 @@
 
 | 平台 | 构建命令 | 产物 |
 | --- | --- | --- |
-| Windows | `pwsh -File scripts/build.ps1 -Components all -Package` | `dist/windows/TaroMesh-Setup-<版本>-x64.exe` |
-| Linux（Windows 开发机） | `pwsh -File scripts/build-linux.ps1 -Static` | `dist/linux-static/taromesh-<版本>-linux-x86_64.tar.gz`、`.run` |
-| Linux（Linux 本机） | `pwsh -File scripts/build.ps1 -Platform linux -Static -Package` | 同上 |
+| Windows x64/arm64 | `pwsh -File scripts/build.ps1 -Components all -Package` | `dist/windows/TaroMesh-Setup-<版本>-<x64\|arm64>.exe` + `TaroMesh-<版本>-<x64\|arm64>.zip` |
+| Linux（Windows 开发机） | `pwsh -File scripts/build-linux.ps1 -Static` | `dist/linux-static/taromesh-server-<版本>-linux-x86_64.run` / `.zip`、`taromesh-web-server-...run` / `.zip` |
+| Linux（Linux 本机，x64/arm64） | `pwsh -File scripts/build.ps1 -Platform linux -Static -Package` | 同上（架构取目标机架构） |
 
 安装程序支持**中文 / English**：Windows 启动时弹出语言选择（卸载器复用上次选择）；
 Linux 按 `$LANG` 自动选择，也可显式 `--lang=zh` / `--lang=en`。
@@ -98,9 +98,15 @@ pwsh -File scripts/build.ps1 -Platform linux -Package
 产物：
 
 ```text
-dist/linux/taromesh-desktop-<版本>-linux-x86_64.tar.gz
-dist/linux/taromesh-desktop-<版本>-linux-x86_64.run
+dist/linux/taromesh-desktop-<版本>-linux-<x86_64|aarch64>.zip   # 绿色文件夹
+dist/linux/taromesh-desktop-<版本>-linux-<x86_64|aarch64>.run   # 自解压安装器
 ```
+
+Windows 每个架构只保留两份产物：`TaroMesh-Setup-<版本>-<x64|arm64>.exe`
+安装程序与 `TaroMesh-<版本>-<x64|arm64>.zip` 绿色文件夹；不再附带 Tauri 的
+`TaroMesh_x.x.x_x64-setup.exe` / `TaroMesh_x.x.x_x64_en-US.msi`。绿色 zip 与安装
+目录同布局（根目录含 `client-gui.exe`、`taromesh-updater.exe`、`service/`），
+可直接作为自动更新制品。
 
 安装布局：
 
@@ -118,7 +124,7 @@ dist/linux/taromesh-desktop-<版本>-linux-x86_64.run
 
 安装脚本会先做**环境检测**：
 
-- 仅 x86_64；必须是 glibc（Alpine/OpenWrt 等 musl 系统直接拒绝，改用 static 包）；
+- 支持 x86_64 与 aarch64（包架构必须与目标机一致）；必须是 glibc（Alpine/OpenWrt 等 musl 系统直接拒绝，改用 server static 包）；
 - 需要 systemd；需要目标桌面用户已登录 X11/Wayland 图形会话（否则拒绝，`--force` 可跳过）；
 - 检查 `/dev/net/tun`；检查 `bin/client` 与 `bin/client-gui` 的 `ldd` 依赖和 glibc 版本。
 
@@ -136,20 +142,20 @@ dist/linux/taromesh-desktop-<版本>-linux-x86_64.run
 > glibc 基线取决于构建机：在 Ubuntu 24.04 构建需要目标机 glibc ≥ 2.39，
 > 在更新的发行版构建基线更高。安装器会用 `ldd` 发现版本过旧并给出提示。
 
-## Linux（static 服务器版）
+## Linux（服务器节点 static）
 
-产物：
+产物（x86_64 / aarch64）：
 
 ```text
-taromesh-<版本>-linux-x86_64.tar.gz   解压后 sudo sh install.sh
-taromesh-<版本>-linux-x86_64.run      单文件安装器：sudo sh xxx.run
+taromesh-server-<版本>-linux-<架构>.zip   解压后 sudo sh install.sh
+taromesh-server-<版本>-linux-<架构>.run   单文件安装器：sudo sh xxx.run
 ```
 
 包内布局：
 
 ```text
 install.sh / uninstall.sh
-bin/clientd  bin/client-web（+ web-server / signal）
+bin/clientd  bin/client-web          # musl 静态、无 RDP；不含 web-server / Signal
 share/config.ini.example
 certs/dev-ca.crt
 VERSION / ARCH
@@ -187,6 +193,39 @@ sudo /opt/taromesh/uninstall.sh            # 停服务 + 删程序，保留配�
 sudo /opt/taromesh/uninstall.sh --purge    # 一并删除 /etc/taromesh 与 /var/lib/taromesh
 sudo taromesh-uninstall                    # 等价入口（/usr/local/sbin 符号链接）
 ```
+
+## Linux Web Server（独立控制面，musl 静态）
+
+产物（x86_64 / aarch64）：
+
+```text
+taromesh-web-server-<版本>-linux-<架构>.zip   绿色文件夹
+taromesh-web-server-<版本>-linux-<架构>.run   自解压安装器
+```
+
+包内只有 `bin/web-server`（musl 全静态，自带 `/ws` 控制通道与内嵌管理端），
+不需要也不包含 Signal。安装脚本仅面向 systemd 发行版：
+
+```bash
+sudo sh taromesh-web-server-<版本>-linux-x86_64.run
+# 可选参数：--skip-deps --no-service --prefix=DIR --config-dir=DIR --data-dir=DIR --lang=zh|en
+```
+
+默认目录：
+
+```text
+/opt/taromesh-web-server/bin/web-server       程序
+/etc/taromesh-web-server/config.ini           配置（已存在不覆盖）
+/var/lib/taromesh-web-server/                 工作目录：SQLite、日志、certs、artifacts/update
+```
+
+首次启动会随机生成管理员口令，只在日志打印一次：
+`sudo journalctl -u taromesh-web-server -n 80 --no-pager`。
+默认监听 `0.0.0.0:7080`（明文 HTTP；生产请配置 `tls_cert_file`/`tls_key_file`
+或前置 Caddy/Nginx）。客户端统一填 `[Service] control_server_url=https://<域名>:7080`
+（自签证书同时用 `signal_ca_file` 指向其 CA），不需要部署 Signal。
+卸载：`sudo /opt/taromesh-web-server/uninstall.sh`（默认保留配置与数据；`--purge` 全删）。
+升级、自动更新制品导入与 PostgreSQL 配置见 `docs/auto-update.md` 与官网文档。
 
 ## 相关代码改动
 

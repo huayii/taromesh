@@ -66,6 +66,10 @@ const targets = [
     patch: (t) => t.replace(/"version"\s*:\s*"[^"]+"/, `"version": "${V}"`),
   },
   {
+    file: "taromesh-web/package.json",
+    patch: (t) => t.replace(/"version"\s*:\s*"[^"]+"/, `"version": "${V}"`),
+  },
+  {
     file: "client-gui/src/components/About.tsx",
     patch: (t) =>
       t.replace(/export const APP_VERSION = "[^"]+";/, `export const APP_VERSION = "${V}";`),

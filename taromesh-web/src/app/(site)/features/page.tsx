@@ -37,12 +37,17 @@ export default async function FeaturesPage() {
         ))}
       </div>
 
-      <div className="mt-16 text-center">
+      <div className="mt-16 flex flex-col items-center justify-center gap-3 sm:flex-row">
         <Link href="/download" className="btn-primary">
           {m.cta}
           <Icon name="arrow" className="h-4 w-4" />
         </Link>
+        <Link href="/docs" className="btn-ghost">
+          <Icon name="files" className="h-4 w-4" />
+          {m.docsCta}
+        </Link>
       </div>
+      <p className="mt-4 text-center text-sm text-slate-500">{m.docsDesc}</p>
     </div>
   );
 }

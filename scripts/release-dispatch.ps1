@@ -28,12 +28,12 @@
   手动清理可用 scripts/asc-manage-certs.ps1 -RevokeStale。
 
 .EXAMPLE
-  pwsh -File scripts/release-dispatch.ps1 -Tag v0.1.2
-  pwsh -File scripts/release-dispatch.ps1 -Tag v0.1.2 -UploadAsc
+  pwsh -File scripts/release-dispatch.ps1 -Tag v0.1.3
+  pwsh -File scripts/release-dispatch.ps1 -Tag v0.1.3 -UploadAsc
 #>
 [CmdletBinding()]
 param(
-    [string]$Tag = "v0.1.2",
+    [string]$Tag = "v0.1.3",
     [switch]$UploadAsc,
     [string]$Repo = "huayii/taromesh",
     # 也可以直接给 token（CI 场景）；默认从 Windows 凭据管理器读取。

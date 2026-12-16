@@ -2,8 +2,8 @@
 """Generate update-artifacts.json for TaroMesh web-server auto-update.
 
 Scans release assets named:
-  taromesh-windows-x86_64-<ver>.zip
-  taromesh-linux-x86_64-<ver>.tar.gz
+  TaroMesh-<ver>-x64.zip / TaroMesh-<ver>-arm64.zip (Windows portable/update)
+  taromesh-desktop-<ver>-linux-x86_64.zip / ...-aarch64.zip (Linux desktop)
   taromesh-macos-aarch64-<ver>.zip
   taromesh-macos-x86_64-<ver>.zip
   taromesh-android-universal-<ver>.apk
@@ -41,11 +41,21 @@ def sha256(path: Path) -> str:
 
 
 def parse_name(name: str, version: str):
-    if name.startswith("taromesh-windows-") and name.endswith(f"{version}.zip"):
-        return "windows", "x86_64"
+    v = re.escape(version)
+    # 新发布格式：安装程序只供手动安装；自动更新使用与安装目录同布局的绿色 zip。
+    m = re.match(rf"TaroMesh-{v}-(x64|arm64)\.zip$", name)
+    if m:
+        return "windows", {"x64": "x86_64", "arm64": "aarch64"}[m.group(1)]
+    m = re.match(rf"taromesh-desktop-{v}-linux-(x86_64|aarch64)\.zip$", name)
+    if m:
+        return "linux", m.group(1)
+    # 兼容历史发布资产命名。
+    m = re.match(rf"taromesh-windows-(x86_64|aarch64)-{v}\.zip$", name)
+    if m:
+        return "windows", m.group(1)
     if name.startswith("taromesh-linux-") and name.endswith(f"{version}.tar.gz"):
         return "linux", "x86_64"
-    m = re.match(rf"taromesh-macos-(aarch64|x86_64)-{re.escape(version)}\.zip$", name)
+    m = re.match(rf"taromesh-macos-(aarch64|x86_64)-{v}\.zip$", name)
     if m:
         return "macos", m.group(1)
     m = re.match(rf"taromesh-android-universal-{re.escape(version)}\.apk$", name)

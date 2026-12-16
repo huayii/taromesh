@@ -16,8 +16,8 @@
 
   构建到 dist/<platform>/（-Package 额外产出安装程序）：
     pwsh -File scripts/build.ps1 -Components all -Package
-    # Windows -> dist/windows/TaroMesh-Setup-<版本>-x64.exe（NSIS）
-    # Linux 静态 -> dist/linux-static/taromesh-<版本>-linux-<arch>.tar.gz + .run
+    # Windows -> dist/windows/TaroMesh-Setup-<版本>-<x64|arm64>.exe + 绿色 zip
+    # Linux 静态 -> dist/linux-static/taromesh-{server,web-server}-...-<arch>.run + .zip
 
   只检查工具链、不编译：
     pwsh -File scripts/build.ps1 -CheckOnly
@@ -127,7 +127,13 @@ if (Get-Command node -ErrorAction SilentlyContinue) {
 
 if ($Static) {
     if ([string]::IsNullOrWhiteSpace($TargetTriple)) {
-        $TargetTriple = "x86_64-unknown-linux-musl"
+        # 默认跟随构建机架构：x64 构建机出 x86_64 musl，arm64 构建机出 aarch64 musl。
+        $hostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+        $TargetTriple = if ($hostArch -eq "Arm64") {
+            "aarch64-unknown-linux-musl"
+        } else {
+            "x86_64-unknown-linux-musl"
+        }
     }
     if (-not $TargetTriple.Contains("musl")) {
         Write-Host "构建失败：-Static 需要 musl target（当前 -TargetTriple=$TargetTriple）。" -ForegroundColor Red
@@ -491,9 +497,12 @@ function Build-StaticLinux {
         "musl 是静态链接：目标机不需要 GLIBC，也不再依赖 libxcb/libasound。"
     )
     # web-server / signal 是纯服务端 crate，按同样的 musl target 全静态链接。
-    $serverArgs = @("build", "--locked") + (Get-CargoTargetArgs) + @(
-        "-p", "web-server", "-p", "signal"
-    )
+    # Signal 仅存在于内部仓库（开源导出树被移除）；不存在时只构建 web-server。
+    $serverPackages = @("-p", "web-server")
+    if (Test-Path (Join-Path $repo "crates/signal/Cargo.toml")) {
+        $serverPackages += @("-p", "signal")
+    }
+    $serverArgs = @("build", "--locked") + (Get-CargoTargetArgs) + $serverPackages
     Invoke-Tool "cargo" $serverArgs "cargo build（web-server/signal musl 静态）" @(
         "web-server/signal 无 rdp 依赖；失败时检查 target 与 musl-gcc。"
     )
@@ -648,6 +657,13 @@ function Package-WindowsInstaller($plan, [string]$OutDir) {
         return
     }
     $version = Get-RepoVersion
+    $windowsArch = if ($TargetTriple -match "aarch64|arm64") {
+        "arm64"
+    } elseif (-not $TargetTriple -and [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -eq "Arm64") {
+        "arm64"
+    } else {
+        "x64"
+    }
     Write-Section "生成 Windows 安装程序（NSIS）"
     Invoke-Tool "pwsh" @(
         "-NoProfile", "-File", (Join-Path $repo "scripts/package-windows-installer.ps1"),
@@ -656,6 +672,7 @@ function Package-WindowsInstaller($plan, [string]$OutDir) {
         "-TauriDir", (Get-TauriArtifactDir $plan),
         "-OutDir", $OutDir,
         "-Version", $version,
+        "-Arch", $windowsArch,
         "-Mode", $Mode
     ) "生成 Windows 安装程序" @(
         "需要 NSIS（Tauri 构建过 Windows 包时通常在 %LOCALAPPDATA%\\tauri\\NSIS）。",
@@ -677,6 +694,24 @@ function Package-LinuxInstaller($plan, [string]$OutDir) {
         "-Arch", $arch
     ) "生成 Linux 安装程序" @(
         "安装脚本兼容 systemd/OpenRC/SysV，并按发行版包管理器安装依赖。"
+    )
+}
+
+function Package-LinuxWebServerInstaller($plan, [string]$OutDir) {
+    if (-not $plan.Static) { return }
+    $version = Get-RepoVersion
+    $arch = Get-TargetArch $(if ($TargetTriple) { $TargetTriple } else { "x86_64" })
+    Write-Section "生成 Web Server 安装程序（musl 静态，tar.gz 载荷 + zip）"
+    Invoke-Tool "pwsh" @(
+        "-NoProfile", "-File", (Join-Path $repo "scripts/package-linux-installer.ps1"),
+        "-WebServer",
+        "-Repo", $repo,
+        "-BinDir", $OutDir,
+        "-OutDir", $OutDir,
+        "-Version", $version,
+        "-Arch", $arch
+    ) "生成 Web Server 安装程序" @(
+        "需要 musl 静态 web-server；安装脚本使用 systemd。"
     )
 }
 
@@ -768,13 +803,11 @@ function Package-Output($plan) {
         } else {
             Write-Hint "未找到 wintun.dll；Windows 的 system TUN 后端运行时需要它。"
         }
-        # 如果之前用 `tauri build --bundles nsis/msi` 产出过安装包，一并放进
-        # dist/windows；没有就跳过（GUI .exe 本身也可直接运行）。
-        $bundleRoot = Join-Path (Get-TauriArtifactDir $plan) "bundle"
-        foreach ($pattern in @("nsis\*.exe", "msi\*.msi")) {
-            Get-ChildItem (Join-Path $bundleRoot $pattern) -ErrorAction SilentlyContinue | ForEach-Object {
-                Copy-Artifact $_.FullName (Join-Path $out $_.Name)
-            }
+        # 只保留本项目的正式安装器与绿色 zip。删除以前由 Tauri 默认
+        # bundler 留下的重复 setup.exe / msi（仅匹配这些生成物，不碰用户文件）。
+        foreach ($pattern in @("TaroMesh_*_x64-setup.exe", "TaroMesh_*_x64_en-US.msi")) {
+            Get-ChildItem (Join-Path $out $pattern) -File -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction SilentlyContinue
         }
         # 正式安装程序：升级检测/自动卸载旧程序/服务注册/自带卸载器。
         Package-WindowsInstaller $plan $out
@@ -782,6 +815,7 @@ function Package-Output($plan) {
 
     if ($plan.Static) {
         Package-LinuxInstaller $plan $out
+        Package-LinuxWebServerInstaller $plan $out
     }
     if ($plan.Platform -eq "linux" -and -not $plan.Static) {
         Package-LinuxDesktopInstaller $plan $out

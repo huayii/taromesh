@@ -45,6 +45,7 @@ export function SiteFooter({ locale }: { locale: Locale }) {
         <FooterCol
           title={f.product}
           links={[
+            [m.nav.docs, "/docs"],
             [m.nav.features, "/features"],
             [m.nav.download, "/download"],
             [m.nav.selfHost, "/self-host"],
@@ -63,10 +64,12 @@ export function SiteFooter({ locale }: { locale: Locale }) {
         <FooterCol
           title={f.resources}
           links={[
+            [f.docs, "/docs"],
+            [m.nav.download, "/download"],
+            [m.docs.deployTitle, "/docs/server"],
+            ["Web Server", "/docs/web-server"],
             ["GitHub", `https://github.com/${SITE.repo}`],
-            [f.docs, "/self-host"],
             [f.donate, "/donate"],
-            [f.status, "#"],
           ]}
         />
       </div>

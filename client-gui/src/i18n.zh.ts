@@ -91,6 +91,8 @@ export const ZH: Record<string, string> = {
   "The backend service is starting, please wait…": "后台服务正在启动，稍候…",
   "Connection to the server failed, retrying later…": "连接服务器异常，稍后重试…",
   "Connect ({seconds}s)": "连接（{seconds}s）",
+  "Connection lost; reconnecting automatically…": "连接已断开，正在自动重连…",
+  "Reconnect ({seconds}s)": "重新连接（{seconds}s）",
   "VIP Level {level}": "VIP {level} 级",
   " · {days} days": " · {days} 天",
   "Sign in or register to use Mesh and Remote Desktop": "登录或注册后可使用组网与远程桌面",

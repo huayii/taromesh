@@ -8,10 +8,19 @@ TaroMesh 的面向终端用户的宣传官网 + 账号自助后台（独立域�
 - 定位：远程访问工具（自有设备互联 + 远程桌面 + 文件传输），避免使用 VPN / 代理 / 跨境等表述。
 - 独立部署（二级模式）：`web-server` + 服务端节点（HTTP / TURN）+ 客户端即可；客户端把 `[Service] control_server_url` 指向自建 `web-server`（其自带 `/ws` 控制通道），**不需要单独部署 Signal**。Signal 仅社区版分布式部署使用。
 
+## 文档中心（/docs）
+
+- 路由：`/docs`（索引）与 `/docs/[slug]`（mesh / remote-desktop / publish / account / clients / server / web-server），中英文由 `src/lib/i18n.ts` 的 `docs` 文案与 `src/lib/docs/content.{zh,en}.ts` 驱动；`/docs/[slug]` 通过 `generateStaticParams` 预渲染，section id 中英文保持一致。
+- 截图放在 `public/docs/`：
+  - `login-{zh,en}.png` / `register-{zh,en}.png`：本地 `next start` 后由 headless Chrome 截取的真实页面（1440×900）。
+  - `mesh-android.png` / `remote-desktop-android.png`：复制自仓库 `artifacts/android/` 的 Android 模拟器实机截图。
+  - `publish-{zh,en}.png` / `remote-desktop-session-{zh,en}.png`：按桌面客户端真实布局与品牌程序化绘制的界面示意图（HTML + headless Chrome 渲染），文档图注已注明。
+- 下载清单集中在 `src/lib/site-config.ts`：`RELEASE_VERSION`（当前 0.1.3）、`PLATFORMS`（客户端）与 `SERVER_PRODUCTS`（Linux 服务端，amd64/arm64）；链接跟随 GitHub 最新 Release 的制品名（`/releases/latest/download/<asset>`）。
+
 ## 目录
 
 ```
-src/app/(site)/      营销页：首页 / 功能 / 下载 / 软件授权 / 独立部署 / 技术支持 / 登录 / 注册
+src/app/(site)/      营销页：首页 / 功能 / 下载 / 软件授权 / 独立部署 / 技术支持 / 登录 / 注册 / 文档中心（/docs）
 src/app/(dash)/      控制台：我的节点 / 升级账单 / 品牌定制 / 网络设置 / 审计
 src/app/api/         服务端代理：auth / account / billing（浏览器只与本域同源交互）
 src/lib/             api(web-server 客户端) / session(cookie) / payment(ZPay) / types

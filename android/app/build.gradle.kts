@@ -31,8 +31,8 @@ android {
         applicationId = "com.taromesh.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.2"
+        versionCode = 4
+        versionName = "0.1.3"
 
         // Rust 核心由 cargo-ndk 交叉编译；arm64 是必选真机 ABI，
         // x86_64 供模拟器调试（VpnService 在模拟器可用但网络行为与真机不同）。

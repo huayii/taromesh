@@ -70,6 +70,11 @@ export function AuthShell({
             </div>
           </div>
           <p className="mt-4 text-center text-xs text-slate-500">{m.terms}</p>
+          <p className="mt-2 text-center text-xs">
+            <Link href="/docs/account" className="text-brand-300 transition hover:text-brand-200">
+              {m.docsLink} →
+            </Link>
+          </p>
         </section>
       </div>
     </div>

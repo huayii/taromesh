@@ -1,33 +1,25 @@
 #requires -Version 7.0
 <#
 .SYNOPSIS
-  把 Linux 二进制打包成可直接分发的安装程序（tar.gz + 自解压 .run）。
+  把 Linux 二进制打包成可直接分发的安装程序（绿色 zip + 自解压 .run）。
 
 .DESCRIPTION
-  静态服务器版（默认）：
-    taromesh-<版本>-linux-<架构>/       clientd + client-web + web-server/signal
-    install.sh                          依赖/服务/配置，兼容 systemd/OpenRC/SysV
-    uninstall.sh                        默认保留配置与数据，--purge 全删
+  三种包，文件名固定为 taromesh-<类型>-<版本>-linux-<架构>.run / .zip：
+    （默认）taromesh-server-...  Linux 静态节点：clientd + client-web（musl、无 RDP）
+    -WebServer              web-server 控制面（musl 静态）
+    -Desktop                Linux 桌面版：client（含 RDP）+ client-gui + 托盘（glibc 动态）
 
-  桌面版（-Desktop）：
-    taromesh-desktop-<版本>-linux-<架构>/
-      bin/client                        RDP/组网守护进程（glibc 动态）
-      bin/client-gui                    Tauri 桌面界面
-      bin/service-installer / taromesh-tray
-      install.sh                        环境检测 + 按发行版装 GTK/WebKitGTK/XCB/ALSA/FFmpeg
-      uninstall.sh
-      share/config.ini.example / taromesh.desktop / taromesh.png
-      certs/dev-ca.crt
-
-  同时生成 .tar.gz 与自解压 .run（sudo sh xxx.run 或解压后 sudo sh install.sh）。
+  .zip 是绿色文件夹（顶层同名目录）；.run 是同内容的单文件安装器，
+  供 sudo sh xxx.run 使用。
 
 .EXAMPLE
-  pwsh -File scripts/package-linux-installer.ps1 `
-    -BinDir dist/linux-static -OutDir dist/linux-static -Arch x86_64
+  pwsh -File scripts/package-linux-installer.ps1 -BinDir dist/linux-static -Arch x86_64
 
 .EXAMPLE
-  pwsh -File scripts/package-linux-installer.ps1 -Desktop `
-    -BinDir dist/linux -OutDir dist/linux -Arch x86_64
+  pwsh -File scripts/package-linux-installer.ps1 -WebServer -BinDir dist/linux-static -Arch aarch64
+
+.EXAMPLE
+  pwsh -File scripts/package-linux-installer.ps1 -Desktop -BinDir dist/linux -Arch x86_64
 #>
 [CmdletBinding()]
 param(
@@ -41,12 +33,16 @@ param(
     [string]$InstallerScriptsDir = "",
     # 桌面版：client + client-gui + 托盘 + 服务安装器（glibc/GTK/WebKitGTK）
     [switch]$Desktop,
+    # 独立 web-server 控制面（musl 静态）
+    [switch]$WebServer,
     [string]$IconFile = "",
-    # 额外放进 bin/ 的二进制名（仅静态服务器版）
-    [string[]]$ExtraBinaries = @("web-server", "signal", "client")
+    # 额外放进 bin/ 的二进制名（仅静态节点包）
+    [string[]]$ExtraBinaries = @()
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "archive-utils.ps1")
+if ($Desktop -and $WebServer) { throw "-Desktop 与 -WebServer 不能同时使用" }
 if (-not $Repo) { $Repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path }
 $Repo = (Resolve-Path $Repo).Path
 
@@ -58,7 +54,8 @@ function Resolve-RepoPath([string]$Path, [string]$Fallback) {
 
 $bin = Resolve-RepoPath $BinDir "dist\linux-static"
 $out = Resolve-RepoPath $OutDir $bin
-$config = Resolve-RepoPath $ConfigExample "client-gui\config.default.ini"
+$configFallback = if ($WebServer) { "scripts\installer\linux\web-server.config.ini" } else { "client-gui\config.default.ini" }
+$config = Resolve-RepoPath $ConfigExample $configFallback
 $certs = Resolve-RepoPath $CertsDir "certs"
 $installerScripts = Resolve-RepoPath $InstallerScriptsDir "scripts\installer\linux"
 
@@ -71,20 +68,34 @@ if (-not $Version) {
     }
 }
 
-$installerName = if ($Desktop) { "desktop-install.sh" } else { "install.sh" }
-$uninstallerName = if ($Desktop) { "desktop-uninstall.sh" } else { "uninstall.sh" }
-
-if ($Desktop) {
-    foreach ($required in @("client", "client-gui", "service-installer", "taromesh-tray")) {
-        if (-not (Test-Path (Join-Path $bin $required))) {
-            throw "缺少 $bin/$required。请先构建 Linux 桌面版（scripts/build-linux.ps1，非 -Static）。"
-        }
-    }
+if ($WebServer) {
+    $pkgKind = "web-server"
+    $stageName = "taromesh-web-server-$Version-linux-$Arch"
+    $installerName = "web-server-install.sh"
+    $uninstallerName = "web-server-uninstall.sh"
+    $requiredBins = @("web-server")
+} elseif ($Desktop) {
+    $pkgKind = "desktop"
+    $stageName = "taromesh-desktop-$Version-linux-$Arch"
+    $installerName = "desktop-install.sh"
+    $uninstallerName = "desktop-uninstall.sh"
+    $requiredBins = @("client", "client-gui", "service-installer", "taromesh-tray")
 } else {
-    foreach ($required in @("clientd", "client-web")) {
-        if (-not (Test-Path (Join-Path $bin $required))) {
-            throw "缺少 $bin/$required。请先运行：pwsh -File scripts/build.ps1 -Platform linux -Static -Package（或 scripts/build-linux.ps1 -Static）"
+    $pkgKind = "server"
+    $stageName = "taromesh-server-$Version-linux-$Arch"
+    $installerName = "install.sh"
+    $uninstallerName = "uninstall.sh"
+    $requiredBins = @("clientd", "client-web")
+}
+
+foreach ($required in $requiredBins) {
+    if (-not (Test-Path (Join-Path $bin $required))) {
+        $hint = switch ($pkgKind) {
+            "desktop" { "请先构建 Linux 桌面版（scripts/build-linux.ps1，非 -Static）" }
+            "web-server" { "请先构建 musl 静态 web-server" }
+            default { "请先运行：pwsh -File scripts/build.ps1 -Platform linux -Static -Package（或 scripts/build-linux.ps1 -Static）" }
         }
+        throw "缺少 $bin/$required。$hint"
     }
 }
 if (-not (Test-Path $config)) { throw "缺少配置模板：$config" }
@@ -100,7 +111,6 @@ if ($Desktop) {
 }
 
 New-Item -ItemType Directory -Path $out -Force | Out-Null
-$stageName = if ($Desktop) { "taromesh-desktop-$Version-linux-$Arch" } else { "taromesh-$Version-linux-$Arch" }
 $stageParent = Join-Path $env:TEMP ("taromesh-linux-installer-" + [guid]::NewGuid().ToString("N"))
 $stage = Join-Path $stageParent $stageName
 
@@ -110,8 +120,7 @@ function Write-TextLf([string]$Path, [string]$Text) {
 }
 
 function Copy-LfScript([string]$From, [string]$To) {
-    $text = Get-Content $From -Raw
-    Write-TextLf $To $text
+    Write-TextLf $To (Get-Content $From -Raw)
 }
 
 try {
@@ -121,9 +130,7 @@ try {
     if ($Desktop) {
         foreach ($name in @("client", "service-installer", "taromesh-tray", "taromesh-updater", "ipc-probe")) {
             $source = Join-Path $bin $name
-            if (Test-Path $source) {
-                Copy-Item $source (Join-Path $stage "bin\$name") -Force
-            }
+            if (Test-Path $source) { Copy-Item $source (Join-Path $stage "bin\$name") -Force }
         }
         Copy-Item (Join-Path $bin "client-gui") (Join-Path $stage "bin\client-gui") -Force
         Copy-Item $icon (Join-Path $stage "share\taromesh.png") -Force
@@ -139,18 +146,17 @@ Categories=Network;RemoteAccess;
 StartupWMClass=TaroMesh
 "@
         Write-TextLf (Join-Path $stage "share\taromesh.desktop") $desktopEntry
+    } elseif ($WebServer) {
+        Copy-Item (Join-Path $bin "web-server") (Join-Path $stage "bin\web-server") -Force
     } else {
         foreach ($name in @("clientd", "client-web") + $ExtraBinaries) {
             $source = Join-Path $bin $name
-            if (Test-Path $source) {
-                Copy-Item $source (Join-Path $stage "bin\$name") -Force
-            }
+            if (Test-Path $source) { Copy-Item $source (Join-Path $stage "bin\$name") -Force }
         }
     }
 
     Copy-LfScript (Join-Path $installerScripts $installerName) (Join-Path $stage "install.sh")
     Copy-LfScript (Join-Path $installerScripts $uninstallerName) (Join-Path $stage "uninstall.sh")
-    # 配置模板统一 LF，避免 install.sh 的 sed 被 CRLF 影响。
     Write-TextLf (Join-Path $stage "share\config.ini.example") (Get-Content $config -Raw)
     Write-TextLf (Join-Path $stage "VERSION") ($Version + "`n")
     Write-TextLf (Join-Path $stage "ARCH") ($Arch + "`n")
@@ -162,103 +168,112 @@ StartupWMClass=TaroMesh
 
     if ($Desktop) {
         $readme = @"
-TaroMesh Linux 桌面版安装包 / TaroMesh Linux desktop package（$Version / $Arch）
+TaroMesh Linux 桌面版绿色包（$Version / $Arch）
 
-安装 / Install:
+安装（systemd 发行版，需要 glibc 与图形会话）:
   sudo sh install.sh
   sudo sh $stageName.run
   sudo sh install.sh --user alice --lang=en
-  sudo sh install.sh --force          # 跳过图形会话检查（无桌面/调试用）
-  sudo sh install.sh --skip-deps      # 已自行装好依赖时
 
-默认目录 / Default directories:
-  程序 / program    /opt/taromesh（client-gui + bin/client 等）
-  配置 / config     /etc/taromesh/config.ini（已存在时不覆盖 / never overwritten）
-  数据 / data       /var/lib/taromesh
-  桌面入口 / menu   /usr/share/applications/taromesh.desktop
+默认目录: /opt/taromesh、/etc/taromesh、/var/lib/taromesh
+卸载: sudo /opt/taromesh/uninstall.sh [--purge]
+这是带远程桌面的 glibc 动态链接包；不要在 musl 系统使用。
+服务器节点请使用 taromesh-server-*-linux-*.run / .zip。
 
-服务 / Service:
-  systemd 系统服务 taromesh-daemon-<实例>，以桌面登录用户运行并授予
-  CAP_NET_ADMIN/CAP_NET_RAW（组网 + 远程桌面）。
-  Runs as the desktop user with CAP_NET_ADMIN/CAP_NET_RAW.
+绿色包（对应 .zip，与安装器不同布局）：解压后直接运行 ./client-gui，
+无需安装；配置在根目录 config.ini，进程在 service/（client、托盘、服务安装器）。
+"@
+    } elseif ($WebServer) {
+        $readme = @"
+TaroMesh Web Server 绿色包（$Version / $Arch，musl 静态）
 
-依赖 / Dependencies:
-  安装器会先检测发行版/图形会话/glibc，然后按 apt/dnf/yum/zypper/pacman
-  自动安装 GTK3/WebKitGTK 4.1/XCB/ALSA/FFmpeg 等运行依赖。
-  The installer detects the distro, graphical session and glibc, then installs
-  GTK3/WebKitGTK 4.1/XCB/ALSA/FFmpeg runtime packages automatically.
+安装（systemd 发行版）:
+  sudo sh install.sh
+  sudo sh $stageName.run
+  sudo sh install.sh --lang=zh
 
-卸载 / Uninstall:
-  sudo /opt/taromesh/uninstall.sh            # 保留配置与数据 / keep config+data
-  sudo /opt/taromesh/uninstall.sh --purge    # 一并删除 / remove everything
+默认目录: /opt/taromesh-web-server、/etc/taromesh-web-server、/var/lib/taromesh-web-server
+配置: /etc/taromesh-web-server/config.ini（已存在时不覆盖）
+首次启动日志会打印一次随机管理员口令: journalctl -u taromesh-web-server -n 80
+默认监听: 0.0.0.0:7080（明文 HTTP；生产建议配置 TLS 或反向代理）
+卸载: sudo /opt/taromesh-web-server/uninstall.sh [--purge]
 
-注意 / Notes:
-  * 这是 glibc 动态链接包，需要较新的 glibc 和 WebKitGTK 4.1；
-    musl 系统（Alpine/OpenWrt）请使用 server static 包。
-    This is a glibc package; musl systems should use the static server build.
-  * 远程桌面需要目标用户已登录 X11/Wayland 图形会话。
-    Remote desktop requires a logged-in X11/Wayland session.
+绿色包（对应 .zip）：解压进入顶层目录，直接运行 ./bin/web-server --config config.ini
+（数据库/证书/制品目录落在当前绿色目录，不写系统目录）。
 "@
     } else {
         $readme = @"
-TaroMesh Linux 安装包 / TaroMesh Linux package（$Version / $Arch）
+TaroMesh Linux 服务器节点绿色包（$Version / $Arch，musl 静态，无 RDP）
 
-安装 / Install:
+安装（systemd / OpenRC / SysV）:
   sudo sh install.sh
-  # 单文件安装器 / single-file installer:
   sudo sh $stageName.run
-  # 选择界面语言 / choose UI language:
   sudo sh install.sh --lang=zh
-  sudo sh install.sh --lang=en
 
-默认目录 / Default directories:
-  程序 / program    /opt/taromesh
-  配置 / config     /etc/taromesh/config.ini（已存在时不覆盖 / never overwritten）
-  数据 / data       /var/lib/taromesh
+默认目录: /opt/taromesh、/etc/taromesh、/var/lib/taromesh
+包含: bin/clientd（组网/发布/中继）与 bin/client-web（Web 管理界面，端口 7081）
+控制面请使用单独的 taromesh-web-server-*-linux-*.run / .zip。
+卸载: sudo /opt/taromesh/uninstall.sh [--purge]
 
-服务 / Services:
-  systemd: taromesh-clientd + taromesh-clientweb
-  OpenRC / SysV: 同名 init 脚本（以 root 运行，保证 TUN 权限）
-  OpenRC / SysV: same-named init scripts (run as root for TUN access)
-
-卸载 / Uninstall:
-  sudo /opt/taromesh/uninstall.sh            # 保留配置与数据 / keep config+data
-  sudo /opt/taromesh/uninstall.sh --purge    # 一并删除 / remove everything
-
-说明 / Notes:
-  * 二进制为 musl 静态链接，不依赖目标机 GLIBC；
-    Binaries are statically linked with musl and do not depend on GLIBC.
-  * 安装脚本会按 apt/dnf/yum/zypper/pacman/apk/opkg 自动安装运行依赖；
-    The installer uses the distro package manager for runtime dependencies.
-  * 绿色运行（直接执行 bin/clientd）不会注册服务，也不会被安装程序
-    误判为“已安装”。
-    Running bin/clientd directly is a portable copy: no service is registered
-    and installers do not treat it as an installed instance.
+绿色包（对应 .zip）：解压进入顶层目录，直接运行
+  ./bin/clientd --config config.ini --home .
+  ./bin/client-web --config config.ini --home .
+不写系统目录、不注册服务；组网需 root/TUN 权限。
 "@
     }
     Write-TextLf (Join-Path $stage "README.txt") $readme
+    if (-not $Desktop) {
+        # 非桌面绿色包根目录直接带一份配置（安装器仍只使用 share/ 模板）。
+        Copy-Item (Join-Path $stage "share\config.ini.example") (Join-Path $stage "config.ini") -Force
+    }
 
-    # 在 Linux 上构建时保留可执行位；Windows 上没这个语义，用户用 sh 运行。
     if ($IsLinux -or $IsMacOS) {
         & chmod +x (Join-Path $stage "install.sh") (Join-Path $stage "uninstall.sh")
         & chmod -R +x (Join-Path $stage "bin")
-        if (Test-Path (Join-Path $stage "client-gui")) {
-            & chmod +x (Join-Path $stage "client-gui")
-        }
     }
 
-    $tarball = Join-Path $out "$stageName.tar.gz"
+    $zipFile = Join-Path $out "$stageName.zip"
     $runFile = Join-Path $out "$stageName.run"
-    Remove-Item $tarball, $runFile -Force -ErrorAction SilentlyContinue
+    $tarball = Join-Path $stageParent "payload.tar.gz"
+    Remove-Item $zipFile, $runFile, $tarball -Force -ErrorAction SilentlyContinue
 
-    Write-Host "== 打包 Linux 安装程序" -ForegroundColor Cyan
+    Write-Host "== 打包 Linux 安装程序（$pkgKind，$Arch）" -ForegroundColor Cyan
     $tarArgs = @("-czf", $tarball, "-C", $stageParent, $stageName)
     if (((& tar --version 2>&1 | Out-String) -match "GNU tar")) {
-        # Git for Windows 的 GNU tar 会把 "C:\..." 当成 rsh 主机名。
         $tarArgs = @("--force-local") + $tarArgs
     }
     & tar @tarArgs
     if ($LASTEXITCODE -ne 0) { throw "tar 打包失败（退出码 $LASTEXITCODE）" }
+
+    # 绿色文件夹 zip：
+    # - 桌面版采用与已安装目录/自动更新器一致的根布局（client-gui、service/、
+    #   config.ini），因此下载后的 zip 可直接被 updater apply 原子替换；
+    # - 节点/Web Server 保持带顶层文件夹的绿色目录，解压即用。
+    $zipSource = $stage
+    $zipRoot = $stageName
+    if ($Desktop) {
+        $zipRoot = ""
+        $zipSource = Join-Path $stageParent "portable"
+        New-Item -ItemType Directory -Path (Join-Path $zipSource "service") -Force | Out-Null
+        Copy-Item (Join-Path $stage "bin\client-gui") (Join-Path $zipSource "client-gui") -Force
+        foreach ($name in @("client", "service-installer", "taromesh-tray")) {
+            $source = Join-Path $stage "bin\$name"
+            if (Test-Path $source) { Copy-Item $source (Join-Path $zipSource "service\$name") -Force }
+        }
+        foreach ($name in @("taromesh-updater", "ipc-probe")) {
+            $source = Join-Path $stage "bin\$name"
+            if (Test-Path $source) { Copy-Item $source (Join-Path $zipSource $name) -Force }
+        }
+        Copy-Item (Join-Path $stage "share\config.ini.example") (Join-Path $zipSource "config.ini") -Force
+        Copy-Item (Join-Path $stage "README.txt") (Join-Path $zipSource "README.txt") -Force
+        if (Test-Path (Join-Path $stage "certs")) {
+            Copy-Item (Join-Path $stage "certs") (Join-Path $zipSource "certs") -Recurse -Force
+        }
+        if ($IsLinux -or $IsMacOS) {
+            & chmod +x (Join-Path $zipSource "client-gui") (Join-Path $zipSource "service\client")
+        }
+    }
+    New-ZipFromDirectory -SourceDir $zipSource -ZipPath $zipFile -RootFolderName $zipRoot -UnixModes
 
     # 自解压 .run = POSIX sh 头 + __TAROMESH_PAYLOAD_BELOW__ + tar.gz 字节。
     $header = @'
@@ -298,19 +313,15 @@ exit $?
         $output.Write($headerBytes, 0, $headerBytes.Length)
         $payload = [System.IO.File]::OpenRead($tarball)
         try { $payload.CopyTo($output) } finally { $payload.Dispose() }
-    } finally {
-        $output.Dispose()
-    }
+    } finally { $output.Dispose() }
 
-    if ($IsLinux -or $IsMacOS) {
-        & chmod +x $runFile
-    }
+    if ($IsLinux -or $IsMacOS) { & chmod +x $runFile }
 
-    $tarSize = (Get-Item $tarball).Length / 1MB
+    $zipSize = (Get-Item $zipFile).Length / 1MB
     $runSize = (Get-Item $runFile).Length / 1MB
-    Write-Host ("   {0}（{1:N1} MB）" -f $tarball, $tarSize) -ForegroundColor Green
+    Write-Host ("   {0}（{1:N1} MB）" -f $zipFile, $zipSize) -ForegroundColor Green
     Write-Host ("   {0}（{1:N1} MB）" -f $runFile, $runSize) -ForegroundColor Green
-    return [pscustomobject]@{ TarGz = $tarball; Run = $runFile }
+    return [pscustomobject]@{ Zip = $zipFile; Run = $runFile }
 }
 finally {
     Remove-Item $stageParent -Recurse -Force -ErrorAction SilentlyContinue

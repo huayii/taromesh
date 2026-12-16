@@ -8,11 +8,13 @@ import { t } from "@/lib/i18n";
 import { getLocale } from "@/lib/i18n-server";
 
 const HIGHLIGHT_ICONS = ["shield", "bolt", "download", "opensource"] as const satisfies readonly IconName[];
+const DOC_ICONS: readonly IconName[] = ["shield", "network", "desktop", "tunnel"];
 
 export default async function HomePage() {
   const locale = await getLocale();
   const m = t(locale).home;
   const steps = t(locale).steps;
+  const docs = t(locale).docs;
 
   return (
     <>
@@ -39,6 +41,10 @@ export default async function HomePage() {
               <Link href="/download" className="btn-primary w-full sm:w-auto">
                 <Icon name="download" className="h-4 w-4" />
                 {m.ctaDownload}
+              </Link>
+              <Link href="/docs" className="btn-ghost w-full sm:w-auto">
+                <Icon name="files" className="h-4 w-4" />
+                {m.ctaDocs}
               </Link>
               <Link href="/self-host" className="btn-ghost w-full sm:w-auto">
                 {m.ctaSelfHost}
@@ -110,6 +116,36 @@ export default async function HomePage() {
               <p className="mt-2 text-sm leading-relaxed text-slate-400">{step.desc}</p>
             </div>
           ))}
+        </div>
+      </section>
+
+      {/* Docs teaser */}
+      <section className="container-page py-20">
+        <SectionHeading eyebrow={m.docsEyebrow} title={m.docsTitle} desc={m.docsDesc} />
+        <div className="mt-12 grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+          {m.docsItems.map((item, index) => (
+            <Link
+              key={item.href}
+              href={item.href}
+              className="card group flex flex-col p-6 transition hover:border-white/20 hover:bg-white/[0.05]"
+            >
+              <div className="mb-4 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-accent-500/10 text-accent-400 ring-1 ring-inset ring-accent-500/20">
+                <Icon name={DOC_ICONS[index]} className="h-5 w-5" />
+              </div>
+              <h3 className="text-base font-semibold text-white">{item.title}</h3>
+              <p className="mt-2 flex-1 text-sm leading-relaxed text-slate-400">{item.desc}</p>
+              <span className="mt-4 inline-flex items-center gap-1.5 text-xs font-medium text-brand-300">
+                {docs.read}
+                <Icon name="arrow" className="h-3.5 w-3.5 transition group-hover:translate-x-0.5" />
+              </span>
+            </Link>
+          ))}
+        </div>
+        <div className="mt-10 text-center">
+          <Link href="/docs" className="btn-ghost">
+            {m.docsAll}
+            <Icon name="arrow" className="h-4 w-4" />
+          </Link>
         </div>
       </section>
 
