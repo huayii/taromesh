@@ -185,7 +185,8 @@ jobs:
             [ -f "target/release/$b" ] || { echo "missing target/release/$b"; exit 1; }
             cp "target/release/$b" dist/linux/
           done
-          cp target/release/client-gui dist/linux/client-gui
+          [ -f client-gui/src-tauri/target/release/client-gui ] || { echo "missing Tauri client-gui"; exit 1; }
+          cp client-gui/src-tauri/target/release/client-gui dist/linux/client-gui
           for b in clientd client-web; do
             [ -f "target/$target/release/$b" ] || { echo "missing target/$target/release/$b"; exit 1; }
             cp "target/$target/release/$b" dist/linux-static/
