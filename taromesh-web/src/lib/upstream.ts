@@ -1,4 +1,10 @@
------BEGIN CERTIFICATE-----
+// 服务端上游（web-server）TLS 配置。
+// Vercel Serverless 在 Node 初始化后才注入环境变量，NODE_EXTRA_CA_CERTS 不会生效；
+// 因此在应用代码里把官方公开的 TaroMesh Dev CA 追加到公共根证书。
+import tls from "node:tls";
+import { Agent, setGlobalDispatcher } from "undici";
+
+const DEV_CA = `-----BEGIN CERTIFICATE-----
 MIIDVjCCAj6gAwIBAgIUMhcRsnfwnJ+hOD+Ipl4+xbRGnskwDQYJKoZIhvcNAQEL
 BQAwMTEYMBYGA1UEAwwPVGFyb01lc2ggRGV2IENBMRUwEwYDVQQKDAxUYXJvTWVz
 aCBEZXYwHhcNMjYxMjA4MTQwNDQ5WhcNMjkwMzEyMTQwNDQ5WjAxMRgwFgYDVQQD
@@ -17,4 +23,13 @@ iJrAz4w33O1t+x0q9GEuCGx3A9/kcGHki60y8aPXR17bKtESSc3bUN1gZBGdhn8y
 Po5mSnLbwG6Wr58Prv99M0cEnkWeC3KBEL7e1vtotWX2UyIinTAIQX8XFbn93+YU
 YN922ky5Lmz6WByWq/8KuwOOZko4UVnHHgC9frSyAE+EesqYLFksch4rfm7l0sIH
 GeGBJyRJPhQt4dMO5X5/YVM241qniK4TA46W4fYqKCIF7GRy7h1Pe99o
------END CERTIFICATE-----
+-----END CERTIFICATE-----`;
+
+let configured = false;
+
+export function configureUpstreamTls(): void {
+  if (configured) return;
+  configured = true;
+  const ca = process.env.TAROMESH_UPSTREAM_CA_PEM?.trim() || DEV_CA;
+  setGlobalDispatcher(new Agent({ connect: { ca: [...tls.rootCertificates, ca] } }));
+}

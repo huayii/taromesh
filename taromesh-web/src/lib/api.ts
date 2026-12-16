@@ -1,4 +1,8 @@
 // 服务端专用的 web-server REST 客户端。**不要在客户端组件里 import**。
+import { configureUpstreamTls } from "./upstream";
+
+configureUpstreamTls();
+
 export const API_BASE = (process.env.TAROMESH_API_BASE_URL ?? "").replace(/\/+$/, "");
 
 export class ApiError extends Error {
