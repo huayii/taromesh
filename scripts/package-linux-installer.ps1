@@ -111,7 +111,8 @@ if ($Desktop) {
 }
 
 New-Item -ItemType Directory -Path $out -Force | Out-Null
-$stageParent = Join-Path $env:TEMP ("taromesh-linux-installer-" + [guid]::NewGuid().ToString("N"))
+# Linux 的 PowerShell 没有 $env:TEMP（只有 TMPDIR）；GetTempPath() 跨平台。
+$stageParent = Join-Path ([System.IO.Path]::GetTempPath()) ("taromesh-linux-installer-" + [guid]::NewGuid().ToString("N"))
 $stage = Join-Path $stageParent $stageName
 
 function Write-TextLf([string]$Path, [string]$Text) {
