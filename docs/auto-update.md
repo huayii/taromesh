@@ -136,6 +136,12 @@ OpenWrt）由 `scripts/sync-version.mjs` 同步，CI 用 `--check` 拦截漂移�
 6. 下载或提权失败时，GUI/更新器会清掉未完成的暂存目录（`keep_update_files=1`
    除外）。
 
+Windows 安装布局下，自动更新由**管理员权限的常驻托盘** `taromesh-tray.exe`
+执行：GUI 经本地 IPC 发送 `apply_update`，托盘以管理员身份依次调用
+`taromesh-updater.exe download` 与 `taromesh-updater.exe apply --relaunch-gui`，
+成功后重启服务、GUI 与托盘本身，不再触发 UAC。仅在托盘不可用或为旧版
+（不支持 `apply_update`）时，GUI 才回退到下面的普通用户下载/可写目录暂存流程。
+
 注意：stage 必须与 root **同卷**，否则 rename 跨卷会失败。GUI 优先使用
 `<root>.update`（绿色目录同级）；安装到 `Program Files` / `/opt` 时普通用户
 不可写程序目录，GUI 会自动回退到同卷的运行数据目录（Windows
