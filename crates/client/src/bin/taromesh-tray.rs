@@ -856,6 +856,95 @@ fn control_service(
     result.map_err(Into::into)
 }
 
+/// Windows 托盘以管理员权限运行：由它完成自动更新的下载、停止旧界面与
+/// 启动应用步骤，避免普通用户 GUI 写 Program Files 失败或再次弹 UAC。
+#[cfg(windows)]
+fn handle_tray_update(
+    dir: &std::path::Path,
+    config: Option<&std::path::Path>,
+) -> Result<serde_json::Value, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let root = if dir.file_name().and_then(|name| name.to_str()) == Some("service") {
+        dir.parent()
+            .ok_or_else(|| format!("托盘目录没有上级程序目录: {}", dir.display()))?
+            .to_path_buf()
+    } else {
+        dir.to_path_buf()
+    };
+    let updater = root.join("taromesh-updater.exe");
+    if !updater.is_file() {
+        return Err(format!("缺少更新器: {}", updater.display()));
+    }
+    let config_path = config
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| appconfig::discover(None, &root));
+    let parent = root
+        .parent()
+        .ok_or_else(|| "安装目录没有父目录".to_owned())?;
+    let name = root
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .ok_or_else(|| "安装目录没有名称".to_owned())?;
+    let stage = parent.join(format!("{name}.update"));
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage)
+        .map_err(|error| format!("创建更新暂存目录 {} 失败: {error}", stage.display()))?;
+
+    let mut download = Command::new(&updater);
+    download.arg("download").arg("--stage").arg(&stage);
+    if let Some(path) = config_path.as_deref() {
+        download.arg("--config").arg(path);
+    }
+    download.creation_flags(CREATE_NO_WINDOW);
+    let output = download
+        .output()
+        .map_err(|error| format!("启动更新器下载失败: {error}"))?;
+    if !output.status.success() {
+        let _ = std::fs::remove_dir_all(&stage);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("下载更新失败: {}", stderr.trim()));
+    }
+
+    let dir_for_log = dir.to_path_buf();
+    let updater_for_apply = updater.clone();
+    let root_for_apply = root.clone();
+    let stage_for_apply = stage.clone();
+    let config_for_apply = config_path.clone();
+    tray_log(dir, "管理员托盘已下载更新，准备关闭界面并应用");
+    std::thread::spawn(move || {
+        // 先让 IPC 响应回到 GUI，再关闭旧界面（否则 updater 要等它退出）。
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let _ = Command::new("taskkill")
+            .args(["/IM", "client-gui.exe", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut apply = Command::new(&updater_for_apply);
+        apply
+            .arg("apply")
+            .arg("--root")
+            .arg(&root_for_apply)
+            .arg("--stage")
+            .arg(&stage_for_apply)
+            .arg("--relaunch-gui");
+        if let Some(path) = config_for_apply.as_deref() {
+            apply.arg("--config").arg(path);
+        }
+        apply.creation_flags(CREATE_NO_WINDOW);
+        match apply.spawn() {
+            Ok(child) => tray_log(
+                &dir_for_log,
+                &format!("已由管理员托盘启动更新应用（pid={}）", child.id()),
+            ),
+            Err(error) => tray_log(&dir_for_log, &format!("启动更新应用失败: {error}")),
+        }
+    });
+    Ok(serde_json::json!({ "accepted": true, "via": "tray", "admin": true }))
+}
+
 #[cfg(any(
     windows,
     target_os = "macos",
@@ -941,6 +1030,26 @@ impl ipc::IpcHandler for TrayControl {
                 ipc::IpcCommand::ShowTray => {
                     show_requested.store(true, std::sync::atomic::Ordering::SeqCst);
                     Ok(serde_json::json!({ "shown": true }))
+                }
+                ipc::IpcCommand::ApplyUpdate => {
+                    #[cfg(windows)]
+                    {
+                        let dir_for_update = dir.clone();
+                        let config_for_update = config.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            handle_tray_update(&dir_for_update, config_for_update.as_deref())
+                        })
+                        .await
+                        {
+                            Ok(Ok(value)) => Ok(value),
+                            Ok(Err(error)) => Err(error),
+                            Err(error) => Err(format!("托盘更新任务失败: {error}")),
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        Err("托盘自动更新目前仅在 Windows 启用".to_owned())
+                    }
                 }
                 ipc::IpcCommand::Restart => {
                     // 重启/启动是阻塞调用（等 SCM/systemd 完成，Linux 还要等
