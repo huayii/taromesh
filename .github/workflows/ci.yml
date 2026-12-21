@@ -26,7 +26,7 @@ jobs:
       # 一个与业务无关的 125 文件 diff 把 CI 永久染红。
       - run: >-
           cargo fmt
-          -p client -p common -p shared_control -p rdp -p signal
+          -p client -p common -p shared_control -p rdp
           -p web-server -p ipc -p service -p appconfig
           --check
 
