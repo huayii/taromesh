@@ -127,7 +127,7 @@ else
     -project TaroMeshNE.xcodeproj \
     -scheme TaroMeshHost \
     -configuration Release \
-    -destination "platform=macOS,arch=$HOST_ARCH" \
+    -sdk macosx \
     -derivedDataPath "$NE_DERIVED" \
     ARCHS="$HOST_ARCH" ONLY_ACTIVE_ARCH=YES \
     build >"$TMP/xcodebuild.log" 2>&1 \
