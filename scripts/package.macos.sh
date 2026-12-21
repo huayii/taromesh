@@ -57,7 +57,14 @@ APP_PROFILE="${TAROMESH_APP_PROFILE_FILE:-}"
 ALLOW_ADHOC="${TAROMESH_ALLOW_ADHOC:-0}"
 NOTARY_PROFILE="${TAROMESH_NOTARY_PROFILE:-}"
 SKIP_NE_BUILD="${TAROMESH_SKIP_NE_BUILD:-0}"
-XCODEGEN="${TAROMESH_XCODEGEN:-/usr/local/bin/xcodegen}"
+if [ -n "${TAROMESH_XCODEGEN:-}" ]; then
+  XCODEGEN="$TAROMESH_XCODEGEN"
+elif command -v xcodegen >/dev/null 2>&1; then
+  # Apple Silicon 的 Homebrew 在 /opt/homebrew/bin，CI 与本地都不能写死路径。
+  XCODEGEN="$(command -v xcodegen)"
+else
+  XCODEGEN="/usr/local/bin/xcodegen"
+fi
 # Rust 静态库是本机架构（Intel = x86_64，Apple Silicon = arm64）。Xcode 的
 # Release 默认按通用二进制（arm64 + x86_64）链接，会因缺少另一架构的
 # libclient.a 而失败；这里只编译宿主架构。
