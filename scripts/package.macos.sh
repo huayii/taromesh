@@ -131,7 +131,7 @@ if [ "$SKIP_NE_BUILD" != "1" ]; then
       -project ios/xcode/TaroMeshNE.xcodeproj \
       -scheme TaroMeshHost \
       -configuration Release \
-      -destination "platform=macOS,arch=$HOST_ARCH" \
+      -sdk macosx \
       -derivedDataPath "$NE_DERIVED" \
       ARCHS="$HOST_ARCH" ONLY_ACTIVE_ARCH=YES \
       CODE_SIGNING_ALLOWED=NO \
