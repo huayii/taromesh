@@ -13,6 +13,7 @@ import Served from "./Served";
 import { Card, OnlineDot, Pager, Segmented, StateBadge, usePaged } from "./ui";
 import { t } from "../i18n";
 import { publishProtoOptions, isWebProto, webDefaultPort, type PublishProto } from "../publishProto";
+import { targetLatencyState } from "../publishTargets";
 
 interface Latency {
   peerId: string;
@@ -253,18 +254,8 @@ export default function Publish(props: {
     return [selfEntry, ...list];
   }, [servers, localPeerId, currentAccount, props.serverMode, selfEntry]);
 
-  // 首次拿到在线目标后自动测一轮（只针对在线目标；已测过就不再自动打）。
-  useEffect(() => {
-    if (onlineServers.length === 0) return;
-    if (Object.keys(latencies).length > 0) return;
-    // 本机不走 P2P，没有可测的通道延迟。
-    void measure(
-      onlineServers
-        .map((server) => server.peer_id)
-        .filter((peerId) => peerId !== localPeerId),
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onlineServers]);
+  // 不在拿到列表时自动测速：数据面会话要到发布/访问时才建立，
+  // 这时探测只会因“尚未建连”超时，被误显示为服务器不可达。
 
   const inactiveServers = useMemo(
     () =>
@@ -830,7 +821,7 @@ export default function Publish(props: {
 
       <Card
         title={t("Publishing Targets")}
-        hint={t("Online Server nodes; latency is a real data-plane round trip, and unreachable ones show \"Unreachable\"")}
+        hint={t("Online Server nodes; latency appears after a data-plane connection is established, and targets not yet connected show \"Not connected\"")}
         actions={
           <div className="flex items-center gap-2">
             <button
@@ -863,6 +854,7 @@ export default function Publish(props: {
             <ul className="divide-y divide-line">
               {targetPager.slice.map((server) => {
                 const ms = latencies[server.peer_id];
+                const latencyState = targetLatencyState(ms);
                 const isSelf = server.peer_id === localPeerId;
                 return (
                   <li key={server.peer_id} className="flex flex-wrap items-center gap-2 py-2">
@@ -887,10 +879,10 @@ export default function Publish(props: {
                     <span className="ml-auto font-mono text-xs text-ink-700">
                       {isSelf
                         ? "—"
-                        : ms === undefined
+                        : latencyState === "pending"
                           ? "—"
-                          : ms === null
-                            ? t("Unreachable")
+                          : latencyState === "not_connected"
+                            ? t("Not connected")
                             : `${ms} ms`}
                     </span>
                     <button

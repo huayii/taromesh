@@ -730,6 +730,24 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                     }
                 }
             }
+            // 不能绑定服务器自有域名（或其子域名）：客户端发布到本服务器时
+            // 使用 xxxx.<服务器域名> 会与服务器自己的入口/管理域名混淆。
+            // 服务器自己发布到本机（self_publish）不走这里，不受此限制。
+            let reserved = service_manager.server_domain_conflicts(&sender, &domains);
+            if !reserved.is_empty() {
+                let frame = RoutedFrame {
+                    target: RouteTarget::Peer(sender.clone()),
+                    frame: ProxyFrame::PublishReject {
+                        service_id,
+                        reason: format!(
+                            "自定义域名不能绑定在服务器域名下: {}",
+                            reserved.join(", ")
+                        ),
+                    },
+                };
+                let _ = proxy_out_tx.send(frame);
+                return Ok(());
+            }
             let conflicts = service_manager
                 .custom_domain_conflicts(&sender, &service_id, &domains)
                 .await;
@@ -766,6 +784,14 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                     port,
                 } => {
                     debug!(%service_id, %name, port, "接受对端发布请求");
+                    let traffic_manager = proxy_target
+                        .traffic_manager()
+                        .filter(|manager| manager.is_enabled());
+                    if let Some(traffic) = &traffic_manager {
+                        // 观测独立于规则开关：新节点即使一条规则都没有，页面也能
+                        // 列出正在发布的客户端供勾选。
+                        traffic.observe_peer(&sender);
+                    }
                     let web_service = common::is_web_publish_proto(&proto);
                     // 服务端“经我发布”里可能已经改过入口端口（发布方当时
                     // 离线没收到下发）：以服务端记录为准，重连后仍用新端口。
@@ -785,6 +811,9 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                         .get(&service_id)
                         .is_some_and(|(_, existing)| !web_service && *existing != requested_port);
                     if stale_entry {
+                        if let Some(traffic) = &traffic_manager {
+                            traffic.clear_publish_domains(&sender, &service_id);
+                        }
                         close_dynamic_entry(
                             dynamic_entries,
                             served_listeners,
@@ -833,6 +862,13 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                                                             service_id.clone(),
                                                         )),
                                                     );
+                                                    if let Some(traffic) = &traffic_manager {
+                                                        listener.set_published_traffic(
+                                                            Arc::clone(traffic),
+                                                            sender.clone(),
+                                                            service_id.clone(),
+                                                        );
+                                                    }
                                                     // Web 发布的回环后端只给本机 HTTP(S)
                                                     if !web_service {
                                                         own_hello.addrs.push(bound.to_string());
@@ -959,6 +995,16 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                         None
                     };
                     if bound_port != 0 {
+                        if let Some(traffic) = &traffic_manager {
+                            let resolved = service_manager
+                                .served_publish_domains(&sender, Some(&service_id), bound_port)
+                                .await;
+                            // 首次发布、幂等重发、改域名都覆盖写入；监听器每次建连
+                            // 读取当前集合，不再依赖创建时的快照。
+                            traffic.set_publish_domains(&sender, &service_id, resolved);
+                        }
+                    }
+                    if bound_port != 0 {
                         if let Some(session) = sessions.get_mut(&sender) {
                             maybe_print_tcp_bound(
                                 &own_hello,
@@ -1062,6 +1108,9 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
         }
         // 访客连接请求（ToDesk 模式）：校验 id+password 后
         Ok(ProxyFrame::PublishRemove { service_id }) => {
+            if let Some(traffic) = proxy_target.traffic_manager() {
+                traffic.clear_publish_domains(&sender, &service_id);
+            }
             close_dynamic_entry(
                 dynamic_entries,
                 served_listeners,
@@ -2015,13 +2064,16 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                     } else {
                         tcp_session_service.remove(session_id);
                     }
+                    let mut traffic_service = service_id.clone();
+                    let is_published_session = service_id.is_none();
                     // 带宽归属：这条会话的字节算到哪条服务名下。
-                    if service_id.is_none() {
+                    if is_published_session {
                         match service_manager
                             .publish_service_by_remote_port(*target_port)
                             .await
                         {
                             Some(publish_id) => {
+                                traffic_service = Some(publish_id.clone());
                                 proxy_target.bind_publish_session(
                                     session_id,
                                     client::bandwidth::ServiceKind::Publish,
@@ -2047,6 +2099,30 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
                                 );
                             }
                         }
+                    }
+                    // 流量规则只约束发布服务；9 位 ID 被动访问会话不进这套计量。
+                    if is_published_session {
+                        // 来源已由当前连接确认，不能采用帧里自报的身份。
+                        let mut domains = service_manager
+                            .served_publish_domains(
+                                &sender,
+                                traffic_service.as_deref(),
+                                *target_port,
+                            )
+                            .await;
+                        if domains.is_empty() {
+                            // 发布方节点的本地发布记录里保存了 PublishAck 下发的
+                            // 短码/域名根与自定义域名，用于 target 侧的域名规则。
+                            if let Some(publish_id) = traffic_service.as_deref() {
+                                domains = service_manager.publish_domains(publish_id).await;
+                            }
+                        }
+                        proxy_target.prepare_traffic_session(
+                            session_id,
+                            &sender,
+                            traffic_service.as_deref(),
+                            domains,
+                        );
                     }
                 }
                 ProxyFrame::Data { session_id, .. } | ProxyFrame::CloseSession { session_id } => {

@@ -2,12 +2,12 @@ import type { Branding } from "../types";
 import { Card } from "./ui";
 import type { AppConfig } from "../types";
 import UpdatePanel from "./UpdatePanel";
-import { t } from "../i18n";
+import { lang, t } from "../i18n";
 import { openExternalUrl } from "../platform.ts";
 import { downloadClientUrl, resolveWebsiteUrl } from "../update.ts";
 
 /** 与侧边栏/安装包保持一致的版本号。 */
-export const APP_VERSION = "0.1.3";
+export const APP_VERSION = "0.1.4";
 
 /**
  * 关于页：软件名称、logo、邮箱、电话与一段自定义文案。
@@ -98,6 +98,23 @@ export default function About(props: {
                   )}
                 </dd>
               </div>
+              {lang() === "zh" ? (
+                <div className="flex items-baseline gap-2 sm:col-span-2">
+                  <dt className="w-14 shrink-0 text-xs text-ink-400">{t("ICP filing")}</dt>
+                  <dd className="min-w-0 break-all">
+                    <a
+                      className="text-brand-600 underline-offset-2 hover:underline"
+                      href="https://beian.miit.gov.cn/"
+                      onClick={(event) => {
+                        event.preventDefault();
+                        void openExternalUrl("https://beian.miit.gov.cn/").catch(() => {});
+                      }}
+                    >
+                      津ICP备2026020180号-2A
+                    </a>
+                  </dd>
+                </div>
+              ) : null}
               <div className="flex items-baseline gap-2 sm:col-span-2">
                 <dt className="w-14 shrink-0 text-xs text-ink-400">{t("Website")}</dt>
                 <dd className="min-w-0 break-all">

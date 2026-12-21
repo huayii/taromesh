@@ -21,6 +21,7 @@ fn lock<T>(mutex: &SyncMutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[allow(dead_code)]
 type SyncMutex<T> = std::sync::Mutex<T>;
 use crate::policy::PolicyManager;
+use crate::traffic::{OpenFlow, SessionTraffic, TrafficManager};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -1052,6 +1053,13 @@ impl ProxyBridge {
     }
 }
 
+/// 动态发布入口上的流量规则上下文：对象是发布方，而不是访问者。
+struct ListenerTraffic {
+    manager: Arc<TrafficManager>,
+    peer_id: String,
+    service_id: String,
+}
+
 /// 在本机端口接受 TCP 连接，并把连接映射到远端 DataChannel 会话。
 pub struct TcpProxyListener {
     listener: TcpListener,
@@ -1064,6 +1072,8 @@ pub struct TcpProxyListener {
     bandwidth: Option<Arc<BandwidthTracker>>,
     bridge: ProxyBridge,
     policy: Option<Arc<PolicyManager>>,
+    /// 动态发布入口的节点流量规则上下文（发布方 → 本节点 → 访问者）。
+    traffic: Option<ListenerTraffic>,
     /// 关闭信号：`notify_waiters()` 后 [`Self::run`] 退出，listener 随任务
     shutdown: Arc<tokio::sync::Notify>,
 }
@@ -1100,6 +1110,7 @@ impl TcpProxyListener {
             bandwidth: None,
             bridge,
             policy: None,
+            traffic: None,
             shutdown: Arc::new(tokio::sync::Notify::new()),
         })
     }
@@ -1134,6 +1145,59 @@ impl TcpProxyListener {
         self
     }
 
+    /// 把动态入口绑定到节点流量规则。域名不在这里保存快照：每次建连时向
+    /// `TrafficManager` 读取当前绑定集合，改域名/幂等重发后立即生效。
+    pub fn set_published_traffic(
+        &mut self,
+        manager: Arc<TrafficManager>,
+        peer_id: String,
+        service_id: String,
+    ) {
+        if !manager.is_enabled() {
+            self.traffic = None;
+            return;
+        }
+        manager.observe_peer(&peer_id);
+        self.traffic = Some(ListenerTraffic {
+            manager,
+            peer_id,
+            service_id,
+        });
+    }
+
+    fn open_traffic(&self) -> Option<Result<SessionTraffic, ()>> {
+        let ctx = self.traffic.as_ref()?;
+        if !ctx.manager.is_enabled() {
+            return None;
+        }
+        let subject = traffic_policy::Subject {
+            peer_id: ctx.peer_id.clone(),
+            service_id: ctx.service_id.clone(),
+            domains: ctx
+                .manager
+                .publish_domains(&ctx.peer_id, &ctx.service_id),
+            // 发布方在帧里自报的 localaddr 不可信，目标 IP 规则只在真正解析
+            // 出本地目标的发布方节点（TcpProxyTarget）上匹配。
+            destination_ip: None,
+            vip: false,
+        };
+        let day = ctx.manager.current_day();
+        // 动态入口的 reader 是访问者：to_remote（reader→bridge）是访问者发往
+        // 发布方，对发布方而言是下行；from_remote 才是发布方上行。
+        let reader_flow = ctx
+            .manager
+            .open_flow(subject.clone(), traffic_policy::Direction::Download, day);
+        let writer_flow = ctx
+            .manager
+            .open_flow(subject, traffic_policy::Direction::Upload, day);
+        match (reader_flow, writer_flow) {
+            (OpenFlow::Ready(download), OpenFlow::Ready(upload)) => {
+                Some(Ok(SessionTraffic::new(download, upload)))
+            }
+            _ => Some(Err(())),
+        }
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.listener.local_addr()
     }
@@ -1144,6 +1208,15 @@ impl TcpProxyListener {
             let socket = tokio::select! {
                 _ = self.shutdown.notified() => return Ok(()),
                 accepted = self.listener.accept() => accepted?.0,
+            };
+            let traffic = match self.open_traffic() {
+                Some(Ok(traffic)) => Some(traffic),
+                Some(Err(())) => {
+                    warn!("动态发布入口连接因节点流量规则被拒绝");
+                    drop(socket);
+                    continue;
+                }
+                None => None,
             };
             let active_connections = self.bridge.session_count().await as u32;
             // 公开的发布/动态入口才受全局连接数上限约束。ToDesk 式被动服务
@@ -1187,6 +1260,7 @@ impl TcpProxyListener {
                     &session_id,
                     policy,
                     std::sync::Arc::new(BandwidthSink::new(bandwidth, bandwidth_tag)),
+                    traffic,
                 )
                 .await
                 {
@@ -1317,6 +1391,12 @@ async fn connect_web_upstream(
     }
 }
 
+struct PendingTraffic {
+    peer_id: String,
+    service_id: Option<String>,
+    domains: Vec<String>,
+}
+
 /// 接受远端建立会话请求，按发布映射表把会话转到本端本地服务。
 pub struct TcpProxyTarget {
     /// 对端暴露端口 → 本端本地服务地址（发布服务映射表）。
@@ -1333,6 +1413,10 @@ pub struct TcpProxyTarget {
     bandwidth: SyncMutex<Option<Arc<BandwidthTracker>>>,
     publish_by_port: SyncMutex<HashMap<u16, (ServiceKind, String)>>,
     ledger: SessionLedger,
+    /// 节点流量规则；未启用时转发路径不创建任何计量句柄。
+    traffic: Option<Arc<TrafficManager>>,
+    /// 建链前记下的来源；解析出实际目标地址后再绑定规则。
+    traffic_pending: SyncMutex<HashMap<String, PendingTraffic>>,
     /// `new()` 传入的端口：发布映射未显式指定时，OpenSession 的 `target_port`
     default_port: u16,
 }
@@ -1352,6 +1436,8 @@ impl TcpProxyTarget {
             bandwidth: SyncMutex::new(None),
             publish_by_port: SyncMutex::new(HashMap::new()),
             ledger: SessionLedger::new(),
+            traffic: None,
+            traffic_pending: SyncMutex::new(HashMap::new()),
             default_port: target_port,
         }
     }
@@ -1376,6 +1462,7 @@ impl TcpProxyTarget {
     /// 丢弃一条会话的归属（`CloseSession` 时调用）。
     pub fn forget_session(&self, session_id: &str) {
         self.ledger.forget(session_id);
+        lock(&self.traffic_pending).remove(session_id);
     }
 
     /// 绑定一条发布映射的带宽归属（端口 → 服务）。
@@ -1462,6 +1549,68 @@ impl TcpProxyTarget {
         self
     }
 
+    pub fn with_traffic(mut self, traffic: Arc<TrafficManager>) -> Self {
+        self.traffic = Some(traffic);
+        self
+    }
+
+    /// 节点流量规则管理器；供动态发布入口把转发流量纳入同一套规则。
+    pub fn traffic_manager(&self) -> Option<Arc<TrafficManager>> {
+        self.traffic.clone()
+    }
+
+    /// 在已验证来源的会话建立前记下来源。规则要匹配实际目标地址，
+    /// 所以等 OpenSession 解析出地址后再真正建桶和计数。
+    pub fn prepare_traffic_session(
+        &self,
+        session_id: &str,
+        peer_id: &str,
+        service_id: Option<&str>,
+        domains: Vec<String>,
+    ) {
+        let Some(manager) = &self.traffic else {
+            return;
+        };
+        if !manager.is_enabled() {
+            return;
+        }
+        lock(&self.traffic_pending).insert(
+            session_id.to_owned(),
+            PendingTraffic {
+                peer_id: peer_id.to_owned(),
+                service_id: service_id.map(str::to_owned),
+                domains,
+            },
+        );
+    }
+
+    /// 返回 None 表示规则禁止这次连接；否则返回本次应使用的句柄。
+    fn open_traffic_session(
+        &self,
+        session_id: &str,
+        destination_ip: Option<std::net::IpAddr>,
+    ) -> Option<Option<SessionTraffic>> {
+        let pending = lock(&self.traffic_pending).remove(session_id)?;
+        let manager = self.traffic.as_ref()?;
+        let vip = manager.is_vip(&pending.peer_id);
+        let subject = traffic_policy::Subject {
+            peer_id: pending.peer_id,
+            service_id: pending.service_id.unwrap_or_default(),
+            domains: pending.domains,
+            destination_ip,
+            vip,
+        };
+        let day = manager.current_day();
+        let upload = manager.open_flow(subject.clone(), traffic_policy::Direction::Upload, day);
+        let download = manager.open_flow(subject, traffic_policy::Direction::Download, day);
+        match (upload, download) {
+            (OpenFlow::Ready(upload), OpenFlow::Ready(download)) => {
+                Some(Some(SessionTraffic::new(upload, download)))
+            }
+            _ => Some(None),
+        }
+    }
+
     /// 接受并分发 DataChannel 帧。建立 TCP 连接在单独任务进行，不阻塞其它会话。
     pub async fn handle_frame(&self, frame: ProxyFrame) -> io::Result<()> {
         match frame {
@@ -1485,6 +1634,17 @@ impl TcpProxyTarget {
                         .send(ProxyFrame::CloseSession { session_id })
                         .await?;
                     return Ok(());
+                };
+                let traffic = match self.open_traffic_session(&session_id, Some(address.ip())) {
+                    Some(None) => {
+                        warn!(%session_id, "发布会话因节点流量规则被拒绝");
+                        self.bridge
+                            .send(ProxyFrame::CloseSession { session_id })
+                            .await?;
+                        return Ok(());
+                    }
+                    Some(Some(traffic)) => Some(traffic),
+                    None => None,
                 };
                 let active_connections = self.bridge.session_count().await as u32;
                 // 组网连接数上限保护的是公开的发布入口（service_id=None）。
@@ -1529,6 +1689,7 @@ impl TcpProxyTarget {
                                 &session_id,
                                 policy,
                                 upload_sink,
+                                traffic,
                             )
                             .await
                             {
@@ -1563,6 +1724,7 @@ async fn run_target(
     policy: Option<Arc<PolicyManager>>,
     // 宿主侧上行计数落点（本地服务 → 对端）：已解析好，热路径只剩原子加。
     upload_sink: Arc<BandwidthSink>,
+    traffic: Option<SessionTraffic>,
 ) -> io::Result<()> {
     // 直接把 TCP/TLS 的读写半边交给 `pump_stream`，不要再经 `io::duplex` +
     match socket {
@@ -1578,6 +1740,7 @@ async fn run_target(
                 session_id,
                 policy,
                 upload_sink,
+                traffic,
             )
             .await
         }
@@ -1593,6 +1756,7 @@ async fn run_target(
                 session_id,
                 policy,
                 upload_sink,
+                traffic,
             )
             .await
         }
@@ -1688,11 +1852,16 @@ async fn pump_stream<R, W>(
     session_id: &str,
     policy: Option<Arc<PolicyManager>>,
     bandwidth: Arc<BandwidthSink>,
+    traffic: Option<SessionTraffic>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let (mut upload_traffic, mut download_traffic) = match traffic {
+        Some(traffic) => (Some(traffic.upload), Some(traffic.download)),
+        None => (None, None),
+    };
     // 双向累计字节，只为下面的诊断日志服务：截断发生时能立刻分辨
     let upstream_sent = portable_atomic::AtomicU64::new(0);
     let downstream_sent = portable_atomic::AtomicU64::new(0);
@@ -1727,6 +1896,9 @@ where
                 policy_wait += t.elapsed();
             }
             // 本地应用 → 对端 = 上行。
+            if let Some(traffic) = upload_traffic.as_mut() {
+                traffic.wait_for_send(count as u64).await;
+            }
             bandwidth.record_upload(count);
             upstream_sent.fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
             let t = std::time::Instant::now();
@@ -1740,6 +1912,9 @@ where
                 })
                 .await
                 .map_err(channel_closed)?;
+            if let Some(traffic) = upload_traffic.as_mut() {
+                traffic.record_sent(count as u64);
+            }
             send_wait += t.elapsed();
             frames_out += 1;
             if frames_out % 64 == 0 {
@@ -1773,7 +1948,13 @@ where
                     Err(_) => break,
                 }
             }
+            if let Some(traffic) = download_traffic.as_mut() {
+                traffic.wait_for_send(batch.len() as u64).await;
+            }
             writer.write_all(&batch).await?;
+            if let Some(traffic) = download_traffic.as_mut() {
+                traffic.record_sent(batch.len() as u64);
+            }
             if let Some(policy) = &policy {
                 policy.consume_bytes(batch.len()).await;
             }
@@ -2815,5 +2996,118 @@ mod tests {
         drop(stream);
         server.await.map_err(std_io::Error::other)?;
         Ok(())
+    }
+
+    /// 回归：动态发布入口必须按**发布方**身份和 ServedPublish 域名应用
+    /// 节点流量规则，而不是只在发布方自己的 TcpProxyTarget 上生效。
+    #[tokio::test]
+    async fn published_listener_traffic_applies_to_publisher_and_served_domains() {
+        use traffic_policy::{Action, Direction, DomainPattern, Quota, Rule, RuleSet, Selector};
+
+        let manager = Arc::new(TrafficManager::new());
+        let (tx, _rx) = mpsc::channel(4);
+        let mut listener = TcpProxyListener::bind("127.0.0.1:0", 0, ProxyBridge::new(tx))
+            .await
+            .expect("绑定测试监听器");
+        listener.set_published_traffic(
+            Arc::clone(&manager),
+            "client-a".to_owned(),
+            "svc-1".to_owned(),
+        );
+
+        let rule = Rule {
+            id: "quota".into(),
+            enabled: true,
+            selector: Selector {
+                peers: vec!["client-a".into()],
+                ..Selector::default()
+            },
+            direction: Direction::Both,
+            base_rate_kbps: None,
+            daily_quota: Some(Quota {
+                bytes: 32,
+                exceeded: Action::BlockNewFlows,
+            }),
+        };
+        manager
+            .replace_rules(RuleSet::new(vec![rule]).expect("规则合法"), None)
+            .expect("安装规则");
+
+        let first = listener
+            .open_traffic()
+            .expect("有规则时必须生成流量句柄")
+            .expect("首次连接放行");
+        first.upload.record_sent(16);
+        first.download.record_sent(16);
+        {
+            let usage = manager.usage();
+            assert_eq!(usage.len(), 1);
+            assert_eq!(usage[0].rule_id, "quota");
+            assert_eq!(usage[0].peer_id, "client-a");
+            assert_eq!(usage[0].used_bytes, 32);
+        }
+        assert!(
+            listener
+                .open_traffic()
+                .expect("有规则时必须生成流量句柄")
+                .is_err(),
+            "额度耗尽后新的发布入口连接必须被阻断"
+        );
+        drop(first);
+
+        // 域名条件依赖发布记录回填：未回填时不命中，回填后立即命中。
+        let manager2 = Arc::new(TrafficManager::new());
+        let (tx2, _rx2) = mpsc::channel(4);
+        let mut listener2 = TcpProxyListener::bind("127.0.0.1:0", 0, ProxyBridge::new(tx2))
+            .await
+            .expect("绑定第二个测试监听器");
+        listener2.set_published_traffic(
+            Arc::clone(&manager2),
+            "client-a".to_owned(),
+            "svc-http".to_owned(),
+        );
+        let domain_rule = Rule {
+            id: "domain".into(),
+            enabled: true,
+            selector: Selector {
+                domains: vec![DomainPattern::Exact("abc.traffic.test".into())],
+                ..Selector::default()
+            },
+            direction: Direction::Both,
+            base_rate_kbps: None,
+            daily_quota: Some(Quota {
+                bytes: 1_000_000,
+                exceeded: Action::BlockNewFlows,
+            }),
+        };
+        manager2
+            .replace_rules(RuleSet::new(vec![domain_rule]).expect("规则合法"), None)
+            .expect("安装域名规则");
+
+        let unmatched = listener2
+            .open_traffic()
+            .expect("有规则时必须生成流量句柄")
+            .expect("无域名规则时放行");
+        unmatched.upload.record_sent(64);
+        assert!(
+            manager2.usage().is_empty(),
+            "域名尚未回填时不应命中域名规则"
+        );
+        drop(unmatched);
+
+        manager2.set_publish_domains(
+            "client-a",
+            "svc-http",
+            vec!["abc.traffic.test".to_owned()],
+        );
+        let matched = listener2
+            .open_traffic()
+            .expect("有规则时必须生成流量句柄")
+            .expect("域名匹配时放行");
+        matched.upload.record_sent(64);
+        let usage = manager2.usage();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].rule_id, "domain");
+        assert_eq!(usage[0].used_bytes, 64);
     }
 }

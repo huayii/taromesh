@@ -65,7 +65,7 @@ bash scripts/build.ios.sh --check-only
 # 两个版本都出（testflight + filing），并自动生成备案信息报告
 bash scripts/package-ios-ipa.sh
 
-# 只出备案版（信令 wss://signal.example.com/ws）/ 只出 TestFlight 版（signal.example.com）
+# 只出备案版 / 只出 TestFlight 版（均默认使用 wss://ws.taromesh.com/ws）
 bash scripts/package-ios-ipa.sh --filing
 bash scripts/package-ios-ipa.sh --testflight
 
@@ -73,7 +73,7 @@ bash scripts/package-ios-ipa.sh --testflight
 TAROMESH_KEYCHAIN_PASSWORD=<mac-login-pw> bash scripts/package-ios-ipa.sh --filing --skip-lib
 ```
 
-- 产物：`artifacts/ios/release/TaroMeshIOS-{testflight-signal.example.com,filing-ws.taromesh.com}.ipa`；
+- 产物：`artifacts/ios/release/TaroMeshIOS-{testflight-ws.taromesh.com,filing-ws.taromesh.com}.ipa`；
 - 流程：`xcodebuild archive`（自动签名）→ `-exportArchive`（app-store-connect，自动生成
   Apple Distribution 证书 + App Store 描述文件并重签）。**不要**在 archive 直接指定
   `CODE_SIGN_IDENTITY="Apple Distribution"`（会报 conflicting provisioning）。

@@ -286,6 +286,54 @@ pub async fn fetch_node_types(
         .collect())
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct PeerRolesView {
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    peers: Vec<PeerRoleView>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct PeerRoleView {
+    #[serde(default)]
+    peer_id: String,
+    #[serde(default)]
+    vip: bool,
+}
+
+/// 批量查询 peer 所属账号是否 VIP。只把控制面明确返回的对象写进结果；
+/// 请求失败返回错误，调用方保留缓存旧值，不会把失败当成“全部非 VIP”。
+pub async fn fetch_vip_roles(
+    relay: &mut WebRelay<'_>,
+    peer_ids: &[String],
+) -> Result<HashMap<String, bool>> {
+    if peer_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let body = serde_json::json!({ "peer_ids": peer_ids }).to_string();
+    let (status, text) = relay
+        .request("POST", "/api/v1/peers/roles", &BTreeMap::new(), &body)
+        .await
+        .map_err(anyhow::Error::msg)
+        .context("VIP 角色查询经控制面中转失败")?;
+    if !(200..300).contains(&status) {
+        anyhow::bail!("VIP 角色查询失败: HTTP {status} {text}");
+    }
+    let view: PeerRolesView = serde_json::from_str(&text).context("VIP 角色应答无法解析")?;
+    if !view.success {
+        anyhow::bail!("VIP 角色查询失败: {}", view.message);
+    }
+    Ok(view
+        .peers
+        .into_iter()
+        .filter(|entry| !entry.peer_id.trim().is_empty())
+        .map(|entry| (entry.peer_id.trim().to_owned(), entry.vip))
+        .collect())
+}
+
 /// 经信令中转查询节点类型的解析器（生产实现）。
 pub struct RelayNodeTypeResolver {
     ws_out_tx: mpsc::UnboundedSender<SignalMessage>,

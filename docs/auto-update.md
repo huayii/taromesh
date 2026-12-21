@@ -41,8 +41,7 @@ TAROMESH 全平台（Windows / Linux / macOS / iOS / Android / OpenWrt）的自�
 
 测试环境把 `auto_update_url` 改成可达的 taromesh-web 即可，例如
 `http://192.0.2.5:3000`（taromesh-web 会代理到 `TAROMESH_API_BASE_URL`）。
-对应配置模板里的 `signal` 默认是 `wss://signal.example.com:8081/ws`（DNS 会
-解析到多个 Signal 节点），测试时同样可覆盖。
+对应配置模板里的 `signal` 留空时默认连接社区信令 `wss://ws.taromesh.com/ws`，测试时同样可覆盖。
 
 ## taromesh-web 更新代理
 
@@ -79,8 +78,8 @@ TAROMESH 全平台（Windows / Linux / macOS / iOS / Android / OpenWrt）的自�
 
 ```ini
 [Service]
-# 官方信令（DNS 多 IP 解析）；测试环境可覆盖
-signal=wss://signal.example.com:8081/ws
+# 社区信令（留空也使用该默认值）；测试环境可覆盖
+signal=wss://ws.taromesh.com/ws
 # 独立部署控制面（可选）
 #control_server_url=https://web.example:7080
 # 自动更新入口：默认官方更新入口；测试环境改成可达地址
@@ -182,6 +181,8 @@ python scripts/ci/import-update-artifacts.py \
 ```
 
 `taromesh-web` 的下载页指向 `https://github.com/huayii/taromesh/releases/latest`。
-`.github/workflows/deploy-web.yml` 在 `main` 变更 `taromesh-web/` 时通过 Vercel CLI
-发布生产版本；Vercel 项目的 `TAROMESH_API_BASE_URL` 指向官方 web-server，
-`www.taromesh.com` / `update.taromesh.com` 均解析到同一个 Vercel 项目。
+`.github/workflows/deploy-web.yml` 在 `main` 变更 `taromesh-web/` 时同时：
+通过 Vercel CLI 发布到 Vercel（负责海外访问），以及通过 EdgeOne CLI 发布到
+腾讯云 EdgeOne Pages（负责中国大陆访问，项目名 `taromesh-web`，需要仓库
+Secret `EDGEONE_API_TOKEN`）。两端项目的 `TAROMESH_API_BASE_URL` 均指向官方
+web-server；`www.taromesh.com` 等域名按线路解析到对应平台。

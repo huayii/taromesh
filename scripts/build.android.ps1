@@ -54,7 +54,7 @@ param(
     # 安装前先卸载旧包（签名变更后覆盖安装会失败时用）。
     [switch]$Uninstall,
     # APK 内配置的信令地址（写进 config.ini）。
-    [string]$SignalUrl = "wss://signal.example.com:8081/ws",
+    [string]$SignalUrl = "wss://ws.taromesh.com/ws",
     # 跳过签名材料同步（只在调试签名相关问题时用）。
     [switch]$NoSign
 )

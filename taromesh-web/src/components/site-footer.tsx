@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { Logo } from "@/components/icons";
+import { FilingInfo } from "@/components/filing-info";
 import { SITE } from "@/lib/site-config";
 import { t, type Locale } from "@/lib/i18n";
 
@@ -78,7 +79,10 @@ export function SiteFooter({ locale }: { locale: Locale }) {
           <span>
             © {SITE.year} TaroMesh. {f.rights}
           </span>
-          <span>{f.open}</span>
+          <span className="flex flex-col items-center gap-1 sm:items-end">
+            <span>{f.open}</span>
+            <FilingInfo locale={locale} />
+          </span>
         </div>
       </div>
     </footer>

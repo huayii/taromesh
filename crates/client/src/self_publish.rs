@@ -607,6 +607,53 @@ mod tests {
         Ok(())
     }
 
+    /// 服务器自己发布 HTTP 服务并选择自己作为服务器时，可以绑定服务器
+    /// 域名下的自定义域名（拥有者可自行解析该域名的 DNS）。
+    #[tokio::test]
+    async fn http_self_publish_may_bind_custom_domain_under_server_domain() -> io::Result<()> {
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let backend_port = backend.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = backend.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nselfok",
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let manager = manager().await;
+        manager.set_http_publish_enabled(true);
+        manager.set_http_domain("signal-gm.example.com");
+        manager.set_server_domain("signal-gm.example.com");
+        let mut svc = service("http", backend_port);
+        svc.custom_domains = "self.signal-gm.example.com".to_owned();
+        svc.domain = "signal-gm.example.com".to_owned();
+        let id = manager
+            .add_publish_service(svc)
+            .await
+            .expect("服务器自己发布到本机应放行");
+        let mut publisher = SelfPublisher::new();
+        let tracker = Arc::new(BandwidthTracker::new());
+        reconcile(&mut publisher, &manager, &tracker).await;
+
+        let record = manager.publish_service(&id).await.expect("记录仍在");
+        assert_eq!(record.state, service_state::CONNECTED, "应已连接");
+        let entry = u16::try_from(record.remoteport).expect("回环入口端口");
+        let backend_port = manager
+            .custom_backend("self.signal-gm.example.com")
+            .await
+            .expect("自定义域名应登记到回环入口");
+        assert_eq!(backend_port, entry);
+        Ok(())
+    }
+
     /// HTTP：发布到本机登记泛域名短码，本机泛域名入口回源到本地服务。
     #[tokio::test]
     async fn http_self_publish_registers_wildcard_route() -> io::Result<()> {

@@ -126,6 +126,7 @@ enum L10nZh {
             "后台服务状态、App Group 文件与 NE 日志导出。",
         "About": "关于",
         "Version": "版本",
+        "ICP filing": "ICP 备案号",
         "Check for updates": "检查更新",
         "New version available: {version}": "发现新版本 {version}",
         "New version {version} available; opening the App Store…":

@@ -2232,6 +2232,68 @@ async fn node_info(
     )
 }
 
+#[derive(Debug, Deserialize)]
+struct PeerRolesRequest {
+    #[serde(default)]
+    peer_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PeerRoleEntry {
+    peer_id: String,
+    /// 控制面认定的账号角色；不是客户端自报值。
+    role: String,
+    vip: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PeerRolesResponse {
+    success: bool,
+    message: String,
+    peers: Vec<PeerRoleEntry>,
+}
+
+/// `POST /api/v1/peers/roles`：批量查询 peer 所属账号的角色。
+/// 节点据此判断 VIP，不能由管理员手工填写一份本地名单。
+async fn peer_roles(
+    State(state): State<AppState>,
+    Json(request): Json<PeerRolesRequest>,
+) -> (StatusCode, Json<PeerRolesResponse>) {
+    let mut peers = Vec::new();
+    for peer_id in request.peer_ids.iter().map(|id| id.trim()).filter(|id| !id.is_empty()) {
+        match state.db.get_peer_meta(peer_id).await {
+            Ok(Some(meta)) => {
+                let vip = common::policy_user_type_for_role(&meta.role) == "vip_user";
+                peers.push(PeerRoleEntry {
+                    peer_id: peer_id.to_owned(),
+                    role: meta.role,
+                    vip,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(%error, %peer_id, "查询 peer 角色失败");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(PeerRolesResponse {
+                        success: false,
+                        message: format!("读取数据库失败: {error}"),
+                        peers: Vec::new(),
+                    }),
+                );
+            }
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(PeerRolesResponse {
+            success: true,
+            message: format!("已返回 {} 个 peer 角色", peers.len()),
+            peers,
+        }),
+    )
+}
+
 impl VirtualIpView {
     fn failed(message: String) -> Self {
         Self {
@@ -3289,6 +3351,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/v1/peers/allocate-id", post(allocate_peer_id))
         // 节点类型查询（Peer 面）：客户端据此校验发布目标必须是 server
         .route("/api/v1/peers/node-info", post(node_info))
+        .route("/api/v1/peers/roles", post(peer_roles))
         // 用户名下的节点列表（GUI 登录后展示"我注册了哪些节点"）。
         .route("/api/v1/users/peers", post(user_peers))
         // 自助注册（服务器版 GUI 首次启动引导用）：返回新用户的绑定 token。

@@ -310,6 +310,7 @@ vendor/            本地 patch 的第三方 crate（str0m / sctp-proto / turn-s
 | [`docs/secure-deploy.md`](docs/secure-deploy.md) | HTTPS / WSS 安全部署 |
 | [`docs/auto-update.md`](docs/auto-update.md) | 跨平台自动更新 |
 | [`docs/access-control.md`](docs/access-control.md) | 黑白名单与访问控制 |
+| [`docs/traffic-control.md`](docs/traffic-control.md) | 节点流量控制：配置开关、规则表单/JSON、额度与限速语义 |
 | [`docs/audit-logging.md`](docs/audit-logging.md) | 审计日志 |
 | [`docs/i18n.md`](docs/i18n.md) | 国际化约定 |
 

@@ -314,6 +314,7 @@ async fn api_config_get(State(state): State<WebState>) -> Response {
             "key_file": config.http.key_file,
             "turn_sni": config.http.turn_sni,
             "acme_email": config.http.acme_email,
+            "acme_extra_domains": config.http.acme_extra_domains,
             "acme_ca": config.http.acme_ca,
             "dns_provider": config.http.dns_provider,
             "dnspod_secret_id": config.http.dnspod_secret_id,
@@ -342,6 +343,9 @@ async fn api_config_get(State(state): State<WebState>) -> Response {
         "publish": {
             "enabled": config.publish.enabled,
             "show_advanced_protocols": config.publish.show_advanced_protocols,
+        },
+        "traffic": {
+            "enabled": config.traffic_enabled(),
         },
         "rdp": {
             // OpenWrt 不提供远程桌面。
@@ -417,6 +421,16 @@ fn config_patch_to_writes(patch: &serde_json::Value) -> Vec<(String, String, Str
             }
         }
     }
+    if let Some(traffic) = patch.get("traffic") {
+        if let Some(enabled) = traffic.get("enabled").and_then(|value| value.as_bool()) {
+            push_str(
+                &mut writes,
+                "Traffic",
+                "enabled",
+                if enabled { "1" } else { "0" },
+            );
+        }
+    }
     if let Some(http) = patch.get("http") {
         if let Some(enabled) = http.get("enabled").and_then(|value| value.as_bool()) {
             push_str(
@@ -435,6 +449,7 @@ fn config_patch_to_writes(patch: &serde_json::Value) -> Vec<(String, String, Str
             "key_file",
             "turn_sni",
             "acme_email",
+            "acme_extra_domains",
             "acme_ca",
             "dns_provider",
             "dnspod_secret_id",
@@ -1168,5 +1183,27 @@ mod config_patch_tests {
             "unknown_top_level": 1,
         }));
         assert!(writes.is_empty());
+    }
+
+    #[test]
+    fn traffic_switch_maps_to_traffic_section() {
+        let writes = config_patch_to_writes(&serde_json::json!({
+            "traffic": { "enabled": false }
+        }));
+        let map = writes_map(&writes);
+        assert_eq!(
+            map.get(&("Traffic".into(), "enabled".into()))
+                .map(String::as_str),
+            Some("0")
+        );
+        let writes = config_patch_to_writes(&serde_json::json!({
+            "traffic": { "enabled": true }
+        }));
+        let map = writes_map(&writes);
+        assert_eq!(
+            map.get(&("Traffic".into(), "enabled".into()))
+                .map(String::as_str),
+            Some("1")
+        );
     }
 }

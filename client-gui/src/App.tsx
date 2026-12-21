@@ -26,6 +26,7 @@ import Publish from "./components/Publish";
 import RemoteDesktopDashboard from "./components/RemoteDesktopDashboard";
 import RouterPage from "./components/Router";
 import Settings from "./components/Settings";
+import TrafficControl from "./components/TrafficControl";
 import { Icon } from "./components/icons";
 import { visibleNav, type Tab } from "./nav";
 import { PageHeader, ToastStack, formatBytes, useToasts } from "./components/ui";
@@ -162,7 +163,14 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
   }, []);
   const navItems = useMemo(
     () => visibleNav(caps, config),
-    [caps, config?.wireguard.enabled, config?.rdp.enabled, config?.publish.enabled],
+    [
+      caps,
+      config?.wireguard.enabled,
+      config?.rdp.enabled,
+      config?.publish.enabled,
+      config?.traffic?.enabled,
+      config?.mode,
+    ],
   );
   // 配置里的功能开关变化后，当前 tab 可能被隐藏：自动切到第一个可见入口。
   useEffect(() => {
@@ -732,7 +740,7 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
         </div>
       ) : null}
       <p className="mt-3 text-center text-[10px] text-ink-300">
-        {brandName} v0.1.3
+        {brandName} v0.1.4
       </p>
     </aside>
   );
@@ -848,6 +856,9 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
                 onMessage={message}
               />
             ) : null}
+            {tab === "traffic" && (config?.traffic?.enabled ?? config?.mode === "server") ? (
+              <TrafficControl onMessage={message} />
+            ) : null}
             {tab === "blacklist" ? <Blacklist onMessage={message} /> : null}
             {tab === "account" ? (
               <Account
@@ -870,13 +881,14 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
                     current ? { ...current, relay_servers: value } : current,
                   )
                 }
-                onFeatureSwitchesChange={(wireguardEnabled, publishEnabled) =>
+                onFeatureSwitchesChange={(wireguardEnabled, publishEnabled, trafficEnabled) =>
                   setConfig((current) =>
                     current
                       ? {
                           ...current,
                           wireguard: { ...current.wireguard, enabled: wireguardEnabled },
                           publish: { ...current.publish, enabled: publishEnabled },
+                          traffic: { ...current.traffic, enabled: trafficEnabled },
                         }
                       : current,
                   )

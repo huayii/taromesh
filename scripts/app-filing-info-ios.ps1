@@ -21,7 +21,7 @@
 
   每次 App 更新（尤其重新签名/重新分发）后重新运行：
     pwsh -File scripts/app-filing-info-ios.ps1 -Ipa artifacts/ios/release/TaroMeshIOS-filing-ws.taromesh.com.ipa
-    pwsh -File scripts/app-filing-info-ios.ps1 -Ipa <ipa> -SignalUrl wss://signal.example.com/ws -OutputFile artifacts/filing/app-filing-info-ios.md
+    pwsh -File scripts/app-filing-info-ios.ps1 -Ipa <ipa> -SignalUrl wss://ws.taromesh.com/ws -OutputFile artifacts/filing/app-filing-info-ios.md
     pwsh -File scripts/app-filing-info-ios.ps1 -Ipa <ipa> -Format json
 
 .PARAMETER Ipa

@@ -13,6 +13,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 # 是零成本 re-export，在 32 位用 fallback 提供 AtomicU64。
 portable-atomic = "1"
 common = { path = "../common", features = ["request-lang"] }
+traffic-policy = { path = "../traffic-policy" }
 shared_control = { path = "../shared_control" }
 # IPC（GUI 控制面）：协议 + 传输层（命名管道 / UDS / TCP 回环）
 ipc = { path = "../ipc" }

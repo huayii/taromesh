@@ -824,6 +824,23 @@ pub fn generate_service_id_candidate() -> String {
     id.to_string()
 }
 
+/// 判断 `domain` 是否就是 `server_domain`，或落在其下（子域名）。
+///
+/// 用于 Server 模式发布校验：客户端不能把自定义域名绑到服务器自有域名空间
+/// （例如服务器域名 `signal-gm.example.com` 下的 `xxxx.signal-gm.example.com`），避免与
+/// 服务器自身的泛域名入口/管理域名混淆。大小写与首尾点不敏感。
+pub fn domain_is_same_or_subdomain(domain: &str, server_domain: &str) -> bool {
+    let domain = domain.trim().trim_matches('.').to_ascii_lowercase();
+    let server_domain = server_domain.trim().trim_matches('.').to_ascii_lowercase();
+    if domain.is_empty() || server_domain.is_empty() {
+        return false;
+    }
+    domain == server_domain
+        || domain
+            .strip_suffix(&server_domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 /// 归一化用户在发布服务里绑定的自定义域名：转小写、去首尾点，拒绝协议/
 /// 端口/路径/通配符/IP 字面量。返回 `None` 表示不是可用的域名。
 ///
@@ -1359,6 +1376,41 @@ mod custom_domain_tests {
             normalize_custom_domain("a-b.example.co").as_deref(),
             Some("a-b.example.co")
         );
+    }
+
+    #[test]
+    fn detects_domains_equal_to_or_under_server_domain() {
+        use super::domain_is_same_or_subdomain;
+
+        // 服务器域名本身与任意层级的子域名都算冲突。
+        assert!(domain_is_same_or_subdomain(
+            "signal-gm.example.com",
+            "signal-gm.example.com"
+        ));
+        assert!(domain_is_same_or_subdomain(
+            "xxxx.signal-gm.example.com",
+            "signal-gm.example.com"
+        ));
+        assert!(domain_is_same_or_subdomain(
+            "a.b.GM.Nindeli.COM.",
+            "signal-gm.example.com"
+        ));
+        // 只是字符后缀相同但不是子域名：不能误伤。
+        assert!(!domain_is_same_or_subdomain(
+            "notsignal-gm.example.com",
+            "signal-gm.example.com"
+        ));
+        assert!(!domain_is_same_or_subdomain(
+            "signal-gm.example.com.evil.com",
+            "signal-gm.example.com"
+        ));
+        assert!(!domain_is_same_or_subdomain(
+            "www.customer.example",
+            "signal-gm.example.com"
+        ));
+        // 服务器未配置域名时不做限制。
+        assert!(!domain_is_same_or_subdomain("www.example.com", ""));
+        assert!(!domain_is_same_or_subdomain("", "signal-gm.example.com"));
     }
 
     #[test]

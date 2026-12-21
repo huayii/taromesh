@@ -108,6 +108,7 @@ fn app_config() -> Result<String, String> {
             "key_file": config.http.key_file,
             "turn_sni": config.http.turn_sni,
             "acme_email": config.http.acme_email,
+            "acme_extra_domains": config.http.acme_extra_domains,
             "acme_ca": config.http.acme_ca,
             "dns_provider": config.http.dns_provider,
             "dnspod_secret_id": config.http.dnspod_secret_id,
@@ -136,6 +137,9 @@ fn app_config() -> Result<String, String> {
         "publish": {
             "enabled": config.publish.enabled,
             "show_advanced_protocols": config.publish.show_advanced_protocols,
+        },
+        "traffic": {
+            "enabled": config.traffic_enabled(),
         },
         "rdp": {
             "enabled": config.rdp.enabled,
@@ -280,6 +284,11 @@ fn save_http_turn_config(
             "acme_email".into(),
             text(&http, "acme_email"),
         ),
+        (
+            "Http".into(),
+            "acme_extra_domains".into(),
+            text(&http, "acme_extra_domains"),
+        ),
         ("Http".into(), "acme_ca".into(), text(&http, "acme_ca")),
         (
             "Http".into(),
@@ -402,11 +411,12 @@ fn save_feature_switches(
     wireguard_enabled: bool,
     rdp_enabled: bool,
     publish_enabled: bool,
+    traffic_enabled: Option<bool>,
 ) -> Result<String, String> {
     appconfig::validate_core_features(wireguard_enabled, rdp_enabled, publish_enabled)
         .map_err(|error| format!("{error:#}"))?;
     let path = config_path().ok_or_else(|| "找不到配置文件（config.ini）".to_owned())?;
-    let values = [
+    let mut values: Vec<(&str, &str, &str)> = vec![
         (
             "Wireguard",
             "enabled",
@@ -419,6 +429,9 @@ fn save_feature_switches(
             if publish_enabled { "1" } else { "0" },
         ),
     ];
+    if let Some(enabled) = traffic_enabled {
+        values.push(("Traffic", "enabled", if enabled { "1" } else { "0" }));
+    }
     appconfig::update_file_values(&path, &values).map_err(|error| format!("{error:#}"))?;
     Ok(path.to_string_lossy().into_owned())
 }

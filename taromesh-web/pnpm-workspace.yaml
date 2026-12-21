@@ -1,0 +1,4 @@
+# pnpm 11+ 构建设置：EdgeOne OpenNext.js 需要扁平、非符号链接的 node_modules。
+nodeLinker: hoisted
+publicHoistPattern:
+  - "*"

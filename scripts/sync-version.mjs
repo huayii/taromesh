@@ -48,6 +48,10 @@ function parseCanonical() {
 
 const { version: V, versionCode: C } = parseCanonical();
 
+// 文档与官网里的当前版本号（不误伤 198.18.10.0 之类的 IP/四段版本）。
+const patchCurrentVersion = (t) =>
+  t.replace(/(?<![\d.])\d+\.\d+\.\d+(?!\d|\.\d)/g, V);
+
 /**
  * 每个目标：相对仓库根的文件 + patch(text) 函数（纯字符串替换）。
  * patch 返回新文本；若与原文相同则视为无漂移。
@@ -70,6 +74,15 @@ const targets = [
     patch: (t) => t.replace(/"version"\s*:\s*"[^"]+"/, `"version": "${V}"`),
   },
   {
+    file: "taromesh-web/src/lib/site-config.ts",
+    patch: (t) =>
+      t.replace(/export const RELEASE_VERSION = "[^"]+";/, `export const RELEASE_VERSION = "${V}";`),
+  },
+  { file: "taromesh-web/src/lib/i18n.ts", patch: patchCurrentVersion },
+  { file: "taromesh-web/src/lib/docs/content.en.ts", patch: patchCurrentVersion },
+  { file: "taromesh-web/src/lib/docs/content.zh.ts", patch: patchCurrentVersion },
+  { file: "taromesh-web/README.md", patch: patchCurrentVersion },
+  {
     file: "client-gui/src/components/About.tsx",
     patch: (t) =>
       t.replace(/export const APP_VERSION = "[^"]+";/, `export const APP_VERSION = "${V}";`),
@@ -84,10 +97,6 @@ const targets = [
       t
         .replace(/versionCode\s*=\s*\d+/, `versionCode = ${C}`)
         .replace(/versionName\s*=\s*"[^"]+"/, `versionName = "${V}"`),
-  },
-  {
-    file: "android/app/src/main/java/com/taromesh/client/ui/SettingsScreen.kt",
-    patch: (t) => t.replace(/InfoRow\("版本",\s*"[^"]+"\)/, `InfoRow("版本", "${V}")`),
   },
   {
     file: "ios/xcode-ios/project.yml",

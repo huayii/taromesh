@@ -263,7 +263,7 @@ if (process.argv.includes("--dist")) {
   writeFileSync(join(dist, "使用说明.txt"), readme, "utf8");
   // 只分发公开 CA，绝不包含 dev-ca.key。守护进程 cwd 是 service/，
   // 因此 CA 放 service/certs，config.ini 用相对路径 certs/dev-ca.crt。
-  // 默认信令是社区 WSS 服务（wss://signal.example.com:8081/ws），所有绿色包
+  // 默认信令是官方 WSS 服务（wss://ws.taromesh.com/ws），所有绿色包
   // 都必须带这份公开 CA，否则开箱即用会因 TLS 校验失败连不上。
   {
     const caSource = join(repoRoot, "certs", "dev-ca.crt");

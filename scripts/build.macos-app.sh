@@ -30,7 +30,7 @@
 #   TAROMESH_APP_PROFILE_FILE     Mac 上的宿主 App Developer ID profile
 #   TAROMESH_NOTARY_PROFILE       notarytool keychain profile（设置后自动公证）
 #   TAROMESH_ALLOW_ADHOC=1        没有 profile 时允许 ad-hoc
-#   TAROMESH_SIGNAL_URL           默认 wss://signal.example.com:8081/ws
+#   TAROMESH_SIGNAL_URL           默认 wss://ws.taromesh.com/ws
 #   TAROMESH_RDP_PASSWORD         可选，写进分发包的 config.ini
 set -euo pipefail
 
@@ -139,7 +139,7 @@ export TAROMESH_SKIP_GUI_BUILD=1
 # libclient.a 已在上面用普通 cargo 环境构建好；跳过 Xcode 里的 pre-build
 # （Xcode 环境会让 sqlite 等 C 依赖按不同指纹重编，慢好几分钟）。
 export TAROMESH_SKIP_LIBCLIENT_BUILD=1
-export TAROMESH_SIGNAL_URL='${TAROMESH_SIGNAL_URL:-wss://signal.example.com:8081/ws}'
+export TAROMESH_SIGNAL_URL='${TAROMESH_SIGNAL_URL:-wss://ws.taromesh.com/ws}'
 export TAROMESH_RDP_PASSWORD='${TAROMESH_RDP_PASSWORD:-}'
 export TAROMESH_KEYCHAIN_PASSWORD="\$KEYCHAIN_PASSWORD"
 
@@ -176,7 +176,7 @@ fi
 STEP="打包 / 签名 / 公证"
 rssh "export PATH=\"\$HOME/.cargo/bin:$NODE_BIN:/opt/homebrew/bin:\$PATH\"
   cd \"\$HOME/$REMOTE_DIR\"
-  export TAROMESH_SIGNAL_URL='${TAROMESH_SIGNAL_URL:-wss://signal.example.com:8081/ws}'
+  export TAROMESH_SIGNAL_URL='${TAROMESH_SIGNAL_URL:-wss://ws.taromesh.com/ws}'
   export TAROMESH_RDP_PASSWORD='${TAROMESH_RDP_PASSWORD:-}'
   export TAROMESH_NE_PROFILE_FILE='${TAROMESH_NE_PROFILE_FILE:-}'
   export TAROMESH_APP_PROFILE_FILE='${TAROMESH_APP_PROFILE_FILE:-}'

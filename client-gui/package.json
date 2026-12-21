@@ -1,12 +1,12 @@
 {
   "name": "client-gui",
   "private": true,
-  "version": "0.1.3",
+  "version": "0.1.4",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "node --test src/rdp/autoProfile.test.ts src/connection.test.ts src/nav.test.ts src/publishProto.test.ts src/subnet.test.ts src/update.test.ts",
+    "test": "node --test src/rdp/autoProfile.test.ts src/connection.test.ts src/nav.test.ts src/publishTargets.test.ts src/publishProto.test.ts src/subnet.test.ts src/update.test.ts src/trafficRules.test.ts",
     "preview": "vite preview",
     "tauri": "tauri",
     "package": "node scripts/package.mjs --dist",

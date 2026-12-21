@@ -26,7 +26,7 @@
 #   TAROMESH_DIST_DIR        输出目录（默认 ~/taromesh-dist）
 #   TAROMESH_SIGN_IDENTITY   必填：你的 Developer ID Application 签名身份
 #   TAROMESH_TEAM_ID         必填：你的 Apple Developer Team ID
-#   TAROMESH_SIGNAL_URL      默认 wss://signal.example.com:8081/ws
+#   TAROMESH_SIGNAL_URL      默认 wss://ws.taromesh.com/ws
 #   TAROMESH_CA_FILE         dev-ca.crt 路径（默认自动查找）
 #   TAROMESH_RDP_PASSWORD    留空 = 首次启动随机生成
 #   TAROMESH_NE_DERIVED      NE 的 derivedData（默认 ~/taromesh-ne-build）
@@ -49,7 +49,7 @@ fi
 DIST="${TAROMESH_DIST_DIR:-$HOME/taromesh-dist}"
 SIGN_IDENTITY="${TAROMESH_SIGN_IDENTITY:-}"
 TEAM_ID="${TAROMESH_TEAM_ID:-}"
-SIGNAL_URL="${TAROMESH_SIGNAL_URL:-wss://signal.example.com:8081/ws}"
+SIGNAL_URL="${TAROMESH_SIGNAL_URL:-wss://ws.taromesh.com/ws}"
 NE_DERIVED="${TAROMESH_NE_DERIVED:-$HOME/taromesh-ne-build}"
 RDP_PASSWORD="${TAROMESH_RDP_PASSWORD:-}"
 NE_PROFILE="${TAROMESH_NE_PROFILE_FILE:-}"

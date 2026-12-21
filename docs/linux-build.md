@@ -103,7 +103,7 @@ sudo chown "$USER" /var/lib/taromesh
 
 ```ini
 [Service]
-signal=wss://signal.example.com/ws
+signal=wss://ws.taromesh.com/ws
 mode=server
 user_token=<控制面用户 Token>
 database=taromesh.db

@@ -331,6 +331,7 @@ vendor/            locally patched third-party crates (str0m / sctp-proto / turn
 | [`docs/secure-deploy.md`](docs/secure-deploy.md) | HTTPS / WSS secure deployment |
 | [`docs/auto-update.md`](docs/auto-update.md) | Cross-platform auto-update |
 | [`docs/access-control.md`](docs/access-control.md) | Allow/deny lists and access control |
+| [`docs/traffic-control.md`](docs/traffic-control.md) | Node traffic control: config switch, rule form/JSON, quota and rate semantics (Chinese) |
 | [`docs/audit-logging.md`](docs/audit-logging.md) | Audit logging |
 | [`docs/i18n.md`](docs/i18n.md) | Internationalization conventions |
 

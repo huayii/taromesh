@@ -9,7 +9,7 @@ on:
       tag:
         description: "Existing release tag (e.g. v0.1.1)"
         required: true
-        default: "v0.1.2"
+        default: "v0.1.4"
       upload_asc:
         description: "iOS 构建后上传 App Store Connect（TestFlight）"
         type: boolean
@@ -302,7 +302,7 @@ jobs:
           export TAROMESH_TEAM_ID="${{ secrets.APPLE_TEAM_ID }}"
           export TAROMESH_NE_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshNE.provisionprofile"
           export TAROMESH_APP_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"
-          export TAROMESH_SIGNAL_URL="${{ secrets.MACOS_SIGNAL_URL || 'wss://signal.example.com:8081/ws' }}"
+          export TAROMESH_SIGNAL_URL="${{ secrets.MACOS_SIGNAL_URL || 'wss://ws.taromesh.com/ws' }}"
           # package.macos.sh 默认按 ~/taromesh-macos 布局找产物；CI 里仓库就
           # 在当前目录，显式指向它，产物也输出到仓库可见的位置。
           export TAROMESH_SRC="$PWD"
@@ -471,7 +471,9 @@ jobs:
           rustup toolchain install 1.99.1 --profile minimal
           rustup default 1.99.1
           if [ "${{ matrix.nightly }}" = "true" ]; then
-            rustup toolchain install nightly --profile minimal --component rust-src
+            # Makefile.mips pins nightly-2026-06-01 for -Z build-std; the
+            # toolchain also needs rust-src, otherwise cargo cannot find std.
+            rustup toolchain install nightly-2026-06-01 --profile minimal --component rust-src
           else
             rustup target add "${{ matrix.rust_target }}"
           fi
@@ -560,7 +562,7 @@ jobs:
     timeout-minutes: 90
     env:
       # TestFlight 包内置信令地址：真实社区服务器（脱敏默认值仅在公开源码里）。
-      TAROMESH_SIGNAL_URL: ${{ secrets.IOS_SIGNAL_URL || 'wss://signal.example.com:8081/ws' }}
+      TAROMESH_SIGNAL_URL: ${{ secrets.IOS_SIGNAL_URL || 'wss://ws.taromesh.com/ws' }}
     steps:
       - uses: actions/checkout@v4
       - name: Select Xcode 26.6

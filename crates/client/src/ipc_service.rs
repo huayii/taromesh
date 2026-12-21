@@ -96,6 +96,8 @@ struct Inner {
     rdp_shared_dir: std::path::PathBuf,
     /// 带宽统计（速度反馈开关）。
     bandwidth: Arc<BandwidthSupervisor>,
+    /// 节点流量规则（只约束本节点转发的发布服务）。
+    traffic: Arc<client::traffic::TrafficManager>,
     /// 组网运行时（WireGuard 状态）。
     wireguard: Arc<WireGuardRuntime>,
     /// 当前绑定的账号。
@@ -136,6 +138,7 @@ impl DaemonIpc {
         database: Database,
         rdp_shared_dir: std::path::PathBuf,
         bandwidth: Arc<BandwidthSupervisor>,
+        traffic: Arc<client::traffic::TrafficManager>,
         wireguard: Arc<WireGuardRuntime>,
         bound_account: Arc<std::sync::Mutex<Option<String>>>,
         policy_manager: Arc<client::policy::PolicyManager>,
@@ -159,6 +162,7 @@ impl DaemonIpc {
                 database,
                 rdp_shared_dir,
                 bandwidth,
+                traffic,
                 wireguard,
                 bound_account,
                 policy_manager,
@@ -328,6 +332,26 @@ async fn handle_command(inner: &Arc<Inner>, command: IpcCommand) -> IpcResult {
                     "down": down,
                 }))
                 .collect::<Vec<_>>(),
+        })),
+        IpcCommand::ListTrafficRules => Ok(serde_json::json!({
+            "rules": inner.traffic.rules(),
+            "revision": inner.traffic.revision(),
+            "enabled": inner.traffic.is_enabled(),
+        })),
+        IpcCommand::ReplaceTrafficRules {
+            rules,
+            expected_revision,
+        } => {
+            let rules = traffic_policy::RuleSet::new(rules).map_err(|error| error.to_string())?;
+            let revision = inner.traffic.replace_rules(rules, expected_revision)?;
+            Ok(serde_json::json!({ "rules": inner.traffic.rules(), "revision": revision }))
+        }
+        IpcCommand::TrafficUsage => Ok(serde_json::json!({
+            "usage": inner.traffic.usage(),
+            "peers": inner.traffic.peer_traffic(),
+        })),
+        IpcCommand::ListTrafficVipPeers => Ok(serde_json::json!({
+            "peers": inner.traffic.vip_peers(),
         })),
         IpcCommand::UpdateWireGuardPassword { password } => {
             update_wireguard_password(inner, &password).await

@@ -967,7 +967,7 @@ user_token=<token written automatically after sign-in>`
         blocks: [
           {
             type: "p",
-            text: "The current website targets version **0.1.3**. Client packages are published on GitHub Releases; the buttons below point directly at assets of the latest release. If an asset is not available for a given version, pick it on the [release page](releases-link)."
+            text: "The current website targets version **0.1.4**. Client packages are published on GitHub Releases; the buttons below point directly at assets of the latest release. If an asset is not available for a given version, pick it on the [release page](releases-link)."
           },
           {
             type: "note",
@@ -1007,25 +1007,25 @@ user_token=<token written automatically after sign-in>`
             items: [
               {
                 title: "Installer · x64",
-                desc: "TaroMesh-Setup-0.1.3-x64.exe",
+                desc: "TaroMesh-Setup-0.1.4-x64.exe",
                 href: dl("TaroMesh-Setup-" + v + "-x64.exe"),
                 icon: "download"
               },
               {
                 title: "Installer · arm64",
-                desc: "TaroMesh-Setup-0.1.3-arm64.exe",
+                desc: "TaroMesh-Setup-0.1.4-arm64.exe",
                 href: dl("TaroMesh-Setup-" + v + "-arm64.exe"),
                 icon: "download"
               },
               {
                 title: "Portable · x64",
-                desc: "TaroMesh-0.1.3-x64.zip",
+                desc: "TaroMesh-0.1.4-x64.zip",
                 href: dl("TaroMesh-" + v + "-x64.zip"),
                 icon: "files"
               },
               {
                 title: "Portable · arm64",
-                desc: "TaroMesh-0.1.3-arm64.zip",
+                desc: "TaroMesh-0.1.4-arm64.zip",
                 href: dl("TaroMesh-" + v + "-arm64.zip"),
                 icon: "files"
               }
@@ -1036,7 +1036,7 @@ user_token=<token written automatically after sign-in>`
             items: [
               {
                 title: "Run the installer",
-                text: "Double-click `TaroMesh-Setup-0.1.3-x64.exe` (or the arm64 build), choose a language and finish. The installer requests administrator rights (UAC)."
+                text: "Double-click `TaroMesh-Setup-0.1.4-x64.exe` (or the arm64 build), choose a language and finish. The installer requests administrator rights (UAC)."
               },
               {
                 title: "What the installer does",
@@ -1048,7 +1048,7 @@ user_token=<token written automatically after sign-in>`
               },
               {
                 title: "Using the portable build",
-                text: "Extract `TaroMesh-0.1.3-x64.zip` anywhere and run `client-gui.exe`; on first use click “Install and start backend service” on the Home page (UAC required). A portable directory is never treated as an installed instance, and installers leave it untouched."
+                text: "Extract `TaroMesh-0.1.4-x64.zip` anywhere and run `client-gui.exe`; on first use click “Install and start backend service” on the Home page (UAC required). A portable directory is never treated as an installed instance, and installers leave it untouched."
               },
               {
                 title: "Upgrade and uninstall",
@@ -1077,25 +1077,25 @@ user_token=<token written automatically after sign-in>`
             items: [
               {
                 title: "Install script · x86_64",
-                desc: "taromesh-desktop-0.1.3-linux-x86_64.run",
+                desc: "taromesh-desktop-0.1.4-linux-x86_64.run",
                 href: dl("taromesh-desktop-" + v + "-linux-x86_64.run"),
                 icon: "download"
               },
               {
                 title: "Archive · x86_64",
-                desc: "taromesh-desktop-0.1.3-linux-x86_64.zip",
+                desc: "taromesh-desktop-0.1.4-linux-x86_64.zip",
                 href: dl("taromesh-desktop-" + v + "-linux-x86_64.zip"),
                 icon: "files"
               },
               {
                 title: "Install script · aarch64",
-                desc: "taromesh-desktop-0.1.3-linux-aarch64.run",
+                desc: "taromesh-desktop-0.1.4-linux-aarch64.run",
                 href: dl("taromesh-desktop-" + v + "-linux-aarch64.run"),
                 icon: "download"
               },
               {
                 title: "Archive · aarch64",
-                desc: "taromesh-desktop-0.1.3-linux-aarch64.zip",
+                desc: "taromesh-desktop-0.1.4-linux-aarch64.zip",
                 href: dl("taromesh-desktop-" + v + "-linux-aarch64.zip"),
                 icon: "files"
               }
@@ -1106,11 +1106,11 @@ user_token=<token written automatically after sign-in>`
             items: [
               {
                 title: "Make the script executable",
-                text: "`chmod +x taromesh-desktop-0.1.3-linux-x86_64.run` (use the aarch64 file name on arm64)."
+                text: "`chmod +x taromesh-desktop-0.1.4-linux-x86_64.run` (use the aarch64 file name on arm64)."
               },
               {
                 title: "Run the installer as root",
-                text: "`sudo ./taromesh-desktop-0.1.3-linux-x86_64.run`; add `--lang=en` for English or `--user <desktop-user>` to choose the service user."
+                text: "`sudo ./taromesh-desktop-0.1.4-linux-x86_64.run`; add `--lang=en` for English or `--user <desktop-user>` to choose the service user."
               },
               {
                 title: "Environment check and dependencies",
@@ -1147,7 +1147,7 @@ user_token=<token written automatically after sign-in>`
             items: [
               {
                 title: "Pick an OpenWrt .ipk on the release page",
-                desc: "Choose taromesh-openwrt-<arch>-<variant>-0.1.3.ipk for your architecture",
+                desc: "Choose taromesh-openwrt-<arch>-<variant>-0.1.4.ipk for your architecture",
                 href: releases,
                 icon: "download",
                 external: true
@@ -1163,7 +1163,7 @@ user_token=<token written automatically after sign-in>`
               },
               {
                 title: "Install the matching package",
-                text: "`opkg install /tmp/<downloaded .ipk>`, for example `opkg install /tmp/taromesh-openwrt-aarch64-plain-0.1.3.ipk`. Dependencies `kmod-tun`, `libpthread` and `ip-full` are resolved by opkg; if it reports a kernel module mismatch, install the `kmod-tun` matching your firmware first."
+                text: "`opkg install /tmp/<downloaded .ipk>`, for example `opkg install /tmp/taromesh-openwrt-aarch64-plain-0.1.4.ipk`. Dependencies `kmod-tun`, `libpthread` and `ip-full` are resolved by opkg; if it reports a kernel module mismatch, install the `kmod-tun` matching your firmware first."
               },
               {
                 title: "Edit the configuration",
@@ -1200,13 +1200,13 @@ user_token=<token written automatically after sign-in>`
             items: [
               {
                 title: "Android package (release)",
-                desc: "taromesh-android-release-universal-0.1.3.apk",
+                desc: "taromesh-android-release-universal-0.1.4.apk",
                 href: dl("taromesh-android-release-universal-" + v + "-.apk"),
                 icon: "download"
               },
               {
                 title: "Debug build (fallback)",
-                desc: "Only if the release page has no release APK: taromesh-android-debug-universal-0.1.3.apk",
+                desc: "Only if the release page has no release APK: taromesh-android-debug-universal-0.1.4.apk",
                 href: dl("taromesh-android-debug-universal-" + v + "-.apk"),
                 icon: "devices"
               }
@@ -1217,7 +1217,7 @@ user_token=<token written automatically after sign-in>`
             items: [
               {
                 title: "Download the APK",
-                text: "Open the release page in your phone browser and download `taromesh-android-release-universal-0.1.3.apk` (or tap the Android button on the [download page](/download))."
+                text: "Open the release page in your phone browser and download `taromesh-android-release-universal-0.1.4.apk` (or tap the Android button on the [download page](/download))."
               },
               {
                 title: "Allow unknown apps",
@@ -1241,7 +1241,7 @@ user_token=<token written automatically after sign-in>`
             type: "note",
             tone: "tip",
             title: "Usage tips",
-            text: "Keep the foreground notification alive; some vendors also require allowing TaroMesh in battery optimisation. If a version only publishes a debug build, pick `taromesh-android-debug-universal-0.1.3.apk` on the same release page — debug builds are not meant for daily use."
+            text: "Keep the foreground notification alive; some vendors also require allowing TaroMesh in battery optimisation. If a version only publishes a debug build, pick `taromesh-android-debug-universal-0.1.4.apk` on the same release page — debug builds are not meant for daily use."
           }
         ]
       },
@@ -1408,25 +1408,25 @@ user_token=<token written automatically after sign-in>`
             items: [
               {
                 title: "x86_64 (amd64) · install script",
-                desc: "taromesh-server-0.1.3-linux-x86_64.run",
+                desc: "taromesh-server-0.1.4-linux-x86_64.run",
                 href: dl("taromesh-server-" + v + "-linux-x86_64.run"),
                 icon: "download"
               },
               {
                 title: "x86_64 (amd64) · portable archive",
-                desc: "taromesh-server-0.1.3-linux-x86_64.zip",
+                desc: "taromesh-server-0.1.4-linux-x86_64.zip",
                 href: dl("taromesh-server-" + v + "-linux-x86_64.zip"),
                 icon: "files"
               },
               {
                 title: "aarch64 (arm64) · install script",
-                desc: "taromesh-server-0.1.3-linux-aarch64.run",
+                desc: "taromesh-server-0.1.4-linux-aarch64.run",
                 href: dl("taromesh-server-" + v + "-linux-aarch64.run"),
                 icon: "download"
               },
               {
                 title: "aarch64 (arm64) · portable archive",
-                desc: "taromesh-server-0.1.3-linux-aarch64.zip",
+                desc: "taromesh-server-0.1.4-linux-aarch64.zip",
                 href: dl("taromesh-server-" + v + "-linux-aarch64.zip"),
                 icon: "files"
               }
@@ -1453,7 +1453,7 @@ user_token=<token written automatically after sign-in>`
               },
               {
                 title: "Run the installer",
-                text: "`sudo sh taromesh-server-0.1.3-linux-x86_64.run`; add `--lang=en` for English. With the zip, extract it and run `sudo sh install.sh`."
+                text: "`sudo sh taromesh-server-0.1.4-linux-x86_64.run`; add `--lang=en` for English. With the zip, extract it and run `sudo sh install.sh`."
               },
               {
                 title: "What the installer does",
@@ -1807,25 +1807,25 @@ sudo chown taromesh:taromesh /etc/taromesh /var/lib/taromesh
             items: [
               {
                 title: "x86_64 (amd64) · install script",
-                desc: "taromesh-web-server-0.1.3-linux-x86_64.run",
+                desc: "taromesh-web-server-0.1.4-linux-x86_64.run",
                 href: dl("taromesh-web-server-" + v + "-linux-x86_64.run"),
                 icon: "download"
               },
               {
                 title: "x86_64 (amd64) · portable archive",
-                desc: "taromesh-web-server-0.1.3-linux-x86_64.zip",
+                desc: "taromesh-web-server-0.1.4-linux-x86_64.zip",
                 href: dl("taromesh-web-server-" + v + "-linux-x86_64.zip"),
                 icon: "files"
               },
               {
                 title: "aarch64 (arm64) · install script",
-                desc: "taromesh-web-server-0.1.3-linux-aarch64.run",
+                desc: "taromesh-web-server-0.1.4-linux-aarch64.run",
                 href: dl("taromesh-web-server-" + v + "-linux-aarch64.run"),
                 icon: "download"
               },
               {
                 title: "aarch64 (arm64) · portable archive",
-                desc: "taromesh-web-server-0.1.3-linux-aarch64.zip",
+                desc: "taromesh-web-server-0.1.4-linux-aarch64.zip",
                 href: dl("taromesh-web-server-" + v + "-linux-aarch64.zip"),
                 icon: "files"
               }
@@ -1848,7 +1848,7 @@ sudo chown taromesh:taromesh /etc/taromesh /var/lib/taromesh
             items: [
               {
                 title: "Run the installer",
-                text: "`sudo sh taromesh-web-server-0.1.3-linux-x86_64.run` (add `--lang=en` / `--lang=zh`). With the zip, extract it and run `sudo sh install.sh`. `--no-service` installs files without registering systemd."
+                text: "`sudo sh taromesh-web-server-0.1.4-linux-x86_64.run` (add `--lang=en` / `--lang=zh`). With the zip, extract it and run `sudo sh install.sh`. `--no-service` installs files without registering systemd."
               },
               {
                 title: "Know the layout",

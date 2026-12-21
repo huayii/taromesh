@@ -95,6 +95,8 @@ jobs:
             libxkbcommon-dev libxtst-dev
       - name: Unit tests (headless X for RDP capture)
         run: xvfb-run -a cargo test --workspace
+      - name: Release metadata tests
+        run: python3 -m unittest discover -s scripts/ci -p 'test_*.py' -v
 
   frontend:
     runs-on: ubuntu-22.04

@@ -8,12 +8,12 @@
 # scripts/build.ios.sh 都会先调用本脚本。
 #
 # 环境变量：
-#   TAROMESH_SIGNAL_URL   默认 wss://signal.example.com:8081/ws
+#   TAROMESH_SIGNAL_URL   默认 wss://ws.taromesh.com/ws
 #   TAROMESH_CA_FILE      默认为 <repo>/certs/dev-ca.crt
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-SIGNAL_URL="${TAROMESH_SIGNAL_URL:-wss://signal.example.com:8081/ws}"
+SIGNAL_URL="${TAROMESH_SIGNAL_URL:-wss://ws.taromesh.com/ws}"
 CA_FILE="${TAROMESH_CA_FILE:-$SRC/certs/dev-ca.crt}"
 OUT="$SRC/ios/TaroMeshIOS/Resources"
 

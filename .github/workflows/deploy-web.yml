@@ -1,4 +1,4 @@
-name: Deploy Web (Vercel)
+name: Deploy Web (Vercel + EdgeOne Pages)
 
 on:
   push:
@@ -40,3 +40,23 @@ jobs:
         run: vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
       - name: Deploy to Vercel production
         run: vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }}
+
+  deploy-edgeone:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: taromesh-web/pnpm-lock.yaml
+      - name: Install EdgeOne CLI
+        run: npm install --global edgeone@1.7.10
+      - name: Deploy to EdgeOne Pages (China mainland)
+        working-directory: taromesh-web
+        env:
+          EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
+        run: edgeone pages deploy -n taromesh-web -a chinese-mainland -t "$EDGEONE_API_TOKEN" --skip-ai-gateway-sync

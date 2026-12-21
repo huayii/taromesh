@@ -174,7 +174,7 @@ CURRENT_ARCH="$ARCH"
 rssh "export PATH=\"\$HOME/.cargo/bin:$NODE_BIN:/opt/homebrew/bin:\$PATH\"
   set -e
   cd \"\$HOME/$REMOTE_DIR\"
-  export TAROMESH_SIGNAL_URL='${TAROMESH_SIGNAL_URL:-wss://198.18.18.5:8081/ws}'
+  export TAROMESH_SIGNAL_URL='${TAROMESH_SIGNAL_URL:-wss://ws.taromesh.com/ws}'
   bash scripts/prepare-ios-resources.sh
   (cd ios/xcode-ios && xcodegen generate)
   PLATFORM_NAME='$SDK' CURRENT_ARCH='$CURRENT_ARCH' CONFIGURATION='$PROFILE' bash scripts/build-ios-lib.sh

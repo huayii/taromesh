@@ -15,7 +15,7 @@ TaroMesh 的面向终端用户的宣传官网 + 账号自助后台（独立域�
   - `login-{zh,en}.png` / `register-{zh,en}.png`：本地 `next start` 后由 headless Chrome 截取的真实页面（1440×900）。
   - `mesh-android.png` / `remote-desktop-android.png`：复制自仓库 `artifacts/android/` 的 Android 模拟器实机截图。
   - `publish-{zh,en}.png` / `remote-desktop-session-{zh,en}.png`：按桌面客户端真实布局与品牌程序化绘制的界面示意图（HTML + headless Chrome 渲染），文档图注已注明。
-- 下载清单集中在 `src/lib/site-config.ts`：`RELEASE_VERSION`（当前 0.1.3）、`PLATFORMS`（客户端）与 `SERVER_PRODUCTS`（Linux 服务端，amd64/arm64）；链接跟随 GitHub 最新 Release 的制品名（`/releases/latest/download/<asset>`）。
+- 下载清单集中在 `src/lib/site-config.ts`：`RELEASE_VERSION`（当前 0.1.4）、`PLATFORMS`（客户端）与 `SERVER_PRODUCTS`（Linux 服务端，amd64/arm64）；链接跟随 GitHub 最新 Release 的制品名（`/releases/latest/download/<asset>`）。
 
 ## 目录
 
@@ -74,7 +74,14 @@ signal 新增匿名只读（本地短 TTL 缓存，命中不回源）：`GET /ap
 
 ## 部署
 
-- Vercel：导入仓库，Root Directory 设为 `taromesh-web`，配置上表环境变量即可。
+- **Vercel（海外访问）**：导入仓库，Root Directory 设为 `taromesh-web`，配置上表环境变量即可。
+- **腾讯云 EdgeOne Pages（中国大陆访问）**：由 `.github/workflows/deploy-web.yml` 的 `deploy-edgeone` 任务通过 EdgeOne CLI 发布；发布前需在 GitHub 仓库 Secrets 中添加 `EDGEONE_API_TOKEN`。也可在 `taromesh-web/` 目录手动执行：
+
+  ```bash
+  pnpm dlx edgeone pages deploy -n taromesh-web -a chinese-mainland -t "$EDGEONE_API_TOKEN"
+  ```
+
+  构建配置见 `edgeone.json`（Node 22、`pnpm build`、输出 `.next`）。EdgeOne 项目的环境变量需与 Vercel 保持一致（至少 `TAROMESH_API_BASE_URL`；支付相关变量另见上表），否则登录/支付等动态接口不可用。
 - 自托管：`next.config.mjs` 已开启 `output: "standalone"`，`node .next/standalone/server.js`。
 
 ## 已知限制 / 后续

@@ -123,6 +123,20 @@ pub enum IpcCommand {
     },
     /// 各服务最近一轮的实时速率（字节/秒）。
     BandwidthRates,
+    /// 节点流量规则（只约束经过本节点转发的发布服务）。
+    ListTrafficRules,
+    /// 整体替换节点流量规则；写入成功后才生效。
+    ReplaceTrafficRules {
+        rules: Vec<traffic_policy::Rule>,
+        /// 界面持有的规则版本（`ListTrafficRules` 返回）；为 `Some` 时若已被
+        /// 其他管理员修改则拒绝保存，避免静默覆盖。旧客户端/脚本省略即不校验。
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    /// 当前已绑定的每日额度用量（只含本节点转发且命中了规则的连接）。
+    TrafficUsage,
+    /// 控制面查询缓存中当前判定为 VIP 的 peer（只读，不能手工设置）。
+    ListTrafficVipPeers,
     /// 修改本端 `_wireguard` 服务的访问密码。
     UpdateWireGuardPassword {
         password: String,

@@ -1,0 +1,31 @@
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class ReleaseDefaultsTests(unittest.TestCase):
+    def test_export_does_not_rewrite_community_signal(self):
+        script = (ROOT / 'scripts/export-open-source.ps1').read_text(encoding='utf-8')
+        block = script.split('$publicReplace = [ordered]@{', 1)[1].split('\n}', 1)[0]
+        self.assertNotIn('ws.taromesh.com', block)
+        self.assertIn("$communitySignal = 'wss://ws.taromesh.com/ws'", script)
+
+    def test_appconfig_default_signal_is_community_server(self):
+        src = (ROOT / 'crates/appconfig/src/lib.rs').read_text(encoding='utf-8')
+        self.assertIn('signal: "wss://ws.taromesh.com/ws".to_owned()', src)
+
+    def test_android_version_uses_buildconfig(self):
+        kotlin = (ROOT / 'android/app/src/main/java/com/taromesh/client/ui/SettingsScreen.kt').read_text(encoding='utf-8')
+        self.assertIn('BuildConfig.VERSION_NAME', kotlin)
+        self.assertIsNone(re.search(r'InfoRow\(I18n\.t\("Version"\),\s*"[0-9]', kotlin))
+        self.assertIsNone(re.search(r'text\s*=\s*"v[0-9]+\.', kotlin))
+
+    def test_community_signal_is_kept_in_sanitized_text(self):
+        script = (ROOT / 'scripts/export-open-source.ps1').read_text(encoding='utf-8')
+        self.assertNotIn("'wss://ws.taromesh.com/ws'     =", script)
+
+
+if __name__ == '__main__':
+    unittest.main()

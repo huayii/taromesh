@@ -16,6 +16,7 @@ export type Tab =
   | "mesh"
   | "rdp"
   | "publish"
+  | "traffic"
   | "blacklist"
   | "account"
   | "audit"
@@ -49,6 +50,12 @@ export const NAV: NavItem[] = [
     label: "Tunneling",
     hint: "Publish intranet services securely to other peers",
     icon: "tunnel",
+  },
+  {
+    key: "traffic",
+    label: "Traffic Control",
+    hint: "Quotas and rate limits for services forwarded by this node",
+    icon: "audit",
   },
   {
     key: "blacklist",
@@ -101,6 +108,11 @@ export function visibleNav(
     }
     if (item.key === "publish") {
       return config?.publish.enabled !== false;
+    }
+    if (item.key === "traffic") {
+      // 生效值来自后端：显式 [Traffic] enabled 优先，否则 mode=server 默认开、
+      // mode=normal 默认关（界面入口一并隐藏）。
+      return config?.traffic?.enabled ?? config?.mode === "server";
     }
     if (item.key === "router") return !isTauri() && caps?.router === true;
     return true;

@@ -509,6 +509,21 @@ impl Database {
     }
 
     /// 写入一个 Peer 的管理属性（升级等管理操作）。
+    pub async fn get_peer_meta(&self, peer_id: &str) -> Result<Option<crate::PeerMeta>> {
+        let row = sqlx::query_as::<_, PeerMetaRow>(
+            "SELECT peer_id, role, user_type, policy, services FROM peers_meta WHERE peer_id=$1",
+        )
+        .bind(peer_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| crate::PeerMeta {
+            role: row.role,
+            user_type: row.user_type,
+            policy: row.policy,
+            services: serde_json::from_str::<Vec<u16>>(&row.services).unwrap_or_default(),
+        }))
+    }
+
     pub async fn set_peer_meta(&self, peer_id: &str, meta: &crate::PeerMeta) -> Result<()> {
         let services = serde_json::to_string(&meta.services)?;
         sqlx::query(

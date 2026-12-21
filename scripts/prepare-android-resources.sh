@@ -7,12 +7,12 @@
 # 首次启动时 App 还会把 CA 改成私有目录的绝对路径（见 AppFiles.bootstrap）。
 #
 # 环境变量：
-#   TAROMESH_SIGNAL_URL   默认 wss://signal.example.com:8081/ws
+#   TAROMESH_SIGNAL_URL   默认 wss://ws.taromesh.com/ws
 #   TAROMESH_CA_FILE      默认为 <repo>/certs/dev-ca.crt
 set -euo pipefail
 
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
-SIGNAL_URL="${TAROMESH_SIGNAL_URL:-wss://signal.example.com:8081/ws}"
+SIGNAL_URL="${TAROMESH_SIGNAL_URL:-wss://ws.taromesh.com/ws}"
 CA_FILE="${TAROMESH_CA_FILE:-$SRC/certs/dev-ca.crt}"
 OUT="$SRC/android/app/src/main/assets"
 

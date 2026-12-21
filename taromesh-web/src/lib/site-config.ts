@@ -7,6 +7,27 @@ export const SITE = {
   year: new Date().getFullYear(),
 };
 
+const PSB_RECORD = (process.env.NEXT_PUBLIC_PSB_RECORD ?? "").trim();
+
+/** 中国大陆 ICP / 公安联网备案信息（中文页面展示）。 */
+export const FILING = {
+  /** 网站备案号（taromesh.com）。 */
+  websiteIcp: "津ICP备2026020180号-1",
+  /** App 备案号（Android / iOS / 桌面客户端）。 */
+  appIcp: "津ICP备2026020180号-2A",
+  /** 工信部备案查询入口。 */
+  miitUrl: "https://beian.miit.gov.cn/",
+  /** 公安联网备案号（取得后在构建环境设置 NEXT_PUBLIC_PSB_RECORD）。 */
+  psbRecord: PSB_RECORD,
+  /** 全国互联网安全管理服务平台备案查询入口。 */
+  psbQueryUrl: "https://beian.mps.gov.cn/#/query/webSearch",
+};
+
+export function psbFilingUrl(record: string = PSB_RECORD): string {
+  const code = record.replace(/\D/g, "");
+  return code ? `${FILING.psbQueryUrl}?code=${code}` : FILING.psbQueryUrl;
+}
+
 export const NAV = [
   { href: "/docs", label: "文档" },
   { href: "/features", label: "功能" },
@@ -77,7 +98,7 @@ export const STEPS = [
 ];
 
 /** 当前官网展示的发布版本（与 GitHub Release 的制品文件名保持一致）。 */
-export const RELEASE_VERSION = "0.1.3";
+export const RELEASE_VERSION = "0.1.4";
 
 /** 某个 Release 制品的直链（跟随 latest release）。 */
 export function githubDownloadUrl(repo: string, asset: string): string {

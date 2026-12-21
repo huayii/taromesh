@@ -19,7 +19,10 @@ set -euo pipefail
 
 REPO="${1:?usage: prepare-src.sh <repo_root> <dest_src>}"
 DEST="${2:?usage: prepare-src.sh <repo_root> <dest_src>}"
-CRATES_URL="${TAROMESH_CRATES_URL:-https://static.crates.io/crates}"
+CRATES_URLS="${TAROMESH_CRATES_URL:-https://mirrors.ustc.edu.cn/crates.io/crates
+https://mirrors.tuna.tsinghua.edu.cn/crates.io/crates
+https://mirrors.aliyun.com/crates.io/crates
+https://static.crates.io/crates}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -30,8 +33,20 @@ append_portable_atomic() { # $1 = Cargo.toml
 
 fetch_crate() { # name version dest_dir
   local name="$1" ver="$2" dest="$3"
+  local base
   echo "  fetch $name $ver"
-  curl -fsSL -o "$WORK/$name-$ver.crate" "$CRATES_URL/$name/$name-$ver.crate"
+  rm -f "$WORK/$name-$ver.crate"
+  for base in $CRATES_URLS; do
+    if curl -fL --retry 3 --retry-delay 2 --retry-all-errors \
+      --connect-timeout 15 --max-time 300 \
+      -o "$WORK/$name-$ver.crate" "$base/$name/$name-$ver.crate"; then
+      break
+    fi
+  done
+  [ -s "$WORK/$name-$ver.crate" ] || {
+    echo "错误：无法下载 $name $ver（尝试：$CRATES_URLS）" >&2
+    exit 1
+  }
   tar xzf "$WORK/$name-$ver.crate" -C "$WORK"
   mv "$WORK/$name-$ver" "$dest"
   rm -f "$dest/Cargo.lock" "$dest/Cargo.toml.orig"

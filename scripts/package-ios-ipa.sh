@@ -2,7 +2,7 @@
 # TaroMesh iOS 一键打包（开发机 Windows/Linux 通过 SSH 驱动 Mac）。
 #
 # 产出两个同 Bundle ID（com.taromesh.client）、同分发证书的 .ipa：
-#   testflight : 信令 signal.example.com（可连，用于 TestFlight 内测）
+#   testflight : 信令 ws.taromesh.com（可连，用于 TestFlight 内测）
 #   filing     : 信令 ws.taromesh.com（备案专用，供工信部/腾讯云备案填报一致）
 # 两者仅包内 config.ini 的 signal= 不同，由 TAROMESH_SIGNAL_URL 在打包时注入。
 #
@@ -31,9 +31,9 @@ REMOTE_DIR=$(printenv TAROMESH_MACOS_DIR || true)
 TEAM_ID=$(printenv TAROMESH_TEAM_ID || true)
 [ -n "$TEAM_ID" ] || TEAM_ID="${TAROMESH_DEFAULT_TEAM_ID:-YOUR_TEAM_ID}"
 SIGNAL_TF=$(printenv TAROMESH_SIGNAL_URL_TESTFLIGHT || true)
-[ -n "$SIGNAL_TF" ] || SIGNAL_TF="wss://signal.example.com:8081/ws"
+[ -n "$SIGNAL_TF" ] || SIGNAL_TF="wss://ws.taromesh.com/ws"
 SIGNAL_FILING=$(printenv TAROMESH_SIGNAL_URL_FILING || true)
-[ -n "$SIGNAL_FILING" ] || SIGNAL_FILING="wss://signal.example.com/ws"
+[ -n "$SIGNAL_FILING" ] || SIGNAL_FILING="wss://ws.taromesh.com/ws"
 KEYCHAIN_PW=$(printenv TAROMESH_KEYCHAIN_PASSWORD || true)
 [ -n "$KEYCHAIN_PW" ] || KEYCHAIN_PW=""
 
@@ -140,7 +140,7 @@ build_variant() {
 
 section "[4/4] 逐版本 archive + export"
 if [ "$DO_TF" -eq 1 ]; then
-  build_variant testflight "$SIGNAL_TF" "TaroMeshIOS-testflight-signal.example.com.ipa"
+build_variant testflight "$SIGNAL_TF" "TaroMeshIOS-testflight-ws.taromesh.com.ipa"
 fi
 if [ "$DO_FILING" -eq 1 ]; then
   build_variant filing "$SIGNAL_FILING" "TaroMeshIOS-filing-ws.taromesh.com.ipa"

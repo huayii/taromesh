@@ -19,7 +19,7 @@
   每次 App 更新（尤其是重新签名）后重新运行：
     pwsh -File scripts/app-filing-info-android.ps1
     # 备案专用版与测试版信令域名不同，生成备案信息时用 -SignalUrl 指定实际域名：
-    pwsh -File scripts/app-filing-info-android.ps1 -SignalUrl 'wss://ws.taromesh.com:8081/ws' -OutputFile artifacts/filing/app-filing-info-android.md
+    pwsh -File scripts/app-filing-info-android.ps1 -SignalUrl 'wss://ws.taromesh.com/ws' -OutputFile artifacts/filing/app-filing-info-android.md
     pwsh -File scripts/app-filing-info-android.ps1 -Format json
 
 .PARAMETER Keystore
@@ -41,7 +41,7 @@ param(
     [string]$StorePassword = "",
     [string]$OutputFile = "",
     # 备案 App 实际使用的信令域名。测试版/备案版不同，默认取源码默认值；
-    # 生成备案信息时请显式传入备案版的地址（如 wss://ws.taromesh.com:8081/ws）。
+    # 生成备案信息时请显式传入备案版的地址（如 wss://ws.taromesh.com/ws）。
     [string]$SignalUrl = "",
     [ValidateSet("text", "json")]
     [string]$Format = "text"

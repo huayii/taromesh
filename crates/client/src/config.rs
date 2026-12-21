@@ -63,6 +63,9 @@ pub struct Effective {
     pub wireguard_local_ip: String,
     /// 内网穿透（发布服务）模块是否开启。
     pub publish_enabled: bool,
+    /// 节点流量控制是否开启：`[Traffic] enabled` 显式配置优先，否则按
+    /// `[Service] mode` 默认（server=开，normal=关）。环境变量可临时覆盖。
+    pub traffic_enabled: bool,
     /// 内置远程桌面（_rdp）是否开启。
     pub rdp_enabled: bool,
     /// 是否允许多个远程 Peer 同时控制本机桌面（`[Rdp] allow_multiple`）。
@@ -279,6 +282,7 @@ pub fn load(cli: &ClientConfig) -> Result<Effective> {
     let wireguard_enabled = env_bool("TAROMESH_WIREGUARD").unwrap_or(config.wireguard.enabled);
     let rdp_enabled = env_bool("TAROMESH_RDP").unwrap_or(config.rdp.enabled);
     let publish_enabled = env_bool("TAROMESH_PUBLISH").unwrap_or(config.publish.enabled);
+    let traffic_enabled = env_bool("TAROMESH_TRAFFIC").unwrap_or(config.traffic_enabled());
     appconfig::validate_core_features(wireguard_enabled, rdp_enabled, publish_enabled)?;
 
     Ok(Effective {
@@ -304,6 +308,7 @@ pub fn load(cli: &ClientConfig) -> Result<Effective> {
         wireguard_iface: config.wireguard.iface.clone(),
         wireguard_local_ip: config.wireguard.local_ip.clone(),
         publish_enabled,
+        traffic_enabled,
         rdp_enabled,
         rdp_allow_multiple: config.rdp.allow_multiple_controllers,
         rdp_password: config.rdp.password.clone(),
@@ -506,12 +511,12 @@ mod tests {
     #[test]
     fn blank_signal_falls_back_to_community_server_and_ca() {
         let defaults = appconfig::ServiceConfig::default();
-        assert_eq!(defaults.signal, "wss://signal.example.com:8081/ws");
+        assert_eq!(defaults.signal, "wss://ws.taromesh.com/ws");
         assert_eq!(defaults.signal_ca_file, "certs/dev-ca.crt");
         // 空 control_server_url + 空显式/环境值 → 使用默认信令。
         assert_eq!(
             resolve_signal_url(None, None, "", &defaults.signal),
-            "wss://signal.example.com:8081/ws"
+            "wss://ws.taromesh.com/ws"
         );
         assert_eq!(
             resolve_ca_file(None, None, &defaults.signal_ca_file),

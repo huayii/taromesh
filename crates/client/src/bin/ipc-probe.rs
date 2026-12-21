@@ -221,6 +221,22 @@ async fn main() {
             allowips: args.iter().skip(2).cloned().collect(),
         },
         "rates" => IpcCommand::BandwidthRates,
+        "traffic-rules" => IpcCommand::ListTrafficRules,
+        "replace-traffic-rules" => {
+            let raw = args.get(1).cloned().unwrap_or_else(|| "[]".to_owned());
+            match serde_json::from_str::<Vec<traffic_policy::Rule>>(&raw) {
+                Ok(rules) => IpcCommand::ReplaceTrafficRules {
+                    rules,
+                    expected_revision: None,
+                },
+                Err(error) => {
+                    eprintln!("规则 JSON 无效: {error}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        "traffic-usage" => IpcCommand::TrafficUsage,
+        "traffic-vip-peers" => IpcCommand::ListTrafficVipPeers,
         "set-password" => IpcCommand::UpdateWireGuardPassword {
             password: args.get(1).cloned().unwrap_or_default(),
         },

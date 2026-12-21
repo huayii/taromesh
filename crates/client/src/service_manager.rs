@@ -229,6 +229,28 @@ struct ManagerState {
 }
 
 /// 服务管理器；内部状态可克隆共享（`Clone` 为浅引用）。
+fn compose_served_domains(cname: &str, custom_domains: &str, bases: &[String]) -> Vec<String> {
+    let mut domains = Vec::new();
+    let cname = cname.trim().trim_matches('.').to_ascii_lowercase();
+    if !cname.is_empty() {
+        for base in bases {
+            let base = base.trim().trim_matches('.').to_ascii_lowercase();
+            if !base.is_empty() {
+                domains.push(format!("{cname}.{base}"));
+            }
+        }
+    }
+    domains.extend(
+        custom_domains
+            .split(',')
+            .map(|domain| domain.trim().trim_matches('.').to_ascii_lowercase())
+            .filter(|domain| !domain.is_empty()),
+    );
+    domains.sort();
+    domains.dedup();
+    domains
+}
+
 #[derive(Clone)]
 pub struct ServiceManager {
     database: Arc<Database>,
@@ -242,6 +264,9 @@ pub struct ServiceManager {
     custom_routes: Arc<std::sync::RwLock<HashMap<String, u16>>>,
     /// 泛域名根（例如 abc.com），用于展示和 PublishAck。
     http_domain: Arc<std::sync::RwLock<String>>,
+    /// 服务器节点自己的域名（[Server] domain）。客户端发布服务绑定的
+    /// 自定义域名不能落在它（或其子域名）下；服务器自己发布到本机除外。
+    server_domain: Arc<std::sync::RwLock<String>>,
     /// 泛域名入口实际监听的对外端口（PublishAck 用来补全访问地址）。
     public_http_port: Arc<std::sync::RwLock<Option<u16>>>,
     public_https_port: Arc<std::sync::RwLock<Option<u16>>>,
@@ -300,6 +325,7 @@ impl ServiceManager {
             http_routes: Arc::new(std::sync::RwLock::new(HashMap::new())),
             custom_routes: Arc::new(std::sync::RwLock::new(HashMap::new())),
             http_domain: Arc::new(std::sync::RwLock::new(String::new())),
+            server_domain: Arc::new(std::sync::RwLock::new(String::new())),
             public_http_port: Arc::new(std::sync::RwLock::new(None)),
             public_https_port: Arc::new(std::sync::RwLock::new(None)),
             http_publish_enabled: Arc::new(std::sync::RwLock::new(false)),
@@ -1026,6 +1052,54 @@ impl ServiceManager {
             .clone()
     }
 
+    /// 设置服务器节点自己的域名（[Server] domain）；由 clientd 启动时调用。
+    /// 归一化：去首尾空白与点、转小写。
+    pub fn set_server_domain(&self, domain: impl Into<String>) {
+        let normalized = domain.into().trim().trim_matches('.').to_ascii_lowercase();
+        *self
+            .server_domain
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = normalized;
+    }
+
+    /// 服务器节点自己的域名（未配置时为空串）。
+    pub fn server_domain(&self) -> String {
+        self.server_domain
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
+    /// 服务器保留域名空间冲突：返回落在服务器自有域名（[Server] domain）
+    /// 或泛域名根（[Http] base_domain）之下的自定义域名。
+    ///
+    /// 服务器自己发布服务并选择自己作为服务器时不受此限制：作为服务器
+    /// 拥有者可以自行对服务器域名的 DNS 做单独解析。
+    pub fn server_domain_conflicts(&self, peer_id: &str, domains: &[String]) -> Vec<String> {
+        if domains.is_empty() || self.is_self_target(peer_id) {
+            return Vec::new();
+        }
+        let mut reserved: Vec<String> = Vec::new();
+        for candidate in [self.server_domain(), self.http_domain()] {
+            let candidate = candidate.trim().trim_matches('.').to_ascii_lowercase();
+            if !candidate.is_empty() && !reserved.contains(&candidate) {
+                reserved.push(candidate);
+            }
+        }
+        if reserved.is_empty() {
+            return Vec::new();
+        }
+        domains
+            .iter()
+            .filter(|domain| {
+                reserved
+                    .iter()
+                    .any(|base| common::domain_is_same_or_subdomain(domain, base))
+            })
+            .cloned()
+            .collect()
+    }
+
     /// 由 clientd 启动流程设置：本节点是否监听 HTTP/HTTPS 泛域名入口。
     pub fn set_http_publish_enabled(&self, enabled: bool) {
         *self
@@ -1141,8 +1215,12 @@ impl ServiceManager {
             .list_served_publishes()
             .await
             .unwrap_or_default();
-        let mut conflicts = Vec::new();
+        // 0) 不能绑定服务器自有域名（或其子域名）；服务器自己发布除外。
+        let mut conflicts = self.server_domain_conflicts(peer_id, domains);
         for domain in domains {
+            if conflicts.contains(domain) {
+                continue;
+            }
             // 1) 与其它发布的自定义域名冲突。
             match self.database.custom_domain_owner(domain).await {
                 Ok(Some((owner_peer, owner_service)))
@@ -1227,6 +1305,51 @@ impl ServiceManager {
             .await
             .ok()
             .flatten()
+    }
+
+    /// 这条发布绑定的全部访问域名：内置 `<cname>.<服务器域名>`，以及
+    /// `ServedPublish.custom_domains` 里的自定义域名。找不到记录时为空，
+    /// 域名规则不会命中。
+    pub async fn served_publish_domains(
+        &self,
+        peer_id: &str,
+        service_id: Option<&str>,
+        remote_port: u16,
+    ) -> Vec<String> {
+        let record = match service_id {
+            Some(service_id) => self.served_publish(peer_id, service_id).await,
+            None => self
+                .served_publishes()
+                .await
+                .into_iter()
+                .find(|row| {
+                    row.peer_id == peer_id
+                        && row.remote_port == i64::from(remote_port)
+                        && row.proto != "udp"
+                }),
+        };
+        let Some(record) = record else {
+            return Vec::new();
+        };
+        compose_served_domains(
+            &record.cname,
+            &record.custom_domains,
+            &[self.server_domain(), self.http_domain()],
+        )
+    }
+
+    /// 发布方本端记录里的访问域名：Server 在 PublishAck 下发的
+    /// `<cname>.<domain>` 加上本端配置的自定义域名。用于发布方节点作为
+    /// target 侧匹配域名规则（那里没有 ServedPublish 表）。
+    pub async fn publish_domains(&self, service_id: &str) -> Vec<String> {
+        let Some(service) = self.publish_service(service_id).await else {
+            return Vec::new();
+        };
+        compose_served_domains(
+            &service.cname,
+            &service.custom_domains,
+            std::slice::from_ref(&service.domain),
+        )
     }
 
     /// Server 端修改 TCP/UDP 发布的入口端口（不改动发布方的本地服务）。
@@ -2286,6 +2409,24 @@ mod tests {
     use super::*;
     use crate::storage::Database;
 
+    #[test]
+    fn served_domains_combine_cname_and_custom_domains() {
+        let domains = compose_served_domains(
+            "Abc12",
+            " App.Example.com,www.example.com., ",
+            &["GM.Example.com.".to_owned(), String::new()],
+        );
+        assert_eq!(
+            domains,
+            [
+                "abc12.gm.example.com",
+                "app.example.com",
+                "www.example.com"
+            ]
+        );
+        assert!(compose_served_domains("", "", &["example.com".to_owned()]).is_empty());
+    }
+
     async fn manager() -> ServiceManager {
         ServiceManager::new(Database::init(":memory:").await.expect("内存库"))
             .await
@@ -2403,6 +2544,70 @@ mod tests {
                 .to_string()
                 .contains("PublishService 目标节点必须是 server 类型"),
             "错误信息应说明目标必须是 server 类型: {error}"
+        );
+    }
+
+    /// Server 模式下客户端不能把自定义域名绑到服务器自有域名（或其子域名）下；
+    /// 服务器自己发布并选择自己作为服务器时不受此限制。
+    #[tokio::test]
+    async fn server_domain_blocks_custom_domains_except_self_publish() {
+        let manager = manager().await;
+        manager.set_own_peer_id("server-peer");
+        manager.set_http_domain("signal-gm.example.com");
+        manager.set_server_domain("signal-gm.example.com");
+
+        let blocked = vec![
+            "xxxx.signal-gm.example.com".to_owned(),
+            "GM.Nindeli.com.".to_owned(),
+            "a.b.signal-gm.example.com".to_owned(),
+        ];
+        for domain in &blocked {
+            let conflicts = manager
+                .custom_domain_conflicts("client-peer", "svc", std::slice::from_ref(domain))
+                .await;
+            assert_eq!(
+                conflicts,
+                vec![domain.clone()],
+                "必须拒绝服务器域名下的 {domain}"
+            );
+            assert_eq!(
+                manager.server_domain_conflicts("client-peer", std::slice::from_ref(domain)),
+                vec![domain.clone()]
+            );
+        }
+
+        // 只是字符后缀相同、或其它域名：不受影响。
+        let allowed = vec![
+            "www.customer.example".to_owned(),
+            "notsignal-gm.example.com".to_owned(),
+            "signal-gm.example.com.evil.com".to_owned(),
+        ];
+        assert!(manager
+            .custom_domain_conflicts("client-peer", "svc", &allowed)
+            .await
+            .is_empty());
+
+        // 服务器自己发布到本机：即使绑定的就是服务器域名下的名字也放行。
+        assert!(manager
+            .custom_domain_conflicts("server-peer", "svc", &blocked)
+            .await
+            .is_empty());
+        assert!(manager
+            .server_domain_conflicts("server-peer", &blocked)
+            .is_empty());
+
+        // [Server] domain 与 [Http] base_domain 不同时，两者下面的名字都不能绑。
+        manager.set_server_domain("signal-gm.example.com");
+        manager.set_http_domain("pub.nindeli.com");
+        let cross = vec![
+            "x.signal-gm.example.com".to_owned(),
+            "x.pub.nindeli.com".to_owned(),
+        ];
+        assert_eq!(
+            manager
+                .custom_domain_conflicts("client-peer", "svc", &cross)
+                .await,
+            cross
         );
     }
 

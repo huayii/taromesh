@@ -13,7 +13,7 @@ struct SettingsView: View {
     @State private var updateNotes: String?
 
     private var appVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
     }
 
     var body: some View {
@@ -137,6 +137,16 @@ struct SettingsView: View {
                     Text(L10n.t("Version"))
                     Spacer()
                     Text(appVersion).foregroundStyle(.secondary)
+                }
+                if L10n.isZh {
+                    HStack {
+                        Text(L10n.t("ICP filing"))
+                        Spacer()
+                        Button("津ICP备2026020180号-2A") {
+                            _ = UpdateManager.openURL("https://beian.miit.gov.cn/")
+                        }
+                        .font(.footnote)
+                    }
                 }
                 HStack {
                     Button(L10n.t("Open website")) { _ = UpdateManager.openWebsite() }

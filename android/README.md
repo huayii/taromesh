@@ -78,7 +78,7 @@ bash scripts/build.android.sh --release --install-device 198.18.243.139:5555 --l
 | `-Launch` | 安装后启动应用 |
 | `-Verify` | 安装/启动后校验进程 + 回传 logcat（含崩溃检查） |
 | `-Uninstall` | 安装前先卸载（签名变更后覆盖安装失败时用） |
-| `-SignalUrl` | APK 内置信令地址，默认 `wss://signal.example.com:8081/ws` |
+| `-SignalUrl` | APK 内置信令地址，默认 `wss://ws.taromesh.com/ws` |
 | `-NoSign` | 不同步签名材料（仅调试签名问题时用） |
 
 ### Release 签名

@@ -182,13 +182,12 @@ if (Test-Path -LiteralPath $internalSanitize) {
     }
 }
 # 公开替换映射（对所有文本文件生效，在内部 sanitize 之后再跑）：
-# 信令默认地址是内部基础设施域名，公开树统一替换为文档示例地址。
-# community 默认值本身不是机密，但域名不应暴露内部服务器命名。
+# 内部基础设施域名统一替换为文档示例地址；taromesh.com 是公开的社区默认
+# 信令域名，必须原样保留，确保从 GitHub 构建出的客户端能直接连上社区服务器。
 $publicReplace = [ordered]@{
     'wss://signal.example.com:8081/ws' = 'wss://signal.example.com:8081/ws'
     'wss://signal.example.com'         = 'wss://signal.example.com'
     'wss://signal-bj.example.com:8081/ws' = 'wss://signal-bj.example.com:8081/ws'
-    'wss://signal.example.com/ws'     = 'wss://signal.example.com/ws'
     'signal.example.com'               = 'signal.example.com'
     'signal-bj.example.com'               = 'signal-bj.example.com'
     'signal-gm.example.com'               = 'signal-gm.example.com'
@@ -214,6 +213,28 @@ Get-ChildItem -LiteralPath $destPath -Recurse -File | ForEach-Object {
     $txt = $txt.Replace('198.18.0.', '198.18.0.')
     if ($txt -ne $orig) {
         [System.IO.File]::WriteAllText($_.FullName, $txt, [System.Text.UTF8Encoding]::new($false))
+    }
+}
+
+# 社区默认信令校验：公开树里的默认值必须是 wss://ws.taromesh.com/ws。
+$communitySignal = 'wss://ws.taromesh.com/ws'
+$signalChecks = @(
+    @{ Rel = 'crates/appconfig/src/lib.rs'; Needle = ('signal: "' + $communitySignal + '"') }
+    @{ Rel = 'scripts/prepare-android-resources.sh'; Needle = $communitySignal }
+    @{ Rel = 'scripts/prepare-ios-resources.sh'; Needle = $communitySignal }
+    @{ Rel = 'scripts/build.android.ps1'; Needle = $communitySignal }
+    @{ Rel = 'scripts/build.ios.sh'; Needle = $communitySignal }
+    @{ Rel = 'scripts/build.macos-app.sh'; Needle = $communitySignal }
+    @{ Rel = 'scripts/package-ios-ipa.sh'; Needle = $communitySignal }
+    @{ Rel = 'scripts/package.macos.sh'; Needle = $communitySignal }
+)
+foreach ($check in $signalChecks) {
+    $checkPath = Join-Path $destPath $check.Rel
+    if (-not (Test-Path -LiteralPath $checkPath)) {
+        throw "开源发布树缺少文件：$($check.Rel)"
+    }
+    if (-not ([System.IO.File]::ReadAllText($checkPath)).Contains($check.Needle)) {
+        throw "开源发布树中的默认信令不是 ${communitySignal}：$($check.Rel)"
     }
 }
 

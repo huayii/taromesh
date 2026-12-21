@@ -34,6 +34,7 @@ const DEFAULT_HTTP: HttpConfig = {
   key_file: "",
   turn_sni: "turn",
   acme_email: "",
+  acme_extra_domains: "",
   acme_ca: "",
   dns_provider: "dnspod",
   dnspod_secret_id: "",
@@ -91,7 +92,11 @@ const DEFAULT_TURN: TurnConfig = {
 export default function Settings(props: {
   config: AppConfig | null;
   onRelayServersChange: (value: string) => void;
-  onFeatureSwitchesChange: (wireguardEnabled: boolean, publishEnabled: boolean) => void;
+  onFeatureSwitchesChange: (
+    wireguardEnabled: boolean,
+    publishEnabled: boolean,
+    trafficEnabled: boolean,
+  ) => void;
   onRdpConfigChange: (value: RdpFileConfig) => void;
   onServerConfigChange: (value: ServerNodeConfig) => void;
   /** 控制面地址保存后同步到顶层（决定“独立部署”徽标与 VIP 隐藏）。 */
@@ -117,6 +122,8 @@ export default function Settings(props: {
   const [rdpDirty, setRdpDirty] = useState(false);
   const [wireguardEnabled, setWireguardEnabled] = useState(true);
   const [publishEnabled, setPublishEnabled] = useState(true);
+  const [trafficEnabled, setTrafficEnabled] = useState(false);
+  const [trafficDirty, setTrafficDirty] = useState(false);
   const [featureDirty, setFeatureDirty] = useState(false);
   /** 二级私有化控制面地址；空 = 官方 SaaS。 */
   const [controlServer, setControlServer] = useState("");
@@ -130,6 +137,9 @@ export default function Settings(props: {
     if (!featureDirty && props.config) {
       setWireguardEnabled(props.config.wireguard.enabled);
       setPublishEnabled(props.config.publish.enabled);
+      setTrafficEnabled(
+        props.config.traffic?.enabled ?? props.config.mode === "server",
+      );
     }
   }, [props.config, featureDirty]);
 
@@ -207,8 +217,12 @@ export default function Settings(props: {
         // 远程桌面开关仍由下方「远程桌面」卡片维护；这里只按已保存值参与
         rdpEnabled: props.config?.rdp.enabled ?? false,
         publishEnabled,
+        // 只有用户显式改过流量控制开关才写 [Traffic] enabled；否则保留
+        // “按 mode 取默认”的语义，之后切换 mode 仍能自动开/关。
+        trafficEnabled: trafficDirty ? trafficEnabled : null,
       });
-      props.onFeatureSwitchesChange(wireguardEnabled, publishEnabled);
+      props.onFeatureSwitchesChange(wireguardEnabled, publishEnabled, trafficEnabled);
+      setTrafficDirty(false);
       setFeatureDirty(false);
       props.onMessage(
         "ok",
@@ -462,6 +476,7 @@ export default function Settings(props: {
       key_file: httpConfig.key_file.trim(),
       turn_sni: httpConfig.turn_sni.trim() || "turn",
       acme_email: httpConfig.acme_email.trim(),
+      acme_extra_domains: httpConfig.acme_extra_domains.trim(),
       acme_ca: httpConfig.acme_ca.trim(),
       dns_provider: httpConfig.dns_provider.trim() || "dnspod",
       dnspod_secret_id: httpConfig.dnspod_secret_id.trim(),
@@ -734,6 +749,18 @@ export default function Settings(props: {
             />
             {t("Tunneling (publishing)")}
           </label>
+          <label className="flex items-center gap-2 text-sm text-ink-800">
+            <input
+              type="checkbox"
+              checked={trafficEnabled}
+              onChange={(event) => {
+                setTrafficEnabled(event.target.checked);
+                setTrafficDirty(true);
+                setFeatureDirty(true);
+              }}
+            />
+            {t("Traffic Control (quotas and rate limits)")}
+          </label>
           <p className="flex items-center gap-2 text-sm text-ink-500">
             {t("Remote Desktop:")}
             <span className={rdpConfig.enabled ? "text-ink-800" : "text-ink-400"}>
@@ -766,6 +793,10 @@ export default function Settings(props: {
             onClick={() => {
               setWireguardEnabled(props.config?.wireguard.enabled ?? true);
               setPublishEnabled(props.config?.publish.enabled ?? true);
+              setTrafficEnabled(
+                props.config?.traffic?.enabled ?? props.config?.mode === "server",
+              );
+              setTrafficDirty(false);
               setFeatureDirty(false);
             }}
           >

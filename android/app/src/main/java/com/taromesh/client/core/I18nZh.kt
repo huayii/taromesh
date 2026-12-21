@@ -254,6 +254,7 @@ object I18nZh {
         "View Peer ID, virtual IP, WireGuard status, and the daemon log tail; export the log file." to
             "查看 Peer ID / 虚拟 IP / WireGuard 状态 / 守护进程日志尾部，并可导出日志文件。",
         "Remote controller + mesh + intranet tunneling" to "远程控制端 + 组网 + 内网穿透",
+        "ICP filing" to "ICP 备案号",
         "Android {release} (API {sdk})" to "Android {release}（API {sdk}）",
         "Software update" to "软件更新",
         "Checking…" to "正在检查…",

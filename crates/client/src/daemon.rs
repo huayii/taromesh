@@ -751,6 +751,10 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
     // （不建 P2P 通道），只有 `clientd`（Server 模式）能承接。
     service_manager.set_own_peer_id(peer_id.clone());
     service_manager.set_server_node_enabled(force_server);
+    if force_server {
+        // 服务器自有域名：客户端发布的自定义域名不得落在其下。
+        service_manager.set_server_domain(effective.server_info.domain.clone());
+    }
     // 核心功能模块开关：内网穿透（发布服务）关闭时不加载/不发布/不接受，
     service_manager.set_publish_module_enabled(effective.publish_enabled);
     service_manager.set_wireguard_module_enabled(effective.wireguard_enabled);
@@ -1534,12 +1538,51 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
         domain: effective.server_info.domain.clone(),
         config_path: effective.config_path.clone(),
     });
+    let traffic = Arc::new(
+        client::traffic::TrafficManager::with_store_enabled(
+            std::path::Path::new(&db_path).with_file_name("traffic-rules.json"),
+            effective.traffic_enabled,
+        )
+        .map_err(anyhow::Error::msg)?,
+    );
+    if effective.traffic_enabled {
+        tokio::spawn(traffic.clone().run_maintenance());
+    } else {
+        info!("[Traffic] 流量控制未启用（mode=normal 默认关闭；可在 config.ini [Traffic] enabled=1 开启）");
+    }
+    // VIP 只由控制面认定。只查询已经建立过发布连接的 peer，失败保留上次结果。
+    if effective.traffic_enabled {
+        let traffic = traffic.clone();
+        let ws_out_tx = ws_out_tx.clone();
+        let pending_web = pending_web.clone();
+        tokio::spawn(async move {
+            loop {
+                let peers = traffic.known_peers();
+                if !peers.is_empty() {
+                    let mut relay = WebRelay::Background {
+                        tx: &ws_out_tx,
+                        pending: &pending_web,
+                    };
+                    match crate::coordination::fetch_vip_roles(&mut relay, &peers).await {
+                        Ok(roles) => {
+                            traffic.sync_vip_roles(&peers, &roles);
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "VIP 角色查询失败，保留上次判定");
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
     let daemon_ipc = crate::ipc_service::DaemonIpc::new(
         peer_id.clone(),
         service_manager.clone(),
         database.clone(),
         std::path::PathBuf::from(&effective.rdp_shared_dir),
         bandwidth.clone(),
+        traffic.clone(),
         wireguard.clone(),
         bound_account.clone(),
         policy_manager.clone(),
@@ -1560,8 +1603,11 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
     let local_bridge = ProxyBridge::new(proxy_out_tx.clone());
     let target_bridge = ProxyBridge::new(proxy_out_tx.clone());
     // 双端都可能收 OpenSession（发布方按映射表转本地服务、被访端转发会话），
-    let proxy_target =
-        Arc::new(TcpProxyTarget::new(0, target_bridge.clone()).with_policy(policy_manager.clone()));
+    let proxy_target = Arc::new(
+        TcpProxyTarget::new(0, target_bridge.clone())
+            .with_policy(policy_manager.clone())
+            .with_traffic(traffic.clone()),
+    );
     let udp_proxy_target = Arc::new(UdpProxyTarget::new(0, udp_out_tx.clone()));
     {
         let cleanup = udp_proxy_target.clone();

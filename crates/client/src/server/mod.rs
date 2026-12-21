@@ -25,6 +25,9 @@ pub async fn start(
 ) -> Result<()> {
     let base_domain = normalize_domain(&http.base_domain)?;
     service_manager.set_http_domain(base_domain.clone());
+    // 本服务器对外绑定的域名：客户端自定义域名不得落在其下（服务器自己
+    // 发布到本机除外，见 ServiceManager::server_domain_conflicts）。
+    service_manager.set_server_domain(server_info.domain.clone());
 
     // `[Http]` 默认开启。服务器还没填泛域名时不要把整个 clientd 卡在
     let http_configured = http.enabled && !base_domain.is_empty();

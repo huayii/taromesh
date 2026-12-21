@@ -9,11 +9,17 @@ import assert from "node:assert/strict";
 import { visibleNav } from "./nav.ts";
 import type { AppConfig } from "./types";
 
-function config(wireguard: boolean, rdp: boolean, publish: boolean): AppConfig {
+function config(
+  wireguard: boolean,
+  rdp: boolean,
+  publish: boolean,
+  extra: Partial<AppConfig> = {},
+): AppConfig {
   return {
     wireguard: { enabled: wireguard },
     rdp: { enabled: rdp },
     publish: { enabled: publish },
+    ...extra,
   } as unknown as AppConfig;
 }
 
@@ -74,4 +80,35 @@ test("browser edition never shows remote desktop", () => {
   } finally {
     (globalThis as { window?: unknown }).window = original;
   }
+});
+
+test("traffic control follows effective config and mode default", () => {
+  asDesktop(() => {
+    const normal = keys(
+      visibleNav(null, config(true, true, true, { mode: "normal", traffic: { enabled: false } })),
+    );
+    assert.ok(!normal.includes("traffic"), normal.join(","));
+    const server = keys(
+      visibleNav(null, config(true, true, true, { mode: "server", traffic: { enabled: true } })),
+    );
+    assert.ok(server.includes("traffic"), server.join(","));
+    // 显式覆盖：normal 也可打开，server 也可关闭。
+    const forcedOn = keys(
+      visibleNav(null, config(true, true, true, { mode: "normal", traffic: { enabled: true } })),
+    );
+    assert.ok(forcedOn.includes("traffic"), forcedOn.join(","));
+    const forcedOff = keys(
+      visibleNav(null, config(true, true, true, { mode: "server", traffic: { enabled: false } })),
+    );
+    assert.ok(!forcedOff.includes("traffic"), forcedOff.join(","));
+    // 旧后端缺少 traffic 字段时按 mode 默认。
+    const legacyNormal = keys(
+      visibleNav(null, config(true, true, true, { mode: "normal" } as Partial<AppConfig>)),
+    );
+    assert.ok(!legacyNormal.includes("traffic"), legacyNormal.join(","));
+    const legacyServer = keys(
+      visibleNav(null, config(true, true, true, { mode: "server" } as Partial<AppConfig>)),
+    );
+    assert.ok(legacyServer.includes("traffic"), legacyServer.join(","));
+  });
 });

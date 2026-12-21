@@ -128,6 +128,21 @@ impl Transport for AcmeHttpTransport {
 /// 单次申请两个域名（根域 + 泛域名）的总预算。
 const OBTAIN_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// 解析 acme_extra_domains：逗号/空白分隔、小写、去首尾点、去重，
+/// 并剔除空项、根域本身与已经由泛域名覆盖的通配符。
+fn parse_extra_domains(raw: &str, base_domain: &str) -> Vec<String> {
+    let wildcard = format!("*.{base_domain}");
+    let mut domains = Vec::new();
+    for item in raw.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+        let name = item.trim().trim_matches('.').to_ascii_lowercase();
+        if name.is_empty() || name == base_domain || name == wildcard || domains.contains(&name) {
+            continue;
+        }
+        domains.push(name);
+    }
+    domains
+}
+
 /// 构建自动证书的 rustls 服务端配置。
 pub async fn build_tls_config(http: &HttpConfig, base_domain: &str) -> Result<Arc<ServerConfig>> {
     let base_domain = base_domain.trim().trim_matches('.').to_ascii_lowercase();
@@ -163,12 +178,14 @@ pub async fn build_tls_config(http: &HttpConfig, base_domain: &str) -> Result<Ar
     issuer.dns_provider = Some(Arc::new(provider));
     issuer.dns_options = DnsOptions {
         ttl: 600,
-        // DNSPod 的权威节点传播由 DnspodProvider::append_txt 主动轮询
+        // DNSPod 的权威节点传播由 DnspodProvider::append_txt 主动轮询。
+        // 不写死 override_domain：基础域名可能是子域名（bj.example.com），
+        // 额外域名也可能位于上级域（ws.example.com），由 certmagic 按 SOA
+        // 查出真实托管区，DNSPod 才能把 TXT 写进正确的 Domain。
         propagation_delay: Duration::ZERO,
         propagation_timeout: Some(Duration::ZERO),
         propagation_interval: Duration::from_secs(5),
-        // 我们明确知道 zone 就是 base_domain，跳过 SOA 反查，少一次外部
-        override_domain: Some(base_domain.clone()),
+        override_domain: None,
         resolvers: Vec::new(),
     };
     // 泛域名只能走 DNS-01；显式关闭其它挑战，避免 CA 选择到本机不可达的
@@ -215,8 +232,10 @@ pub async fn build_tls_config(http: &HttpConfig, base_domain: &str) -> Result<Ar
         ca = %ca_label,
         "开始通过 DNS-01 申请泛域名证书（首次可能需要几十秒）"
     );
-    // 先申请泛域名（发布域名与 turn.<base> 都靠它），再补根域证书。
+    // 先申请泛域名（发布域名与 turn.<base> 都靠它），再补根域证书与
+    // 额外域名（例如绑定到本节点的自定义 WSS 域名）证书。
     let wildcard = format!("*.{base_domain}");
+    let extra_domains = parse_extra_domains(&http.acme_extra_domains, &base_domain);
     let obtain = async {
         config
             .manage_sync(&ct, std::slice::from_ref(&wildcard))
@@ -227,6 +246,13 @@ pub async fn build_tls_config(http: &HttpConfig, base_domain: &str) -> Result<Ar
             .await
         {
             warn!(%base_domain, %error, "根域证书申请失败（泛域名证书仍可用）");
+        }
+        for name in &extra_domains {
+            config
+                .manage_sync(&ct, std::slice::from_ref(name))
+                .await
+                .map_err(|error| anyhow::anyhow!("申请附加域名 {name} 证书失败: {error}"))?;
+            info!(domain = %name, "附加域名证书已就绪（certmagic）");
         }
         Ok::<(), anyhow::Error>(())
     };
@@ -274,6 +300,33 @@ mod tests {
             .await
             .expect_err("空凭据必须尽早失败");
         assert!(error.to_string().contains("SecretId"), "{error}");
+    }
+
+    /// 额外域名：分隔符/大小写/尾点归一化，去重，空项与已被泛域名覆盖的项剔除。
+    #[test]
+    fn extra_acme_domains_are_normalized_and_deduplicated() {
+        assert_eq!(
+            parse_extra_domains(
+                " WS.Example.COM. ,, ws.example.com\napi.example.com\t.API.example.com ",
+                "bj.example.com"
+            ),
+            vec!["ws.example.com".to_owned(), "api.example.com".to_owned()]
+        );
+        assert!(parse_extra_domains("", "bj.example.com").is_empty());
+        assert!(parse_extra_domains(
+            "bj.example.com, *.bj.example.com, , . ",
+            "bj.example.com"
+        )
+        .is_empty());
+        for raw in [
+            "ws.example.com",
+            " ws.example.com ",
+            "WS.EXAMPLE.COM.",
+            "ws.example.com,ws.example.com",
+        ] {
+            let parsed = parse_extra_domains(raw, "bj.example.com");
+            assert_eq!(parsed, vec!["ws.example.com".to_owned()], "raw={raw:?}");
+        }
     }
 
     /// 真实走一遍 DNS-01 签发（默认忽略，使用 Let's Encrypt staging，避免

@@ -227,6 +227,7 @@ dist/open-source/
 taromesh-web/.next/
 taromesh-web/out/
 taromesh-web/.vercel/
+taromesh-web/.edgeone/
 taromesh-web/.env.local
 taromesh-web/.env.*.local
 

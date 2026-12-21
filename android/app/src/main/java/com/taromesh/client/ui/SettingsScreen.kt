@@ -37,6 +37,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import com.taromesh.client.BuildConfig
 import com.taromesh.client.R
 import com.taromesh.client.core.AppSettings
 import com.taromesh.client.core.I18n
@@ -44,6 +45,10 @@ import com.taromesh.client.core.UpdateInfo
 import com.taromesh.client.core.UpdateManager
 import com.taromesh.client.data.formatRate
 import kotlinx.coroutines.launch
+
+/** App ICP 备案号（国内 App 上架展示；与官网网站备案号 -1 区分）。 */
+private const val APP_ICP_FILING = "津ICP备2026020180号-2A"
+private const val MIIT_FILING_URL = "https://beian.miit.gov.cn/"
 
 /** 设置页：后台服务开关、自动连接、电池优化引导、诊断入口。 */
 @Composable
@@ -198,14 +203,34 @@ fun SettingsScreen(viewModel: AppViewModel, onOpenDiagnostics: () -> Unit) {
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            text = "v0.1.2",
+                            text = "v${BuildConfig.VERSION_NAME}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                InfoRow(I18n.t("Version"), "0.1.2")
+                InfoRow(I18n.t("Version"), BuildConfig.VERSION_NAME)
+                if (I18n.lang == I18n.Lang.ZH) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = I18n.t("ICP filing"),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = APP_ICP_FILING,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.clickable {
+                                UpdateManager.openUrl(context, MIIT_FILING_URL)
+                            },
+                        )
+                    }
+                }
                 InfoRow(I18n.t("Positioning"), I18n.t("Remote controller + mesh + intranet tunneling"))
                 Text(
                     text = I18n.t("Android {release} (API {sdk})", "release" to Build.VERSION.RELEASE, "sdk" to Build.VERSION.SDK_INT),

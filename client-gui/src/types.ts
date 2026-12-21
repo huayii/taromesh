@@ -55,6 +55,10 @@ export type IpcCommand =
   | { cmd: "list_mesh_peers" }
   | { cmd: "set_mesh_allow_ips"; peer_id: string; allowips: string[] }
   | { cmd: "bandwidth_rates" }
+  | { cmd: "list_traffic_rules" }
+  | { cmd: "replace_traffic_rules"; rules: unknown[] }
+  | { cmd: "traffic_usage" }
+  | { cmd: "list_traffic_vip_peers" }
   | { cmd: "update_wire_guard_password"; password: string }
   | { cmd: "set_wire_guard_push_routes"; routes: string[] }
   | { cmd: "rdp_status" }
@@ -528,6 +532,8 @@ export interface AppConfig {
   wireguard: WireguardConfig;
   /** 内网穿透（发布服务）`[Publish]`。 */
   publish: PublishConfig;
+  /** 节点流量控制 `[Traffic]`：enabled 是生效值（显式配置优先，否则 server 模式默认开）。 */
+  traffic: TrafficConfig;
   /** 内置远程桌面 `[Rdp]`。 */
   rdp: RdpFileConfig;
   /** 实例标识（按配置目录派生，多实例互不干扰）。 */
@@ -559,6 +565,8 @@ export interface HttpConfig {
   turn_sni: string;
   /** cert_mode=auto：ACME 联系邮箱。 */
   acme_email: string;
+  /** cert_mode=auto：额外申请的证书域名（逗号/空白分隔）。 */
+  acme_extra_domains: string;
   /** cert_mode=auto：空 = Let's Encrypt 生产；staging = 测试；或完整 URL。 */
   acme_ca: string;
   /** cert_mode=auto：DNS-01 提供商（目前 dnspod）。 */
@@ -614,6 +622,10 @@ export interface PublishConfig {
   enabled: boolean;
   /** 是否在协议列表里露出 WS/WSS（默认 false，仅 TCP/UDP/HTTP/HTTPS）。 */
   show_advanced_protocols: boolean;
+}
+
+export interface TrafficConfig {
+  enabled: boolean;
 }
 
 /** 内置 `_rdp` 服务的 `[Rdp]` 段。 */
@@ -804,4 +816,38 @@ export interface RouterSettings {
   listen: string;
   auth_enabled: boolean;
   auth_initialized: boolean;
+}
+
+/** 节点流量规则，字段与 Rust `traffic_policy::Rule` 的 JSON 一致。 */
+export interface TrafficRule {
+  id: string;
+  enabled?: boolean;
+  selector?: {
+    peers?: string[];
+    services?: string[];
+    domains?: Array<{ exact: string } | { subdomain_of: string }>;
+    destination_ips?: string[];
+    vip?: boolean | null;
+  };
+  direction?: "upload" | "download" | "both";
+  base_rate_kbps?: number | null;
+  daily_quota?: {
+    bytes: number;
+    exceeded: { throttle: { kbps: number } } | "block_new_flows";
+  } | null;
+}
+
+export interface TrafficUsage {
+  rule_id: string;
+  peer_id: string;
+  day: number;
+  used_bytes: number;
+  limit_bytes: number;
+}
+
+export interface TrafficPeerUsage {
+  peer_id: string;
+  day: number;
+  total_bytes: number;
+  average_bytes_per_sec: number;
 }

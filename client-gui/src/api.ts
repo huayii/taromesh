@@ -12,6 +12,9 @@ import type {
   AccessService,
   AppConfig,
   BandwidthRate,
+  TrafficPeerUsage,
+  TrafficRule,
+  TrafficUsage,
   BlacklistEntry,
   Branding,
   CustomServer,
@@ -265,6 +268,7 @@ export async function saveFeatureSwitches(input: {
   wireguardEnabled: boolean;
   rdpEnabled: boolean;
   publishEnabled: boolean;
+  trafficEnabled?: boolean | null;
 }): Promise<string> {
   if (isTauri()) {
     return invokeTauri<string>("save_feature_switches", input);
@@ -273,6 +277,9 @@ export async function saveFeatureSwitches(input: {
   await postConfig({
     wireguard: { enabled: input.wireguardEnabled },
     publish: { enabled: input.publishEnabled },
+    ...(input.trafficEnabled == null
+      ? {}
+      : { traffic: { enabled: input.trafficEnabled } }),
   });
   return "ok";
 }
@@ -409,6 +416,19 @@ export const api = {
       allowips,
     }),
   bandwidthRates: () => call<{ services: BandwidthRate[] }>({ cmd: "bandwidth_rates" }),
+  trafficRules: () =>
+    call<{ rules: TrafficRule[]; revision: number; enabled: boolean }>({
+      cmd: "list_traffic_rules",
+    }),
+  replaceTrafficRules: (rules: TrafficRule[], expectedRevision?: number) =>
+    call<{ rules: TrafficRule[]; revision: number }>({
+      cmd: "replace_traffic_rules",
+      rules,
+      ...(expectedRevision === undefined ? {} : { expected_revision: expectedRevision }),
+    }),
+  trafficUsage: () =>
+    call<{ usage: TrafficUsage[]; peers: TrafficPeerUsage[] }>({ cmd: "traffic_usage" }),
+  trafficVipPeers: () => call<{ peers: string[] }>({ cmd: "list_traffic_vip_peers" }),
   updateWireguardPassword: (password: string) =>
     call<{ password: string }>({ cmd: "update_wire_guard_password", password }),
   setWireguardPushRoutes: (routes: string[]) =>

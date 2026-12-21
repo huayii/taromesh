@@ -6,7 +6,7 @@ on:
       tag:
         description: "Existing release tag (e.g. v0.1.1)"
         required: true
-        default: "v0.1.1"
+        default: "v0.1.4"
 
 permissions:
   contents: write

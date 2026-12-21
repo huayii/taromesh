@@ -190,7 +190,7 @@ impl Default for ServiceConfig {
         Self {
             // 社区版默认信令入口：config.ini 不写 `signal` 时也能直接连上。
             // 独立部署只需填写 `control_server_url`（优先级高于本项）。
-            signal: "wss://signal.example.com:8081/ws".to_owned(),
+            signal: "wss://ws.taromesh.com/ws".to_owned(),
             control_server_url: String::new(),
             auto_update_url: DEFAULT_UPDATE_BASE_URL.to_owned(),
             website_url: DEFAULT_WEBSITE_URL.to_owned(),
@@ -376,6 +376,14 @@ impl Default for PublishConfig {
     }
 }
 
+/// `[Traffic]` 段：节点流量控制开关。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrafficConfig {
+    /// `None` = 按 `[Service] mode` 取默认（server 开、normal 关）；
+    /// `Some(true/false)` = 显式覆盖。
+    pub enabled: Option<bool>,
+}
+
 /// `[Http]` 段：clientd 的泛域名 HTTP/HTTPS 发布入口。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpConfig {
@@ -396,6 +404,9 @@ pub struct HttpConfig {
     pub turn_sni: String,
     /// ACME 账号联系邮箱（可选）。
     pub acme_email: String,
+    /// 额外随 ACME 一起申请的域名（逗号/空白分隔），例如自定义发布域名
+    /// `ws.example.com`；每个名称独立申请证书并按 SNI 下发。
+    pub acme_extra_domains: String,
     /// ACME 目录：空 = Let's Encrypt 生产环境；`staging` = 测试环境；
     pub acme_ca: String,
     /// DNS-01 提供商；目前支持 `dnspod`。
@@ -431,6 +442,7 @@ impl Default for HttpConfig {
             key_file: String::new(),
             turn_sni: "turn".to_owned(),
             acme_email: String::new(),
+            acme_extra_domains: String::new(),
             acme_ca: String::new(),
             dns_provider: "dnspod".to_owned(),
             dnspod_secret_id: String::new(),
@@ -571,6 +583,8 @@ pub struct Config {
     pub rdp: RdpConfig,
     /// `[Publish]` 段。
     pub publish: PublishConfig,
+    /// `[Traffic]` 段。
+    pub traffic: TrafficConfig,
     /// `[Http]` 段。
     pub http: HttpConfig,
     /// `[Turn]` 段。
@@ -584,6 +598,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// 流量控制生效默认：显式 `[Traffic] enabled` 优先，否则仅 server 模式默认开启。
+    pub fn traffic_enabled(&self) -> bool {
+        self.traffic
+            .enabled
+            .unwrap_or(self.service.mode == ServiceMode::Server)
+    }
+
     /// 从文本解析（找不到的项用默认值）。
     pub fn from_text(text: &str) -> Result<Self> {
         let sections = ini::parse(text)?;
@@ -710,6 +731,17 @@ impl Config {
             );
             config.publish = publish;
         }
+        if let Some(section) = sections.get("Traffic") {
+            if let Some(value) = section.get("enabled") {
+                let value = value.trim().to_ascii_lowercase();
+                if !value.is_empty() {
+                    config.traffic.enabled = Some(matches!(
+                        value.as_str(),
+                        "1" | "true" | "yes" | "on"
+                    ));
+                }
+            }
+        }
         if let Some(section) = sections.get("Web") {
             let mut web = config.web.clone();
             web.listen = string_or(section, "listen", &web.listen);
@@ -738,6 +770,8 @@ impl Config {
             http.key_file = string_or(section, "key_file", &http.key_file);
             http.turn_sni = string_or(section, "turn_sni", &http.turn_sni);
             http.acme_email = string_or(section, "acme_email", &http.acme_email);
+            http.acme_extra_domains =
+                string_or(section, "acme_extra_domains", &http.acme_extra_domains);
             http.acme_ca = string_or(section, "acme_ca", &http.acme_ca);
             http.dns_provider = string_or(section, "dns_provider", &http.dns_provider);
             http.dnspod_secret_id = string_or(section, "dnspod_secret_id", &http.dnspod_secret_id);
@@ -1180,7 +1214,7 @@ loglevel=info
 node_id=
 
 [Service]
-## 信令地址（wss://…/ws）。留空 = 使用社区默认 wss://signal.example.com:8081/ws；
+## 信令地址（wss://…/ws）。留空 = 使用默认 wss://ws.taromesh.com/ws；
 ## 独立部署请留空并填写 control_server_url（优先级更高）；测试可改成任意地址。
 signal=
 ## 二级私有化控制面：非空时 API + WebSocket 统一直连该 Web Server。
@@ -1283,6 +1317,13 @@ enabled=1
 ## 带 HTTP Upgrade 头；专业用户按协议区分调试时再置 1。
 show_advanced_protocols=0
 
+[Traffic]
+## 节点流量控制（发布服务限速/每日额度）。留空 = 按 [Service] mode 默认：
+## mode=server 默认开启，mode=normal 默认关闭且管理界面不显示该入口。
+## 显式写 1 = 任何模式都开启，写 0 = 任何模式都关闭；修改后需重启后台服务。
+## 等价于环境变量 TAROMESH_TRAFFIC=0/1。
+enabled=
+
 [Web]
 ## 内嵌 HTTP 管理界面（OpenWrt）的登录凭据。
 ## password 留空 = 守护进程首次启动时随机生成并写回本文件。
@@ -1309,6 +1350,8 @@ turn_sni=turn
 ## —— cert_mode=auto 时使用 ——
 ## ACME 联系邮箱（可选）
 acme_email=
+## 额外 ACME 证书域名（逗号/空白分隔，如自定义发布域名 ws.example.com）
+acme_extra_domains=
 ## ACME 目录：留空 = Let's Encrypt 生产环境；staging = 测试环境；也可填完整 URL。
 acme_ca=
 ## DNS-01 提供商（目前支持 dnspod）
@@ -1522,6 +1565,25 @@ batch_size=50
         config
             .validate_core_features()
             .expect("组网默认开启时仍满足至少一项");
+    }
+
+    #[test]
+    fn traffic_control_defaults_follow_mode_and_can_be_overridden() {
+        let server = Config::from_text("[Service]\nmode=server\nuser_token=tk\n").expect("解析");
+        assert!(server.traffic_enabled(), "mode=server 默认开启流量控制");
+        let normal = Config::from_text("[Service]\nmode=normal\n").expect("解析");
+        assert!(!normal.traffic_enabled(), "mode=normal 默认关闭流量控制");
+        let forced_on =
+            Config::from_text("[Service]\nmode=normal\n[Traffic]\nenabled=1\n").expect("解析");
+        assert!(forced_on.traffic_enabled(), "显式 enabled=1 覆盖 normal 默认");
+        let forced_off =
+            Config::from_text("[Service]\nmode=server\n[Traffic]\nenabled=0\n").expect("解析");
+        assert!(!forced_off.traffic_enabled(), "显式 enabled=0 覆盖 server 默认");
+        let blank =
+            Config::from_text("[Service]\nmode=server\n[Traffic]\nenabled=\n").expect("解析");
+        assert!(blank.traffic_enabled(), "留空仍按 mode 默认");
+        let template = Config::from_text(&default_config_text()).expect("模板可解析");
+        assert_eq!(template.traffic.enabled, None);
     }
 
     /// WS/WSS 默认不在协议列表里露出；只有 `[Publish] show_advanced_protocols=1` 才显示。

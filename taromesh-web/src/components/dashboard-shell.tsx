@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Logo } from "@/components/icons";
-import { useMessages } from "@/components/locale-provider";
+import { useLocale, useMessages } from "@/components/locale-provider";
+import { FilingInfo } from "@/components/filing-info";
 import { LocaleSwitcher } from "@/components/locale-switcher";
 import { ThemeSwitcher } from "@/components/theme-switcher";
 
@@ -16,6 +17,7 @@ export function DashboardShell({
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  const locale = useLocale();
   const m = useMessages().dashboard;
   const NAV = m.nav;
 
@@ -101,6 +103,11 @@ export function DashboardShell({
             </div>
           )}
           {children}
+          {locale === "zh" ? (
+            <div className="mt-10 text-center text-xs text-slate-500">
+              <FilingInfo locale={locale} />
+            </div>
+          ) : null}
         </div>
       </main>
     </div>
