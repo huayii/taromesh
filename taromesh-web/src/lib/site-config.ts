@@ -7,7 +7,8 @@ export const SITE = {
   year: new Date().getFullYear(),
 };
 
-const PSB_RECORD = (process.env.NEXT_PUBLIC_PSB_RECORD ?? "").trim();
+const DEFAULT_PSB_RECORD = "津公网安备12011202001333号";
+const PSB_RECORD = (process.env.NEXT_PUBLIC_PSB_RECORD || DEFAULT_PSB_RECORD).trim();
 
 /** 中国大陆 ICP / 公安联网备案信息（中文页面展示）。 */
 export const FILING = {
@@ -17,7 +18,7 @@ export const FILING = {
   appIcp: "津ICP备2026020180号-2A",
   /** 工信部备案查询入口。 */
   miitUrl: "https://beian.miit.gov.cn/",
-  /** 公安联网备案号（取得后在构建环境设置 NEXT_PUBLIC_PSB_RECORD）。 */
+  /** 公安联网备案号（可用 NEXT_PUBLIC_PSB_RECORD 覆盖）。 */
   psbRecord: PSB_RECORD,
   /** 全国互联网安全管理服务平台备案查询入口。 */
   psbQueryUrl: "https://beian.mps.gov.cn/#/query/webSearch",

@@ -28,6 +28,11 @@ class ReleaseDefaultsTests(unittest.TestCase):
         script = (ROOT / 'scripts/export-open-source.ps1').read_text(encoding='utf-8')
         self.assertNotIn("'wss://ws.taromesh.com/ws'     =", script)
 
+    def test_website_displays_psb_filing(self):
+        src = (ROOT / 'taromesh-web/src/lib/site-config.ts').read_text(encoding='utf-8')
+        self.assertIn('津公网安备12011202001333号', src)
+        self.assertIn('https://beian.mps.gov.cn/#/query/webSearch', src)
+
 
 if __name__ == '__main__':
     unittest.main()
