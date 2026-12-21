@@ -147,7 +147,7 @@ xcodebuild \
   -project ios/xcode/TaroMeshNE.xcodeproj \
   -scheme TaroMeshApp \
   -configuration Release \
-  -destination "platform=macOS,arch=\$(uname -m)" \
+  -sdk macosx \
   -derivedDataPath "\$HOME/taromesh-ne-build" \
   ARCHS="\$(uname -m)" ONLY_ACTIVE_ARCH=YES \
   TAROMESH_SKIP_LIBCLIENT_BUILD=1 \
