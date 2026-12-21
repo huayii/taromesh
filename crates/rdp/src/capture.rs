@@ -1323,13 +1323,13 @@ fn encode_and_send(
 ) -> Result<SendOutcome> {
     if *codec == CodecId::Jpeg {
         let encoded = encode_frame(rgb, width, height, profile.quality)?;
-        return Ok(if send_frame(
-            tx, *codec, sequence, width, height, true, &encoded,
-        ) {
-            SendOutcome::Sent
-        } else {
-            SendOutcome::Closed
-        });
+        return Ok(
+            if send_frame(tx, *codec, sequence, width, height, true, &encoded) {
+                SendOutcome::Sent
+            } else {
+                SendOutcome::Closed
+            },
+        );
     }
     if ffmpeg.is_none() || *ffmpeg_dims != (width, height) || *ffmpeg_bitrate != bitrate_kbps {
         *ffmpeg = None;
@@ -1574,7 +1574,6 @@ mod tests {
         assert_eq!(config.effective_codec(), CodecId::Jpeg);
     }
 
-
     #[test]
     fn codec_lock_survives_quality_and_releases_on_auto() {
         // 需求：远程桌面要能手选 自动 / JPEG / H.264。锁定必须盖住
@@ -1583,7 +1582,10 @@ mod tests {
             ffmpeg_path: "definitely-not-an-ffmpeg-binary".to_owned(),
             ..Default::default()
         };
-        config.set_profile(VideoProfile { quality: 95, ..config.profile() });
+        config.set_profile(VideoProfile {
+            quality: 95,
+            ..config.profile()
+        });
         // 未锁定时高画质走 JPEG（原策略不变）。
         assert_eq!(config.effective_codec(), CodecId::Jpeg);
 
@@ -1593,12 +1595,18 @@ mod tests {
         assert!(config.codec_explicit.load(Ordering::Acquire));
 
         // 锁定 JPEG：即使画质低也必须保持 JPEG，不被自动策略改写。
-        config.set_profile(VideoProfile { quality: 40, ..config.profile() });
+        config.set_profile(VideoProfile {
+            quality: 40,
+            ..config.profile()
+        });
         config.set_codec_override(Some(CodecId::Jpeg));
         assert_eq!(config.effective_codec(), CodecId::Jpeg);
 
         // 选「自动」释放锁定：quality>=90 的策略重新生效，explicit 归零。
-        config.set_profile(VideoProfile { quality: 95, ..config.profile() });
+        config.set_profile(VideoProfile {
+            quality: 95,
+            ..config.profile()
+        });
         config.release_codec_override();
         assert!(!config.codec_explicit.load(Ordering::Acquire));
         assert_eq!(config.effective_codec(), CodecId::Jpeg);
@@ -1736,7 +1744,10 @@ mod tests {
             CAPTURE_RETRY_LIMIT - 1,
             CAPTURE_RETRY_GRACE
         ));
-        assert!(capture_source_gave_up(CAPTURE_RETRY_LIMIT, CAPTURE_RETRY_GRACE));
+        assert!(capture_source_gave_up(
+            CAPTURE_RETRY_LIMIT,
+            CAPTURE_RETRY_GRACE
+        ));
         assert!(capture_source_gave_up(
             CAPTURE_RETRY_LIMIT + 10,
             CAPTURE_RETRY_GRACE

@@ -26,10 +26,7 @@ const MAX_WG_IFACE_ATTEMPTS: u32 = 16;
 /// 新 endpoint 有值、且与已记录的 endpoint 不同（包括原来没有 endpoint）时
 /// 返回 true：此时必须 remove+add 让 gotatun 丢弃旧会话轮次，否则对端重启后
 /// 旧会话无法解密、也不触发新握手，组网长期 100% 丢包。
-fn endpoint_change_requires_rehandshake(
-    new: Option<SocketAddr>,
-    old: Option<SocketAddr>,
-) -> bool {
+fn endpoint_change_requires_rehandshake(new: Option<SocketAddr>, old: Option<SocketAddr>) -> bool {
     match (new, old) {
         (Some(new), Some(old)) => new != old,
         (Some(_), None) => true,
@@ -430,7 +427,8 @@ impl SystemTunnel {
                 .iter()
                 .find(|stats| stats.peer.public_key == peer.public_key)
                 .and_then(|stats| stats.peer.endpoint);
-            let endpoint_changed = endpoint_change_requires_rehandshake(peer.endpoint, current_endpoint);
+            let endpoint_changed =
+                endpoint_change_requires_rehandshake(peer.endpoint, current_endpoint);
             if endpoint_changed {
                 let mut all: Vec<gotatun::device::Peer> = existing
                     .into_iter()

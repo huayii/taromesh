@@ -3004,7 +3004,12 @@ pub struct SessionHost {
 impl SessionHost {
     /// 把一个已分配好的 TURN 客户端装进会话：登记 Relay 候选者、转发
     /// 入站数据。调用方保证会话此前没有有效 TURN 客户端。
-    fn install_turn_client(&self, session: &mut PeerSession, peer_id: &str, mut client: TurnClient) {
+    fn install_turn_client(
+        &self,
+        session: &mut PeerSession,
+        peer_id: &str,
+        mut client: TurnClient,
+    ) {
         let relayed = client.relayed_addr;
         let base = client.local_addr;
         let inbound = client.take_inbound();
@@ -3187,7 +3192,8 @@ impl SessionHost {
         if is_initiator {
             // TURN 控制 socket 用通配源地址：源地址交给路由表决定，不能钉死到
             let turn_bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
-            let turn_fut = connect_first_working(&self.env.relays, turn_bind, TURN_ALLOCATE_TIMEOUT);
+            let turn_fut =
+                connect_first_working(&self.env.relays, turn_bind, TURN_ALLOCATE_TIMEOUT);
             tokio::pin!(turn_fut);
             let mut turn_done = false;
             while Instant::now() < stun_deadline
@@ -3550,9 +3556,7 @@ fn route_turn_inbound(
             return false;
         }
     }
-    if looks_like_wireguard(&packet.data)
-        && wireguard.deliver_wg(packet.peer_addr, &packet.data)
-    {
+    if looks_like_wireguard(&packet.data) && wireguard.deliver_wg(packet.peer_addr, &packet.data) {
         return false;
     }
     match sessions.get_mut(&peer) {
@@ -3582,7 +3586,11 @@ fn route_routed_frame(
             // 被动访问会话还携带 service_id，把它与归属一并记账，供对端
             // CloseSession 回程时把本端访问行重置、触发重新握手。
             match &frame {
-                ProxyFrame::OpenSession { session_id, service_id, .. } => {
+                ProxyFrame::OpenSession {
+                    session_id,
+                    service_id,
+                    ..
+                } => {
                     owner.insert(session_id.clone(), peer.clone());
                     match service_id {
                         Some(service_id) => {
@@ -3985,8 +3993,14 @@ mod tests {
                 },
             },
         );
-        assert!(!owner.contains_key("s1"), "出站 CloseSession 后归属必须清除");
-        assert!(!service.contains_key("s1"), "出站 CloseSession 后 service 归属必须清除");
+        assert!(
+            !owner.contains_key("s1"),
+            "出站 CloseSession 后归属必须清除"
+        );
+        assert!(
+            !service.contains_key("s1"),
+            "出站 CloseSession 后 service 归属必须清除"
+        );
 
         // 发布链路（service_id = None）不应留下 service 归属。
         route_routed_frame(
@@ -4004,7 +4018,10 @@ mod tests {
             },
         );
         assert_eq!(owner.get("s2").map(String::as_str), Some("peer_a"));
-        assert!(!service.contains_key("s2"), "无 service_id 的发布会话不得记账");
+        assert!(
+            !service.contains_key("s2"),
+            "无 service_id 的发布会话不得记账"
+        );
     }
 
     /// 回归：信令半开连接必须能在数秒~数十秒内被客户端发现；超时既要覆盖

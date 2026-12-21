@@ -1176,17 +1176,13 @@ mod imp {
             xml_escape(&spec.working_dir.to_string_lossy())
         ));
         // 以装它的用户运行，并把 HOME 显式带进环境：IPC 的 Unix socket 在
-        let home_env = spec
-            .user
-            .as_deref()
-            .and_then(user_home)
-            .or_else(|| {
-                spec.home
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned)
-            });
+        let home_env = spec.user.as_deref().and_then(user_home).or_else(|| {
+            spec.home
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
         if let Some(user) = spec.user.as_deref() {
             plist.push_str(&format!(
                 "  <key>UserName</key><string>{}</string>\n",

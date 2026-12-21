@@ -1318,15 +1318,11 @@ impl ServiceManager {
     ) -> Vec<String> {
         let record = match service_id {
             Some(service_id) => self.served_publish(peer_id, service_id).await,
-            None => self
-                .served_publishes()
-                .await
-                .into_iter()
-                .find(|row| {
-                    row.peer_id == peer_id
-                        && row.remote_port == i64::from(remote_port)
-                        && row.proto != "udp"
-                }),
+            None => self.served_publishes().await.into_iter().find(|row| {
+                row.peer_id == peer_id
+                    && row.remote_port == i64::from(remote_port)
+                    && row.proto != "udp"
+            }),
         };
         let Some(record) = record else {
             return Vec::new();
@@ -2418,11 +2414,7 @@ mod tests {
         );
         assert_eq!(
             domains,
-            [
-                "abc12.gm.example.com",
-                "app.example.com",
-                "www.example.com"
-            ]
+            ["abc12.gm.example.com", "app.example.com", "www.example.com"]
         );
         assert!(compose_served_domains("", "", &["example.com".to_owned()]).is_empty());
     }

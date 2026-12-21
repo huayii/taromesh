@@ -169,7 +169,10 @@ pub fn remote_host_ips_from_sdp(sdp: &str) -> Vec<IpAddr> {
 /// 用于**响应方**：收到 Offer 时已知对端候选，据此把本端 host 候选收敛到真正
 /// 能直达对端的那块网卡，去掉 WLAN 的 NAT 回环和无关的虚拟/隧道网卡。无法确定
 /// 时（无 host 候选或探测失败）返回原列表（回退为自动）。
-pub fn refine_local_ips_for_remote(local_ips: &[IpAddr], remote_host_ips: &[IpAddr]) -> Vec<IpAddr> {
+pub fn refine_local_ips_for_remote(
+    local_ips: &[IpAddr],
+    remote_host_ips: &[IpAddr],
+) -> Vec<IpAddr> {
     refine_local_ips_with(local_ips, remote_host_ips, route_source)
 }
 
@@ -245,9 +248,8 @@ pub fn is_virtual_interface_name(name: &str) -> bool {
 /// `br-wan`，路由器上唯一的公网 IPv6 与 LAN IPv4 常挂在这类网桥上；被当成
 /// 虚拟网卡排除后，OpenWrt 只剩回环候选，只能走 TURN 中继。
 fn is_docker_bridge(name: &str) -> bool {
-    name.strip_prefix("br-").is_some_and(|rest| {
-        rest.len() == 12 && rest.chars().all(|ch| ch.is_ascii_hexdigit())
-    })
+    name.strip_prefix("br-")
+        .is_some_and(|rest| rest.len() == 12 && rest.chars().all(|ch| ch.is_ascii_hexdigit()))
 }
 
 /// 枚举系统中所有可用于通告的本机地址（IPv4 与 IPv6 都保留）。
@@ -321,8 +323,7 @@ pub fn local_candidate_ips_from(
     }
 
     // 名次越小越靠前；同一块网卡被多个目的地选中时只保留最好名次。
-    let mut route_rank: std::collections::HashMap<IpAddr, usize> =
-        std::collections::HashMap::new();
+    let mut route_rank: std::collections::HashMap<IpAddr, usize> = std::collections::HashMap::new();
     for (rank, dest) in probes.into_iter().enumerate() {
         if let Some(ip) = route_source(dest) {
             route_rank.entry(ip).or_insert(rank);
@@ -365,7 +366,10 @@ mod tests {
     #[test]
     fn route_source_reports_the_path_source_address() {
         let loopback: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        assert_eq!(route_source(loopback), Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(
+            route_source(loopback),
+            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
     }
 
     /// 只取 host 候选的 IP；srflx/relay 不参与"确定同网段直连网卡"。
@@ -420,14 +424,10 @@ a=candidate:5 1 udp 2130706431 2001:db8::1 40000 typ host\r\n";
     /// 按地址族分别匹配，IPv6 本端候选不能被 IPv4 的匹配结果挤掉。
     #[test]
     fn refine_local_ips_keeps_ipv6_when_ipv4_also_matches() {
-        let local: Vec<IpAddr> = [
-            "198.18.18.5",
-            "2408:400d:1011:0:1:2:3:4",
-            "fd00::1",
-        ]
-        .iter()
-        .map(|s| s.parse().unwrap())
-        .collect();
+        let local: Vec<IpAddr> = ["198.18.18.5", "2408:400d:1011:0:1:2:3:4", "fd00::1"]
+            .iter()
+            .map(|s| s.parse().unwrap())
+            .collect();
         let remote: Vec<IpAddr> = ["198.18.10.251", "2408:400d:1011:0:aa:bb:cc:dd"]
             .iter()
             .map(|s| s.parse().unwrap())
@@ -437,7 +437,10 @@ a=candidate:5 1 udp 2130706431 2001:db8::1 40000 typ host\r\n";
             IpAddr::V4(_) => Some("198.18.18.5".parse().unwrap()),
             IpAddr::V6(_) => Some("2408:400d:1011:0:1:2:3:4".parse().unwrap()),
         });
-        assert!(refined.contains(&"198.18.18.5".parse().unwrap()), "{refined:?}");
+        assert!(
+            refined.contains(&"198.18.18.5".parse().unwrap()),
+            "{refined:?}"
+        );
         assert!(
             refined.contains(&"2408:400d:1011:0:1:2:3:4".parse().unwrap()),
             "IPv6 候选被过滤掉了: {refined:?}"

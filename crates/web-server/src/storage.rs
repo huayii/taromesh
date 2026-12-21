@@ -1,7 +1,11 @@
 //! Web Server 的持久化（SQLite / PostgreSQL，由连接串决定）：节点信息、用户策略、
 //! Signal 节点登记与用户/绑定。
 
-use std::{collections::{HashMap, HashSet}, env, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    env, fs,
+    path::Path,
+};
 
 use anyhow::Result;
 use common::{format_ipv4, UserPolicy};
@@ -2540,4 +2544,3 @@ mod tests {
         Ok(())
     }
 }
-

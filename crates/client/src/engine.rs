@@ -1263,7 +1263,8 @@ mod tests {
         let local: SocketAddr = "198.18.18.5:57335".parse()?;
         engine.set_local_addr(local)?;
         let good: SocketAddr = "198.18.243.174:40513".parse()?;
-        engine.add_remote_candidate("candidate:1 1 udp 1694906367 198.18.243.174 40513 typ host")?;
+        engine
+            .add_remote_candidate("candidate:1 1 udp 1694906367 198.18.243.174 40513 typ host")?;
         let now = Instant::now();
         engine.note_active_path_at(local, good, true, now);
         let established = engine.active_path().expect("应已确立激活路径");
@@ -1300,7 +1301,8 @@ mod tests {
         let local: SocketAddr = "198.18.18.5:57335".parse()?;
         engine.set_local_addr(local)?;
         engine.add_remote_candidate("candidate:1 1 udp 1694906367 115.231.1.1 34567 typ srflx")?;
-        engine.add_remote_candidate("candidate:2 1 udp 1694906367 198.18.243.149 49152 typ relay")?;
+        engine
+            .add_remote_candidate("candidate:2 1 udp 1694906367 198.18.243.149 49152 typ relay")?;
         let now = Instant::now();
         let srflx: SocketAddr = "115.231.1.1:34567".parse()?;
         let relay: SocketAddr = "198.18.243.149:49152".parse()?;

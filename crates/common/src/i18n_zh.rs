@@ -490,9 +490,7 @@ pub(crate) fn lookup(message: &str) -> Option<&'static str> {
         "Failed to create the runtime: {e}" => "创建运行时失败: {e}",
         "Failed to check for updates: {e}" => "检查更新失败: {e}",
         "An update is already in progress" => "已有更新正在进行",
-        "The update script is not installed on this device" => {
-            "本设备未安装自动更新脚本"
-        }
+        "The update script is not installed on this device" => "本设备未安装自动更新脚本",
         "Failed to start the updater: {error}" => "启动更新器失败: {error}",
         "New version {new} (current {current}){forced}" => {
             "有新版本 {new}（当前 {current}）{forced}"

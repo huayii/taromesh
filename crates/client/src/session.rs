@@ -1980,12 +1980,7 @@ mod tests {
         session.proxy_channel_open = true;
 
         // 覆盖小帧/MTU 帧/大帧，确保多轮后必然触发上限。
-        let sizes = [
-            1024usize,
-            8192,
-            64 * 1024,
-            PENDING_PROXY_MAX_BYTES / 2,
-        ];
+        let sizes = [1024usize, 8192, 64 * 1024, PENDING_PROXY_MAX_BYTES / 2];
         let mut overflowed = false;
         for round in 0..32usize {
             let size = sizes[round % sizes.len()];
@@ -2657,12 +2652,7 @@ mod tests {
             }
         }
         // ICE 明确失败时即便刚有流量也不复活。
-        assert!(!PeerSession::link_progressing_at(
-            Some(now),
-            now,
-            now,
-            true
-        ));
+        assert!(!PeerSession::link_progressing_at(Some(now), now, now, true));
     }
 
     /// 回归：会话代号必须进程内全局单调。

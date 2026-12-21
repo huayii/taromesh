@@ -468,7 +468,8 @@ async fn run_codec_switch(options: std::collections::HashMap<String, String>) ->
         .iter()
         .any(|codec| *codec == CodecId::H264);
     // 顺序即产品交互顺序：自动 → JPEG → H.264 → 自动。
-    let mut steps: Vec<(&str, Option<CodecId>)> = vec![("auto", None), ("jpeg", Some(CodecId::Jpeg))];
+    let mut steps: Vec<(&str, Option<CodecId>)> =
+        vec![("auto", None), ("jpeg", Some(CodecId::Jpeg))];
     if supports_h264 {
         steps.push(("h264", Some(CodecId::H264)));
     } else {
@@ -530,4 +531,3 @@ async fn run_codec_switch(options: std::collections::HashMap<String, String>) ->
     println!("RDP_CODEC_OK steps={}", if supports_h264 { 4 } else { 3 });
     Ok(())
 }
-

@@ -26,7 +26,7 @@ use crate::{
     input::InputInjector,
     protocol::{
         control_priority, read_json, write_audio, write_json, AudioHeader, CaptureSource, Channel,
-        ControlPriority, ControlEvent, ControlServerEvent, FileRequest, FileResponse, Hello,
+        ControlEvent, ControlPriority, ControlServerEvent, FileRequest, FileResponse, Hello,
         HelloAck, WhiteboardStroke,
     },
 };
@@ -380,7 +380,8 @@ impl WorkerDemand {
     /// 这里发一个空密码的 Hello（不含真实密码），收到任何合法 HelloAck
     /// 即证明 Worker 在正常 accept/处理；否则视为僵尸。
     pub async fn probe(address: SocketAddr) -> bool {
-        let connect = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(address)).await;
+        let connect =
+            tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(address)).await;
         let Ok(Ok(mut stream)) = connect else {
             return false;
         };
@@ -388,7 +389,10 @@ impl WorkerDemand {
         // 这已经足以证明它活着，且不会建立任何可用会话。
         let hello = crate::protocol::Hello::new("", crate::protocol::Channel::Control);
         let respond = async {
-            if crate::protocol::write_json(&mut stream, &hello).await.is_err() {
+            if crate::protocol::write_json(&mut stream, &hello)
+                .await
+                .is_err()
+            {
                 return false;
             }
             crate::protocol::read_json::<_, crate::protocol::HelloAck>(&mut stream)
@@ -690,9 +694,9 @@ async fn control_loop(
                 // 其它值 = 显式锁定。锁定到编不出的编码时 effective_codec 退回 JPEG。
                 match codec.trim().to_ascii_lowercase().as_str() {
                     "" | "auto" | "default" => config.capture.release_codec_override(),
-                    other => config.capture.set_codec_override(
-                        crate::protocol::CodecId::parse(other),
-                    ),
+                    other => config
+                        .capture
+                        .set_codec_override(crate::protocol::CodecId::parse(other)),
                 }
                 continue;
             }
@@ -1296,7 +1300,9 @@ mod tests {
     #[tokio::test]
     async fn probe_rejects_zombie_worker() {
         // 只 accept 不回复：这正是被回收但端口未释放的僵尸 Worker。
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
         let address = listener.local_addr().expect("addr");
         let hold = tokio::spawn(async move {
             let mut held = Vec::new();
@@ -1314,18 +1320,28 @@ mod tests {
     /// 端口关闭 / 无人监听时探活必须快速失败，不能挂住连接处理。
     #[tokio::test]
     async fn probe_rejects_closed_port() {
-        let dead = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let dead = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
         let address = dead.local_addr().expect("addr");
         drop(dead);
         let started = std::time::Instant::now();
-        assert!(!WorkerDemand::probe(address).await, "端口关闭必须判为不健康");
-        assert!(started.elapsed() < Duration::from_secs(3), "探活不能长时间阻塞");
+        assert!(
+            !WorkerDemand::probe(address).await,
+            "端口关闭必须判为不健康"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "探活不能长时间阻塞"
+        );
     }
 
     /// 正常 Worker（会回 HelloAck）必须探活通过。
     #[tokio::test]
     async fn probe_accepts_responding_worker() {
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
         let address = listener.local_addr().expect("addr");
         let hold = tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {

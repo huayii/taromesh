@@ -3702,13 +3702,12 @@ mod tests {
                 updated_at: 0,
             },
         ];
-        let routes: std::collections::HashMap<i64, String> = [
-            (1_i64, peer_id.to_owned()),
-            (4_i64, peer_id.to_owned()),
-        ]
-        .into_iter()
-        .collect();
-        let pick = |state: &str| state == service_state::CONNECTED || state == service_state::CONNECTING;
+        let routes: std::collections::HashMap<i64, String> =
+            [(1_i64, peer_id.to_owned()), (4_i64, peer_id.to_owned())]
+                .into_iter()
+                .collect();
+        let pick =
+            |state: &str| state == service_state::CONNECTED || state == service_state::CONNECTING;
         let row = rows
             .iter()
             .filter(|row| {

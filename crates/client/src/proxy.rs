@@ -1173,9 +1173,7 @@ impl TcpProxyListener {
         let subject = traffic_policy::Subject {
             peer_id: ctx.peer_id.clone(),
             service_id: ctx.service_id.clone(),
-            domains: ctx
-                .manager
-                .publish_domains(&ctx.peer_id, &ctx.service_id),
+            domains: ctx.manager.publish_domains(&ctx.peer_id, &ctx.service_id),
             // 发布方在帧里自报的 localaddr 不可信，目标 IP 规则只在真正解析
             // 出本地目标的发布方节点（TcpProxyTarget）上匹配。
             destination_ip: None,
@@ -1184,9 +1182,9 @@ impl TcpProxyListener {
         let day = ctx.manager.current_day();
         // 动态入口的 reader 是访问者：to_remote（reader→bridge）是访问者发往
         // 发布方，对发布方而言是下行；from_remote 才是发布方上行。
-        let reader_flow = ctx
-            .manager
-            .open_flow(subject.clone(), traffic_policy::Direction::Download, day);
+        let reader_flow =
+            ctx.manager
+                .open_flow(subject.clone(), traffic_policy::Direction::Download, day);
         let writer_flow = ctx
             .manager
             .open_flow(subject, traffic_policy::Direction::Upload, day);
@@ -3095,11 +3093,7 @@ mod tests {
         );
         drop(unmatched);
 
-        manager2.set_publish_domains(
-            "client-a",
-            "svc-http",
-            vec!["abc.traffic.test".to_owned()],
-        );
+        manager2.set_publish_domains("client-a", "svc-http", vec!["abc.traffic.test".to_owned()]);
         let matched = listener2
             .open_traffic()
             .expect("有规则时必须生成流量句柄")

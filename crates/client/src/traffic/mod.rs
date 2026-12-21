@@ -556,12 +556,9 @@ impl TrafficFlow {
         let rates = rule_rates(effective);
         let mut gates = Vec::with_capacity(rates.len());
         for (rule_id, kbps) in rates {
-            let gate = self.manager.rule_gate(
-                &rule_id,
-                &self.subject.peer_id,
-                self.direction,
-                Some(kbps),
-            );
+            let gate =
+                self.manager
+                    .rule_gate(&rule_id, &self.subject.peer_id, self.direction, Some(kbps));
             // 复用的旧桶也必须立刻切到当前有效速率，避免新连接沿用过期的高速率。
             gate.set_rate(Some(kbps));
             gates.push(gate);
@@ -907,10 +904,7 @@ impl TrafficManager {
 
     pub fn clear_publish_domains(&self, peer_id: &str, service_id: &str) {
         let key = format!("{peer_id}\0{service_id}");
-        self.domains
-            .write()
-            .expect("发布域名表锁中毒")
-            .remove(&key);
+        self.domains.write().expect("发布域名表锁中毒").remove(&key);
     }
 
     pub fn publish_domains(&self, peer_id: &str, service_id: &str) -> Vec<String> {
@@ -1414,7 +1408,12 @@ mod tests {
         }
     }
 
-    fn gate_rate(manager: &TrafficManager, rule_id: &str, peer_id: &str, direction: Direction) -> Option<u32> {
+    fn gate_rate(
+        manager: &TrafficManager,
+        rule_id: &str,
+        peer_id: &str,
+        direction: Direction,
+    ) -> Option<u32> {
         let key = RuleGateKey {
             rule_id: rule_id.into(),
             peer_id: peer_id.into(),
@@ -1460,7 +1459,10 @@ mod tests {
         let a1 = ready(manager.open_flow(subject("a", "web"), Direction::Upload, 1));
         let a2 = ready(manager.open_flow(subject("a", "web"), Direction::Upload, 1));
         let b = ready(manager.open_flow(subject("b", "web"), Direction::Upload, 1));
-        assert_eq!(gate_rate(&manager, "daily", "a", Direction::Upload), Some(100));
+        assert_eq!(
+            gate_rate(&manager, "daily", "a", Direction::Upload),
+            Some(100)
+        );
         assert!(Arc::ptr_eq(&flow_counters(&a1)[0], &flow_counters(&a2)[0]));
         assert!(!Arc::ptr_eq(&flow_counters(&a1)[0], &flow_counters(&b)[0]));
 
@@ -1472,7 +1474,10 @@ mod tests {
         // 同一条规则的限速桶跨服务、跨连接共享。
         let web = ready(manager.open_flow(subject("a", "web"), Direction::Upload, 1));
         let ssh = ready(manager.open_flow(subject("a", "ssh"), Direction::Upload, 1));
-        assert_eq!(gate_rate(&manager, "daily", "a", Direction::Upload), Some(10));
+        assert_eq!(
+            gate_rate(&manager, "daily", "a", Direction::Upload),
+            Some(10)
+        );
         assert!(web.effective().rate_kbps.is_some());
         assert!(ssh.effective().rate_kbps.is_some());
         // 两个不同 service 的 flow 引用的是同一个规则桶。
@@ -1493,7 +1498,12 @@ mod tests {
         flow.record_sent(10);
         manager
             .replace_rules(
-                RuleSet::new([rule("daily", None, Some((100, Action::Throttle { kbps: 5 })))]).unwrap(),
+                RuleSet::new([rule(
+                    "daily",
+                    None,
+                    Some((100, Action::Throttle { kbps: 5 })),
+                )])
+                .unwrap(),
                 None,
             )
             .unwrap();
@@ -1501,10 +1511,7 @@ mod tests {
         flow.record_sent(105);
         assert_eq!(flow.effective().rate_kbps, Some(5));
         manager
-            .replace_rules(
-                RuleSet::new([rule("slow", Some(900), None)]).unwrap(),
-                None,
-            )
+            .replace_rules(RuleSet::new([rule("slow", Some(900), None)]).unwrap(), None)
             .unwrap();
         assert_eq!(flow.effective().rate_kbps, Some(900));
     }
@@ -1536,11 +1543,17 @@ mod tests {
             )],
         );
         let a = ready(manager.open_flow(subject("a", "web"), Direction::Upload, 1));
-        assert_eq!(gate_rate(&manager, "daily", "a", Direction::Upload), Some(1000));
+        assert_eq!(
+            gate_rate(&manager, "daily", "a", Direction::Upload),
+            Some(1000)
+        );
         a.record_sent(150);
         // A 空闲，不调用 refresh；新连接 B 必须把复用的桶切到降速后的速率。
         let b = ready(manager.open_flow(subject("a", "web"), Direction::Upload, 1));
-        assert_eq!(gate_rate(&manager, "daily", "a", Direction::Upload), Some(10));
+        assert_eq!(
+            gate_rate(&manager, "daily", "a", Direction::Upload),
+            Some(10)
+        );
         assert_eq!(b.effective().rate_kbps, Some(10));
     }
 
@@ -1732,7 +1745,10 @@ mod tests {
         ));
         let manager = TrafficManager::with_store(&path).unwrap();
         manager
-            .replace_rules(RuleSet::new([rule("saved", Some(321), None)]).unwrap(), None)
+            .replace_rules(
+                RuleSet::new([rule("saved", Some(321), None)]).unwrap(),
+                None,
+            )
             .unwrap();
         let loaded = TrafficManager::with_store(&path).unwrap();
         assert_eq!(loaded.rules().len(), 1);
@@ -1747,13 +1763,10 @@ mod tests {
             .unwrap()
             .filter_map(Result::ok)
             .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!(
-                        "{}.corrupt-",
-                        path.file_name().unwrap().to_string_lossy()
-                    ))
+                entry.file_name().to_string_lossy().starts_with(&format!(
+                    "{}.corrupt-",
+                    path.file_name().unwrap().to_string_lossy()
+                ))
             })
             .map(|entry| entry.path())
             .collect();
@@ -1809,11 +1822,7 @@ mod tests {
     fn publish_domains_are_read_live_by_listeners() {
         let manager = Arc::new(TrafficManager::new());
         assert!(manager.publish_domains("peer", "svc").is_empty());
-        manager.set_publish_domains(
-            "peer",
-            "svc",
-            vec!["abc.example.com".to_owned()],
-        );
+        manager.set_publish_domains("peer", "svc", vec!["abc.example.com".to_owned()]);
         assert_eq!(
             manager.publish_domains("peer", "svc"),
             vec!["abc.example.com".to_owned()]
@@ -1870,8 +1879,8 @@ mod tests {
         let notify = Arc::new(tokio::sync::Notify::new());
         let gate = Arc::new(RateGate::new(Some(8), notify)); // 1000 byte/s，最大突发 1000 字节
         let gates = vec![Arc::clone(&gate)];
-        let timed = tokio::time::timeout(Duration::from_millis(50), acquire_gates(&gates, 5_000))
-            .await;
+        let timed =
+            tokio::time::timeout(Duration::from_millis(50), acquire_gates(&gates, 5_000)).await;
         assert!(timed.is_err(), "5000 字节超过突发应等待");
         // 取消后退回预约的 5000 字节，桶应恢复到接近满桶而不是留下 -5000 欠账。
         let mut state = gate.lock();
@@ -1910,7 +1919,8 @@ mod tests {
         disabled.observe_peer("client-a");
         assert!(disabled.known_peers().is_empty());
         assert!(disabled.peer_traffic().is_empty());
-        let flow = ready(disabled.open_flow(subject("client-a", "web"), Direction::Both, utc_day()));
+        let flow =
+            ready(disabled.open_flow(subject("client-a", "web"), Direction::Both, utc_day()));
         assert_eq!(flow.effective(), Effective::default());
         let _ = std::fs::remove_file(&path);
     }
@@ -1938,7 +1948,8 @@ mod tests {
         }
         let elapsed = started.elapsed();
         let per_chunk_ns = elapsed.as_nanos() as f64 / CHUNKS as f64;
-        let equivalent_gib_s = (CHUNKS * SIZE) as f64 / elapsed.as_secs_f64() / (1024.0 * 1024.0 * 1024.0);
+        let equivalent_gib_s =
+            (CHUNKS * SIZE) as f64 / elapsed.as_secs_f64() / (1024.0 * 1024.0 * 1024.0);
         println!(
             "traffic fast path (no rules): {per_chunk_ns:.1} ns/chunk, {equivalent_gib_s:.2} GiB/s equivalent @64KiB chunks"
         );
@@ -1957,6 +1968,9 @@ mod tests {
         let elapsed = started.elapsed();
         let per_chunk_ns = elapsed.as_nanos() as f64 / CHUNKS as f64;
         println!("traffic fast path (rules exist, no match): {per_chunk_ns:.1} ns/chunk");
-        assert!(per_chunk_ns < 10_000.0, "未命中约束的连接不应走锁/IO 慢路径");
+        assert!(
+            per_chunk_ns < 10_000.0,
+            "未命中约束的连接不应走锁/IO 慢路径"
+        );
     }
 }

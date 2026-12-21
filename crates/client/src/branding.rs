@@ -79,6 +79,9 @@ mod tests {
         });
         let branding = get().expect("record 之后应能取到");
         assert_eq!(branding.name, "Acme");
-        assert!(!branding.logo_base64.is_empty(), "空 logo 应回落到内置 logo");
+        assert!(
+            !branding.logo_base64.is_empty(),
+            "空 logo 应回落到内置 logo"
+        );
     }
 }

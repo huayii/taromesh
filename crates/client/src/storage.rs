@@ -1100,7 +1100,9 @@ impl Database {
 
     /// 清除本端 Peer ID：退出登录/重置身份时用，下次启动向服务端申请新 ID。
     pub async fn clear_peer_identity(&self) -> Result<()> {
-        sqlx::query("DELETE FROM peer_identity").execute(&self.pool).await?;
+        sqlx::query("DELETE FROM peer_identity")
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

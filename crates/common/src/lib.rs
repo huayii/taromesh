@@ -46,10 +46,7 @@ pub fn is_web_publish_proto(proto: &str) -> bool {
 
 /// 发布服务协议：是否使用 TLS 泛域名入口（HTTPS/WSS，都落在 443）。
 pub fn is_tls_publish_proto(proto: &str) -> bool {
-    matches!(
-        proto.trim().to_ascii_lowercase().as_str(),
-        "https" | "wss"
-    )
+    matches!(proto.trim().to_ascii_lowercase().as_str(), "https" | "wss")
 }
 
 /// 语义版本字符串比较（`major.minor.patch[-pre][+build]`）。

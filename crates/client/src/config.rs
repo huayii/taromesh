@@ -495,8 +495,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         let config = dir.join("config.ini");
-        std::fs::write(&config, "[Service]\nmode=normal\nuser_token=tk-user\n")
-            .expect("写配置");
+        std::fs::write(&config, "[Service]\nmode=normal\nuser_token=tk-user\n").expect("写配置");
         let mut cli = crate::cli::parse_cli(Vec::<String>::new()).expect("默认 CLI");
         cli.home = Some(dir.to_string_lossy().into_owned());
         cli.config = None;

@@ -78,10 +78,7 @@ fn is_turn_control_payload(data: &[u8]) -> bool {
 /// 都算控制帧。DTLS 只有握手/告警/ChangeCipherSpec 算控制，应用数据
 /// （0x17）属于业务帧。
 fn payload_is_control(data: &[u8]) -> bool {
-    if data.len() >= 20
-        && data[0] & 0xC0 == 0
-        && data[4..8] == [0x21, 0x12, 0xA4, 0x42]
-    {
+    if data.len() >= 20 && data[0] & 0xC0 == 0 && data[4..8] == [0x21, 0x12, 0xA4, 0x42] {
         let typ = u16::from_be_bytes([data[0], data[1]]);
         return typ != 0x0016 && typ != 0x0017;
     }
@@ -931,8 +928,11 @@ impl Drop for ControlWriter {
 /// 写任务独占写句柄，因此 `write_all` 的阻塞不会影响读任务；同时控制帧
 /// 始终先于业务帧写出。业务帧队列满时直接丢弃（不等待），保证即使业务
 /// 数据持续满速，控制帧也能在毫秒级插入。
-async fn stream_writer_task<W>(mut writer: W, mut control: mpsc::Receiver<Vec<u8>>, mut bulk: mpsc::Receiver<Vec<u8>>)
-where
+async fn stream_writer_task<W>(
+    mut writer: W,
+    mut control: mpsc::Receiver<Vec<u8>>,
+    mut bulk: mpsc::Receiver<Vec<u8>>,
+) where
     W: tokio::io::AsyncWrite + Unpin,
 {
     // 每轮最多连续写多少业务帧，写完后回头检查控制队列，避免业务帧长期
@@ -1548,10 +1548,7 @@ async fn connect_tcp_from(
 /// 收集需要加载的自定义 CA 路径列表：`TAROMESH_TURN_CA_FILE` 优先，
 /// 未设置或补充时回退到 `TAROMESH_SIGNAL_CA_FILE`（使 config.ini 中的
 /// `signal_ca_file` 对桌面/OpenWrt/iOS/Android 的 `turns:` 同样生效）。
-fn collect_custom_ca_paths(
-    turn_ca_env: Option<&str>,
-    signal_ca_env: Option<&str>,
-) -> Vec<String> {
+fn collect_custom_ca_paths(turn_ca_env: Option<&str>, signal_ca_env: Option<&str>) -> Vec<String> {
     let separator = if cfg!(windows) { ';' } else { ':' };
     let mut paths = Vec::new();
     for list in [turn_ca_env, signal_ca_env].into_iter().flatten() {
@@ -2414,7 +2411,11 @@ mod tests {
             Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
             Ipv6Addr::new(0x2408, 0x400d, 0x1011, 0, 0x26ea, 0xf422, 0xdd5c, 0xd7f0),
         ];
-        for ip in v4s.iter().map(|ip| IpAddr::V4(*ip)).chain(v6s.iter().map(|ip| IpAddr::V6(*ip))) {
+        for ip in v4s
+            .iter()
+            .map(|ip| IpAddr::V4(*ip))
+            .chain(v6s.iter().map(|ip| IpAddr::V6(*ip)))
+        {
             for port in [1u16, 3478, 49152, 65535] {
                 for priority in [0u32, 1, 16777215] {
                     let candidate = format!(
@@ -2547,13 +2548,22 @@ mod tests {
         framed.extend_from_slice(&0x4000u16.to_be_bytes());
         framed.extend_from_slice(&(app.len() as u16).to_be_bytes());
         framed.extend_from_slice(&app);
-        assert!(is_reliable_dtls_record(&framed), "ChannelData 包裹的应用数据");
+        assert!(
+            is_reliable_dtls_record(&framed),
+            "ChannelData 包裹的应用数据"
+        );
 
         let mut handshake = vec![0u8; 16];
         handshake[0] = 22;
         handshake[1] = 0xFE;
-        assert!(!is_reliable_dtls_record(&handshake), "握手帧走控制/可丢策略");
-        assert!(!is_reliable_dtls_record(b"hello world"), "UDP 代理载荷不可靠");
+        assert!(
+            !is_reliable_dtls_record(&handshake),
+            "握手帧走控制/可丢策略"
+        );
+        assert!(
+            !is_reliable_dtls_record(b"hello world"),
+            "UDP 代理载荷不可靠"
+        );
     }
 
     /// 回归：Allocate 完成前暂存的出站包必须按**到达顺序**补发。

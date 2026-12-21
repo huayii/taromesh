@@ -40,17 +40,18 @@ pub fn parse_log_size(value: &str) -> Option<u64> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    let (digits, multiplier) = if let Some(rest) = lower.strip_suffix("kb").or_else(|| lower.strip_suffix('k')) {
-        (rest, 1024u64)
-    } else if let Some(rest) = lower.strip_suffix("mb").or_else(|| lower.strip_suffix('m')) {
-        (rest, 1024u64 * 1024)
-    } else if let Some(rest) = lower.strip_suffix("gb").or_else(|| lower.strip_suffix('g')) {
-        (rest, 1024u64 * 1024 * 1024)
-    } else if let Some(rest) = lower.strip_suffix('b') {
-        (rest, 1u64)
-    } else {
-        (lower.as_str(), 1u64)
-    };
+    let (digits, multiplier) =
+        if let Some(rest) = lower.strip_suffix("kb").or_else(|| lower.strip_suffix('k')) {
+            (rest, 1024u64)
+        } else if let Some(rest) = lower.strip_suffix("mb").or_else(|| lower.strip_suffix('m')) {
+            (rest, 1024u64 * 1024)
+        } else if let Some(rest) = lower.strip_suffix("gb").or_else(|| lower.strip_suffix('g')) {
+            (rest, 1024u64 * 1024 * 1024)
+        } else if let Some(rest) = lower.strip_suffix('b') {
+            (rest, 1u64)
+        } else {
+            (lower.as_str(), 1u64)
+        };
     let digits = digits.trim();
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -735,10 +736,8 @@ impl Config {
             if let Some(value) = section.get("enabled") {
                 let value = value.trim().to_ascii_lowercase();
                 if !value.is_empty() {
-                    config.traffic.enabled = Some(matches!(
-                        value.as_str(),
-                        "1" | "true" | "yes" | "on"
-                    ));
+                    config.traffic.enabled =
+                        Some(matches!(value.as_str(), "1" | "true" | "yes" | "on"));
                 }
             }
         }
@@ -1575,10 +1574,16 @@ batch_size=50
         assert!(!normal.traffic_enabled(), "mode=normal 默认关闭流量控制");
         let forced_on =
             Config::from_text("[Service]\nmode=normal\n[Traffic]\nenabled=1\n").expect("解析");
-        assert!(forced_on.traffic_enabled(), "显式 enabled=1 覆盖 normal 默认");
+        assert!(
+            forced_on.traffic_enabled(),
+            "显式 enabled=1 覆盖 normal 默认"
+        );
         let forced_off =
             Config::from_text("[Service]\nmode=server\n[Traffic]\nenabled=0\n").expect("解析");
-        assert!(!forced_off.traffic_enabled(), "显式 enabled=0 覆盖 server 默认");
+        assert!(
+            !forced_off.traffic_enabled(),
+            "显式 enabled=0 覆盖 server 默认"
+        );
         let blank =
             Config::from_text("[Service]\nmode=server\n[Traffic]\nenabled=\n").expect("解析");
         assert!(blank.traffic_enabled(), "留空仍按 mode 默认");
@@ -1593,8 +1598,7 @@ batch_size=50
         assert!(!config.publish.show_advanced_protocols, "默认不显示 WS/WSS");
         assert!(config.publish.enabled, "默认仍启用发布服务");
 
-        let config = Config::from_text("[Publish]\nshow_advanced_protocols=1\n")
-            .expect("解析");
+        let config = Config::from_text("[Publish]\nshow_advanced_protocols=1\n").expect("解析");
         assert!(config.publish.show_advanced_protocols, "配置后显示 WS/WSS");
 
         // 兼容常见写法。
@@ -1952,18 +1956,14 @@ batch_size=50
             assert_eq!(parse_log_size(invalid), None, "{invalid}");
         }
 
-        let config = Config::from_text(
-            "[Service]\nlog_max_size=5m\nlog_max_backups=3\n",
-        )
-        .expect("解析");
+        let config =
+            Config::from_text("[Service]\nlog_max_size=5m\nlog_max_backups=3\n").expect("解析");
         assert_eq!(config.service.log_max_size, 5 * 1024 * 1024);
         assert_eq!(config.service.log_max_backups, 3);
 
         // 非法值回落到缺省，不影响启动。
-        let invalid = Config::from_text(
-            "[Service]\nlog_max_size=bad\nlog_max_backups=oops\n",
-        )
-        .expect("解析");
+        let invalid =
+            Config::from_text("[Service]\nlog_max_size=bad\nlog_max_backups=oops\n").expect("解析");
         assert_eq!(invalid.service.log_max_size, DEFAULT_LOG_MAX_SIZE_BYTES);
         assert_eq!(invalid.service.log_max_backups, DEFAULT_LOG_MAX_BACKUPS);
 

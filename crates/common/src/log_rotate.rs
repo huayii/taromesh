@@ -64,9 +64,7 @@ fn policy() -> &'static Mutex<RotationPolicy> {
 /// 设置全局滚动策略（守护进程加载配置后调用一次）。
 pub fn configure(policy_value: RotationPolicy) {
     let policy_value = policy_value.sanitized();
-    let mut guard = policy()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let mut guard = policy().lock().unwrap_or_else(|poison| poison.into_inner());
     *guard = policy_value;
 }
 
@@ -119,9 +117,7 @@ fn append_with_policy(path: &Path, bytes: &[u8], policy_value: RotationPolicy) -
     if !guard.contains_key(path) {
         guard.insert(path.to_path_buf(), open_state(path)?);
     }
-    let state = guard
-        .get_mut(path)
-        .expect("刚刚插入或已存在日志文件状态");
+    let state = guard.get_mut(path).expect("刚刚插入或已存在日志文件状态");
     if state.file.is_none() {
         let reopened = open_state(path)?;
         *state = reopened;
@@ -325,10 +321,7 @@ mod tests {
 
     #[test]
     fn timestamp_formatting_matches_known_instants() {
-        assert_eq!(
-            format_utc_timestamp(UNIX_EPOCH),
-            "19700101-000000"
-        );
+        assert_eq!(format_utc_timestamp(UNIX_EPOCH), "19700101-000000");
         assert_eq!(
             format_utc_timestamp(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
             "20231114-221320"

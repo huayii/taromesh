@@ -40,10 +40,7 @@ impl IceTransport {
     /// 路径切换后移除旧端点：只 set 不 remove 会让路由表随抖动增长，
     /// 且旧键可能继续命中已关闭的 socket。
     pub fn remove_route(&self, peer: SocketAddr) {
-        self.routes
-            .lock()
-            .expect("ICE 路由锁中毒")
-            .remove(&peer);
+        self.routes.lock().expect("ICE 路由锁中毒").remove(&peer);
     }
 
     pub fn set_route(&self, peer: SocketAddr, ice: Arc<IceUdpSocket>) {

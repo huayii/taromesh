@@ -313,11 +313,10 @@ mod tests {
             vec!["ws.example.com".to_owned(), "api.example.com".to_owned()]
         );
         assert!(parse_extra_domains("", "bj.example.com").is_empty());
-        assert!(parse_extra_domains(
-            "bj.example.com, *.bj.example.com, , . ",
-            "bj.example.com"
-        )
-        .is_empty());
+        assert!(
+            parse_extra_domains("bj.example.com, *.bj.example.com, , . ", "bj.example.com")
+                .is_empty()
+        );
         for raw in [
             "ws.example.com",
             " ws.example.com ",

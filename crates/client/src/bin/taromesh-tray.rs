@@ -352,8 +352,8 @@ mod win {
     /// 成本可忽略，也不触碰任何数据面路径。
     unsafe fn gray_icon(source: *mut core::ffi::c_void) -> *mut core::ffi::c_void {
         use windows_sys::Win32::Graphics::Gdi::{
-            CreateBitmap, CreateDIBSection, DeleteObject, GetDC, GetDIBits, ReleaseDC,
-            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+            CreateBitmap, CreateDIBSection, DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CopyIcon, CreateIconIndirect, DestroyIcon, GetIconInfo, ICONINFO,
@@ -431,12 +431,14 @@ mod win {
         if colour.is_null() || colour_bits.is_null() {
             return CopyIcon(source);
         }
-        std::ptr::copy_nonoverlapping(
-            pixels.as_ptr(),
-            colour_bits as *mut u8,
-            pixels.len(),
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), colour_bits as *mut u8, pixels.len());
+        let mask = CreateBitmap(
+            width,
+            height,
+            1,
+            1,
+            mask_bits.as_ptr() as *const core::ffi::c_void,
         );
-        let mask = CreateBitmap(width, height, 1, 1, mask_bits.as_ptr() as *const core::ffi::c_void);
 
         let mut gray_info: ICONINFO = std::mem::zeroed();
         gray_info.fIcon = 1;
@@ -455,7 +457,6 @@ mod win {
         }
         gray
     }
-
 
     /// 依据最新状态刷新通知区图标（必要时才真正改图标）。
     unsafe fn apply_state(state: &mut State) {
@@ -1226,8 +1227,10 @@ mod icon_state {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_nanos())
                 .unwrap_or_default();
-            let dir = std::env::temp_dir()
-                .join(format!("taromesh-tray-{tag}-{}-{uniquifier}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!(
+                "taromesh-tray-{tag}-{}-{uniquifier}",
+                std::process::id()
+            ));
             match std::fs::create_dir_all(&dir) {
                 Ok(()) => Some(dir),
                 Err(error) => {
@@ -1317,9 +1320,7 @@ mod icon_state {
             struct StatusOnly;
             impl ipc::IpcHandler for StatusOnly {
                 fn handle(&self, _request: ipc::protocol::IpcRequest) -> ipc::HandlerFuture {
-                    Box::pin(async move {
-                        Ok(serde_json::json!({ "public_ip": "203.0.113.9" }))
-                    })
+                    Box::pin(async move { Ok(serde_json::json!({ "public_ip": "203.0.113.9" })) })
                 }
             }
             let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -1332,9 +1333,9 @@ mod icon_state {
                     return;
                 }
             };
-            let server = match runtime.block_on(async {
-                ipc::IpcServer::bind(&endpoint, Arc::new(StatusOnly)).await
-            }) {
+            let server = match runtime
+                .block_on(async { ipc::IpcServer::bind(&endpoint, Arc::new(StatusOnly)).await })
+            {
                 Ok(server) => server,
                 Err(error) => {
                     // 沙箱里可能建不了 socket：跳过而不是把环境限制当缺陷。
@@ -1370,7 +1371,9 @@ mod icon_state {
             let timeout = std::time::Duration::from_millis(800);
             let mut reply = None;
             for endpoint in &endpoints {
-                if let Ok(value) = ipc::client::call_once(endpoint, ipc::IpcCommand::Status, timeout).await {
+                if let Ok(value) =
+                    ipc::client::call_once(endpoint, ipc::IpcCommand::Status, timeout).await
+                {
                     reply = Some(value);
                     break;
                 }
@@ -1416,12 +1419,18 @@ mod tray_art {
     /// 取指定帧的 RGBA 像素（尺寸必须是 22 / 44 / 64）。
     pub fn rgba(frame: Frame, size: usize) -> (&'static [u8], usize) {
         let table: (&'static [u8], &'static [u8]) = match size {
-            22 => (include_bytes!("../../assets/tray-color-22.rgba"),
-                   include_bytes!("../../assets/tray-gray-22.rgba")),
-            44 => (include_bytes!("../../assets/tray-color-44.rgba"),
-                   include_bytes!("../../assets/tray-gray-44.rgba")),
-            _ => (include_bytes!("../../assets/tray-color-64.rgba"),
-                  include_bytes!("../../assets/tray-gray-64.rgba")),
+            22 => (
+                include_bytes!("../../assets/tray-color-22.rgba"),
+                include_bytes!("../../assets/tray-gray-22.rgba"),
+            ),
+            44 => (
+                include_bytes!("../../assets/tray-color-44.rgba"),
+                include_bytes!("../../assets/tray-gray-44.rgba"),
+            ),
+            _ => (
+                include_bytes!("../../assets/tray-color-64.rgba"),
+                include_bytes!("../../assets/tray-gray-64.rgba"),
+            ),
         };
         let bytes = if use_gray(frame) { table.1 } else { table.0 };
         (bytes, size)
@@ -1571,19 +1580,24 @@ mod unix_common {
             // 残留多份历史构建的 com.taromesh.client 注册（Xcode/NE 编译
             // 产物），`open -b` 会随机打开旧副本；而运行目录附近又找不到
             // client-gui（gui_candidates() 在原实现里因此静默失败）。
-            let app_bundle = std::env::current_exe()
-                .ok()
-                .and_then(|exe| exe.parent()
-                    .and_then(|macos| macos.parent())       // Contents/MacOS
+            let app_bundle = std::env::current_exe().ok().and_then(|exe| {
+                exe.parent()
+                    .and_then(|macos| macos.parent()) // Contents/MacOS
                     .and_then(|contents| contents.parent()) // TaroMeshTray.app
                     .and_then(|loginitems| loginitems.parent()) // LoginItems
-                    .and_then(|library| library.parent())   // Contents
-                    .and_then(|app| app.parent())           // TaroMesh.app
-                    .map(Path::to_path_buf));
+                    .and_then(|library| library.parent()) // Contents
+                    .and_then(|app| app.parent()) // TaroMesh.app
+                    .map(Path::to_path_buf)
+            });
             let opened = if let Some(bundle) = app_bundle.filter(|p| p.exists()) {
-                Command::new("open").arg(&bundle).status()
-                    .map(|status| status.success()).unwrap_or(false)
-            } else { false };
+                Command::new("open")
+                    .arg(&bundle)
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
             if !opened {
                 // 回退：从运行目录附近找 client-gui（绿色包直接运行形态）。
                 if let Some(gui) = gui_candidates(dir).into_iter().find(|path| path.exists()) {
@@ -2109,16 +2123,14 @@ mod macos {
             // 图标状态体检：每 2 秒一次（读 config.ini + 一次短超时 IPC）。
             if last_probe.elapsed() >= std::time::Duration::from_secs(2) {
                 last_probe = std::time::Instant::now();
-                let next = match crate::icon_state::inspect_config(
-                    &dir_for_state,
-                    &config_for_state,
-                ) {
-                    Err(problem) => crate::icon_state::TrayState::Grayed(problem),
-                    Ok(()) => match crate::icon_state::probe_online(&instance_id) {
-                        Some(true) => crate::icon_state::TrayState::Normal,
-                        _ => crate::icon_state::TrayState::Blinking,
-                    },
-                };
+                let next =
+                    match crate::icon_state::inspect_config(&dir_for_state, &config_for_state) {
+                        Err(problem) => crate::icon_state::TrayState::Grayed(problem),
+                        Ok(()) => match crate::icon_state::probe_online(&instance_id) {
+                            Some(true) => crate::icon_state::TrayState::Normal,
+                            _ => crate::icon_state::TrayState::Blinking,
+                        },
+                    };
                 if next != icon_state.get() {
                     icon_state.set(next);
                     crate::tray_log(&dir_for_state, &format!("托盘图标状态：{next:?}"));

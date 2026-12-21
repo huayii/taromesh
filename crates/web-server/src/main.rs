@@ -2260,7 +2260,12 @@ async fn peer_roles(
     Json(request): Json<PeerRolesRequest>,
 ) -> (StatusCode, Json<PeerRolesResponse>) {
     let mut peers = Vec::new();
-    for peer_id in request.peer_ids.iter().map(|id| id.trim()).filter(|id| !id.is_empty()) {
+    for peer_id in request
+        .peer_ids
+        .iter()
+        .map(|id| id.trim())
+        .filter(|id| !id.is_empty())
+    {
         match state.db.get_peer_meta(peer_id).await {
             Ok(Some(meta)) => {
                 let vip = common::policy_user_type_for_role(&meta.role) == "vip_user";
