@@ -192,6 +192,10 @@ $publicReplace = [ordered]@{
     'signal-bj.example.com'               = 'signal-bj.example.com'
     'signal-gm.example.com'               = 'signal-gm.example.com'
     'signal-hk.example.com'               = 'signal-hk.example.com'
+    'signal-pub.example.com'              = 'signal-pub.example.com'
+    'update.example.com'           = 'update.example.com'
+    # 兜底：任何残留的 *.example.com（含大小写混合）都改成示例域名。
+    'example.com'                  = 'example.com'
 }
 $textExt = @(
     ".rs", ".toml", ".md", ".txt", ".ini", ".conf", ".yml", ".yaml", ".ps1",
@@ -207,7 +211,10 @@ Get-ChildItem -LiteralPath $destPath -Recurse -File | ForEach-Object {
     $orig = $txt
     foreach ($k in $sanitizeMap.Keys) { $txt = $txt.Replace($k, $sanitizeMap[$k]) }
     # 内部域名 -> 公开示例域名（放在 sanitize 之后，确保不被内部规则抢先替换）。
-    foreach ($k in $publicReplace.Keys) { $txt = $txt.Replace($k, $publicReplace[$k]) }
+    # 忽略大小写，避免测试里的 signal-gm.example.com 这类混合大小写漏网。
+    foreach ($k in $publicReplace.Keys) {
+        $txt = [regex]::Replace($txt, [regex]::Escape($k), $publicReplace[$k], [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+    }
     # 198.18.0.X.Y 映射到 198.18.X.Y（保留网段结构，避免把不同测试网段折叠成同一个）。
     $txt = [regex]::Replace($txt, '192\.168\.(\d{1,3})\.(\d{1,3})', '198.18.$1.$2')
     $txt = $txt.Replace('198.18.0.', '198.18.0.')

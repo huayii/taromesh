@@ -1389,7 +1389,7 @@ mod custom_domain_tests {
             "signal-gm.example.com"
         ));
         assert!(domain_is_same_or_subdomain(
-            "a.b.GM.Nindeli.COM.",
+            "a.b.signal-gm.example.com.",
             "signal-gm.example.com"
         ));
         // 只是字符后缀相同但不是子域名：不能误伤。

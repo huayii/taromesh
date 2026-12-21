@@ -117,9 +117,9 @@ esac
 download_file() {
     local filename=$1
     local ispatch=$2
-    local downloadurl="http://update.nindeli.com/openwrt/${filename}"
+    local downloadurl="http://update.example.com/openwrt/${filename}"
     if [ "$ispatch" -eq "1" ]; then
-        downloadurl="http://update.nindeli.com/patches/${filename}"
+        downloadurl="http://update.example.com/patches/${filename}"
     fi
     wget -O "/tmp/${filename}" "${downloadurl}"
     if [ "$?" -ne "0" ]; then

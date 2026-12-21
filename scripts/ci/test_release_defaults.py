@@ -11,6 +11,8 @@ class ReleaseDefaultsTests(unittest.TestCase):
         block = script.split('$publicReplace = [ordered]@{', 1)[1].split('\n}', 1)[0]
         self.assertNotIn('ws.taromesh.com', block)
         self.assertIn("$communitySignal = 'wss://ws.taromesh.com/ws'", script)
+        self.assertIn('IgnoreCase', script)
+        self.assertIn("'example.com'", block)
 
     def test_appconfig_default_signal_is_community_server(self):
         src = (ROOT / 'crates/appconfig/src/lib.rs').read_text(encoding='utf-8')

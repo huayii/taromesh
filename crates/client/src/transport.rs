@@ -405,10 +405,10 @@ a=candidate:5 1 udp 2130706431 2001:db8::1 40000 typ host\r\n";
         // 注入：路由到 198.18.243.138 的源地址是 198.18.243.1。
         let refined = refine_local_ips_with(&local, &remote, |dest| {
             Some(match dest.ip() {
-                IpAddr::V4(v4) if v4.octets()[..3] == [192, 168, 243] => {
-                    IpAddr::V4(Ipv4Addr::new(192, 168, 243, 1))
+                IpAddr::V4(v4) if v4.octets()[..3] == [198, 18, 243] => {
+                    IpAddr::V4(Ipv4Addr::new(198, 18, 243, 1))
                 }
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::new(192, 168, 18, 5)),
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::new(198, 18, 18, 5)),
                 IpAddr::V6(_) => dest.ip(),
             })
         });

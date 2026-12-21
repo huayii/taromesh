@@ -2550,7 +2550,7 @@ mod tests {
 
         let blocked = vec![
             "xxxx.signal-gm.example.com".to_owned(),
-            "GM.Nindeli.com.".to_owned(),
+            "signal-gm.example.com.".to_owned(),
             "a.b.signal-gm.example.com".to_owned(),
         ];
         for domain in &blocked {
@@ -2590,10 +2590,10 @@ mod tests {
 
         // [Server] domain 与 [Http] base_domain 不同时，两者下面的名字都不能绑。
         manager.set_server_domain("signal-gm.example.com");
-        manager.set_http_domain("pub.nindeli.com");
+        manager.set_http_domain("signal-pub.example.com");
         let cross = vec![
             "x.signal-gm.example.com".to_owned(),
-            "x.pub.nindeli.com".to_owned(),
+            "x.signal-pub.example.com".to_owned(),
         ];
         assert_eq!(
             manager
