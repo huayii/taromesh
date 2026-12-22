@@ -8,40 +8,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Inspect Vercel production API base and upstream reachability
+      - name: Inspect Vercel production API base
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: |
           set -euo pipefail
           npm install --global vercel@latest >/dev/null 2>&1
-          vercel pull --yes --environment=production --token="$VERCEL_TOKEN" >/dev/null 2>&1
+          vercel env ls production --token="$VERCEL_TOKEN" 2>&1 | head -30 || true
+          rm -f .env.vercel.production
+          vercel env pull .env.vercel.production --environment=production --yes --token="$VERCEL_TOKEN" >/dev/null 2>&1 || true
+          test -f .env.vercel.production || { echo 'no env file'; exit 0; }
           node - <<'NODE'
           const fs = require('fs');
-          const path = require('path');
-          function find(dir, depth) {
-            if (depth < 0 || !fs.existsSync(dir)) return [];
-            let out = [];
-            for (const e of fs.readdirSync(dir, {withFileTypes:true})) {
-              const p = path.join(dir, e.name);
-              if (e.isDirectory()) out = out.concat(find(p, depth-1));
-              else if (e.name.includes('.env')) out.push(p);
-            }
-            return out;
+          const text = fs.readFileSync('.env.vercel.production', 'utf8');
+          const lines = text.split(String.fromCharCode(10));
+          for (const l of lines) {
+            const m = l.match(/^(?:export )?([A-Z0-9_]+)=/);
+            if (m) console.log('ENV_KEY', m[1]);
           }
-          for (const f of find('.vercel', 3)) {
-            const text = fs.readFileSync(f, 'utf8');
-            const lines = text.split(String.fromCharCode(10));
-            const line = lines.find(l => l.startsWith('TAROMESH_API_BASE_URL='));
-            if (!line) continue;
-            const val = line.slice('TAROMESH_API_BASE_URL='.length).replace(/^['"]|['"]$/g, '');
-            try {
-              const u = new URL(val);
-              console.log('API_BASE protocol=' + u.protocol + ' host=' + u.hostname + ' port=' + (u.port || '(default)') + ' path=' + u.pathname + ' len=' + val.length);
-            } catch (err) { console.log('API_BASE invalid url len=' + val.length + ' err=' + err.message); }
-          }
+          const line = lines.find(l => l.startsWith('TAROMESH_API_BASE_URL='));
+          if (!line) { console.log('NO_API_BASE'); process.exit(0); }
+          const val = line.slice('TAROMESH_API_BASE_URL='.length).replace(/^['"]|['"]$/g, '');
+          try {
+            const u = new URL(val);
+            console.log('API_BASE protocol=' + u.protocol + ' host=' + u.hostname + ' port=' + (u.port || 'default') + ' path=' + u.pathname + ' len=' + val.length);
+          } catch (err) { console.log('API_BASE invalid len=' + val.length + ' err=' + err.message); }
           NODE
-          echo '--- runner probes'
-          curl -sS --max-time 15 -o /dev/null -w 'bj7080=%{http_code} %{remote_ip}' 'https://bj.taromesh.com:7080/api/v1/update/check?platform=windows&arch=x86_64&channel=stable&current_version=0.1.4' || true
-          echo
-          curl -sS --max-time 15 -o /dev/null -w 'official=%{http_code}' 'https://update.taromesh.com/api/v1/update/check?platform=windows&arch=x86_64&channel=stable&current_version=0.1.4' || true
-          echo
