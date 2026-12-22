@@ -116,6 +116,7 @@ export type DownloadVariant =
   | "portable"
   | "run"
   | "zip"
+  | "dmg"
   | "apk"
   | "releases"
   | "store";
@@ -214,10 +215,15 @@ export const PLATFORMS: Platform[] = [
     key: "macos",
     name: "macOS",
     icon: "desktop",
-    arch: "Apple Silicon · Intel",
+    arch: "Apple Silicon · Intel x86_64",
     format: ".dmg / .zip",
     docsHref: "/docs/clients",
-    downloads: [{ variant: "releases", format: ".dmg / .zip" }],
+    downloads: [
+      { variant: "dmg", arch: "Apple Silicon", format: ".dmg", asset: `taromesh-macos-${RELEASE_VERSION}.dmg` },
+      { variant: "portable", arch: "Apple Silicon", format: ".zip", asset: `taromesh-macos-${RELEASE_VERSION}.zip` },
+      { variant: "dmg", arch: "Intel x86_64", format: ".dmg", asset: `taromesh-macos-${RELEASE_VERSION}-x86_64.dmg` },
+      { variant: "portable", arch: "Intel x86_64", format: ".zip", asset: `taromesh-macos-${RELEASE_VERSION}-x86_64.zip` },
+    ],
   },
 ];
 
