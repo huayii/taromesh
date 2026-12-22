@@ -30,8 +30,8 @@ jobs:
           }
           for (const f of find('.vercel', 3)) {
             const text = fs.readFileSync(f, 'utf8');
-            const line = text.split(/?
-/).find(l => l.startsWith('TAROMESH_API_BASE_URL='));
+            const lines = text.split(String.fromCharCode(10));
+            const line = lines.find(l => l.startsWith('TAROMESH_API_BASE_URL='));
             if (!line) continue;
             const val = line.slice('TAROMESH_API_BASE_URL='.length).replace(/^['"]|['"]$/g, '');
             try {
@@ -41,7 +41,7 @@ jobs:
           }
           NODE
           echo '--- runner probes'
-          curl -sS --max-time 15 -o /dev/null -w 'bj7080=%{http_code} %{remote_ip}
-' 'https://bj.taromesh.com:7080/api/v1/update/check?platform=windows&arch=x86_64&channel=stable&current_version=0.1.4' || true
-          curl -sS --max-time 15 -o /dev/null -w 'official=%{http_code}
-' 'https://update.taromesh.com/api/v1/update/check?platform=windows&arch=x86_64&channel=stable&current_version=0.1.4' || true
+          curl -sS --max-time 15 -o /dev/null -w 'bj7080=%{http_code} %{remote_ip}' 'https://bj.taromesh.com:7080/api/v1/update/check?platform=windows&arch=x86_64&channel=stable&current_version=0.1.4' || true
+          echo
+          curl -sS --max-time 15 -o /dev/null -w 'official=%{http_code}' 'https://update.taromesh.com/api/v1/update/check?platform=windows&arch=x86_64&channel=stable&current_version=0.1.4' || true
+          echo
