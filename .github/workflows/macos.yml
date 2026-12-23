@@ -104,8 +104,9 @@ jobs:
           export TAROMESH_APP_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"
           if [ -n "$TAROMESH_SIGN_IDENTITY" ]; then
             if [ -n "$NOTARY_APP_PASSWORD" ]; then
-              xcrun notarytool store-credentials taromesh-notary --apple-id "$NOTARY_APPLE_ID" --team-id "$TAROMESH_TEAM_ID" --password "$NOTARY_APP_PASSWORD" --keychain build.keychain 2>/dev/null || true
-              export TAROMESH_NOTARY_PROFILE=taromesh-notary
+              if xcrun notarytool store-credentials taromesh-notary --apple-id "$NOTARY_APPLE_ID" --team-id "$TAROMESH_TEAM_ID" --password "$NOTARY_APP_PASSWORD" --keychain build.keychain 2>/dev/null; then
+                export TAROMESH_NOTARY_PROFILE=taromesh-notary
+              fi
             fi
             bash scripts/package.macos.sh
             cp dist-macos/TaroMesh-*.dmg "$out/taromesh-macos-x86_64-$ver.dmg"

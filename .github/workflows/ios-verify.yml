@@ -1,0 +1,27 @@
+name: iOS simulator verify
+
+on:
+  workflow_dispatch:
+
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: aarch64-apple-ios-sim
+      - name: Install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+      - name: Build Rust iOS simulator library
+        run: |
+          set -euo pipefail
+          PLATFORM_NAME=iphonesimulator CURRENT_ARCH=arm64 CONFIGURATION=Release bash scripts/build-ios-lib.sh
+      - name: Build iOS app for simulator
+        run: |
+          set -euo pipefail
+          (cd ios/xcode-ios && xcodegen generate)
+          xcodebuild -project ios/xcode-ios/TaroMeshIOS.xcodeproj -scheme TaroMeshIOS -configuration Release -destination 'generic/platform=iOS Simulator' -derivedDataPath /tmp/taromesh-ios-dd CODE_SIGNING_ALLOWED=NO build
