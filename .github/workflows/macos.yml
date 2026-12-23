@@ -88,7 +88,7 @@ jobs:
           app_dir="client-gui/src-tauri/target/release/bundle/macos"
           rm -rf "$app_dir/TaroMesh.app" /tmp/taromesh-template.zip /tmp/taromesh-template
           mkdir -p "$app_dir"
-          curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/taromesh-macos-x86_64-$ver.zip" -o /tmp/taromesh-template.zip
+          curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/taromesh-macos-$ver-x86_64.zip" -o /tmp/taromesh-template.zip
           ditto -x -k /tmp/taromesh-template.zip /tmp/taromesh-template
           app="$(find /tmp/taromesh-template -maxdepth 2 -name 'TaroMesh.app' -print -quit)"
           [ -n "$app" ] || { echo "TaroMesh.app template missing"; exit 1; }
