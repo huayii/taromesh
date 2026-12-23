@@ -1,27 +1,56 @@
-name: iOS simulator verify
+name: Patch macOS bundle
 
 on:
   workflow_dispatch:
   push:
     branches: [ops/ios-verify]
 
+permissions:
+  contents: read
+
 jobs:
-  ios:
+  patch:
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Restore Developer ID certificate
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [ -n "$MACOS_CERT_P12" ] || { echo 'missing MACOS_CERT_P12'; exit 1; }
+          echo "$MACOS_CERT_P12" | base64 -d > "$HOME/cert.p12"
+          security create-keychain -p taromesh-ci build.keychain || true
+          security default-keychain -s build.keychain || true
+          security unlock-keychain -p taromesh-ci build.keychain
+          security import "$HOME/cert.p12" -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k taromesh-ci build.keychain
+          rm -f "$HOME/cert.p12"
+      - name: Patch app bundle and re-sign
+        run: |
+          set -euo pipefail
+          REPO="$PWD"
+          mkdir -p staging/dmgroot
+          curl -fL 'https://github.com/huayii/taromesh/releases/download/v0.1.4/taromesh-macos-x86_64-0.1.4.zip' -o staging/in.zip
+          ditto -x -k staging/in.zip staging/appdir
+          APP="staging/appdir/TaroMesh.app"
+          [ -d "$APP/Contents/Library/SystemExtensions/TaroMeshNE.systemextension" ] || { echo 'system extension missing'; exit 1; }
+          rm -rf "$APP/Contents/PlugIns"
+          ID="$(security find-identity -v -p codesigning build.keychain | grep 'Developer ID Application' | head -1 | sed 's/.*"\(.*\)"/\1/')"
+          [ -n "$ID" ] || { echo 'no Developer ID identity'; exit 1; }
+          codesign --force --options runtime --timestamp --entitlements "$REPO/ios/xcode/TaroMeshApp.entitlements" --sign "$ID" "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          test ! -d "$APP/Contents/PlugIns"
+          ditto -c -k --keepParent "$APP" macos-fixed.zip
+          cp -R "$APP" staging/dmgroot/TaroMesh.app
+          ln -s /Applications staging/dmgroot/Applications
+          hdiutil create -volname TaroMesh -srcfolder staging/dmgroot -ov -format UDZO macos-fixed.dmg
+          ls -lh macos-fixed.zip macos-fixed.dmg
+      - uses: actions/upload-artifact@v4
         with:
-          targets: aarch64-apple-ios-sim
-      - name: Install xcodegen
-        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
-      - name: Build Rust iOS simulator library
-        run: |
-          set -euo pipefail
-          PLATFORM_NAME=iphonesimulator CURRENT_ARCH=arm64 CONFIGURATION=Release bash scripts/build-ios-lib.sh
-      - name: Build iOS app for simulator
-        run: |
-          set -euo pipefail
-          (cd ios/xcode-ios && xcodegen generate)
-          xcodebuild -project ios/xcode-ios/TaroMeshIOS.xcodeproj -scheme TaroMeshIOS -configuration Release -destination 'generic/platform=iOS Simulator' ARCHS=arm64 ONLY_ACTIVE_ARCH=YES -derivedDataPath /tmp/taromesh-ios-dd CODE_SIGNING_ALLOWED=NO build
+          name: fixed-macos
+          path: |
+            macos-fixed.zip
+            macos-fixed.dmg
