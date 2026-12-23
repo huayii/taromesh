@@ -111,7 +111,8 @@ async fn handle(
             .is_some_and(|name| name.trim().trim_end_matches('.') == base);
     if sni.is_some() && !(sni_is_base && turn_internal.is_some()) {
         // 有 SNI 且既不是 TURN 主机名也不是需要嗅探的裸 base_domain：按 HTTPS 反向代理处理。
-        return http::proxy_http_for_peer(tls, manager, base_domain, Vec::new(), Some(peer_ip)).await;
+        return http::proxy_http_for_peer(tls, manager, base_domain, Vec::new(), Some(peer_ip))
+            .await;
     }
 
     // 无 SNI（如 `turns:<ip>:443`）或 SNI 等于裸 base_domain（如 `turns:<base_domain>:8443`）：

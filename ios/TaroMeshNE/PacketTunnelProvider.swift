@@ -183,6 +183,16 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         #endif
         let configPath = TaroMeshAppGroup.configURL?.path ?? ""
+        // 设备信息采集（注册时上报）：系统版本/应用版本由宿主平台提供。
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        setenv(
+            "TAROMESH_DEVICE_OS_VERSION",
+            "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
+            1
+        )
+        if let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            setenv("TAROMESH_APP_VERSION", appVersion, 1)
+        }
         // 让 Rust 守护进程的 IPC/启动错误与系统首选语言一致。
         let languageTag = Locale.preferredLanguages.first ?? "en"
         languageTag.withCString { taromesh_ios_set_language($0) }

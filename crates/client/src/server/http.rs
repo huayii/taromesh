@@ -48,6 +48,7 @@ pub async fn serve(listener: TcpListener, manager: ServiceManager, base_domain: 
 }
 
 /// 在一个已建立（或已终止 TLS）的字节流上完成一次 HTTP 反向代理。
+#[cfg(test)]
 pub async fn proxy_http<S>(stream: S, manager: &ServiceManager, base_domain: &str) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -56,8 +57,9 @@ where
 }
 
 /// 同 [`proxy_http`]，但允许调用方已经读过一段字节（协议嗅探）。
+#[cfg(test)]
 pub async fn proxy_http_with_prefix<S>(
-    mut stream: S,
+    stream: S,
     manager: &ServiceManager,
     base_domain: &str,
     prefix: Vec<u8>,

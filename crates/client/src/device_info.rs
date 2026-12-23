@@ -13,10 +13,20 @@ pub fn current() -> ClientDeviceInfo {
 }
 
 pub fn collect() -> ClientDeviceInfo {
+    let app_version = std::env::var("TAROMESH_APP_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let os_version = std::env::var("TAROMESH_DEVICE_OS_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| os_version());
     ClientDeviceInfo {
-        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        app_version,
         os_name: os_name().to_owned(),
-        os_version: os_version(),
+        os_version,
         mac_address: mac_address().unwrap_or_default(),
     }
 }
@@ -58,7 +68,10 @@ fn os_version() -> String {
         let mut info: OSVERSIONINFOW = std::mem::zeroed();
         info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
         if get_version(&mut info) == 0 {
-            format!("{}.{}.{}", info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber)
+            format!(
+                "{}.{}.{}",
+                info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber
+            )
         } else {
             String::new()
         }
@@ -67,12 +80,12 @@ fn os_version() -> String {
 
 #[cfg(windows)]
 fn mac_address() -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
         GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
     };
     use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
-    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
 
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size = 0u32;
@@ -123,7 +136,8 @@ fn mac_address() -> Option<String> {
         if interface.is_loopback() {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(format!("/sys/class/net/{}/address", interface.name))
+        let Ok(text) =
+            std::fs::read_to_string(format!("/sys/class/net/{}/address", interface.name))
         else {
             continue;
         };
@@ -166,7 +180,11 @@ fn mac_address() -> Option<String> {
                             6,
                         );
                         if bytes != [0; 6] {
-                            let mac = bytes.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
+                            let mac = bytes
+                                .iter()
+                                .map(|b| format!("{b:02X}"))
+                                .collect::<Vec<_>>()
+                                .join(":");
                             if name.starts_with("en") {
                                 result = Some(mac);
                                 break;
@@ -201,12 +219,18 @@ fn normalize_mac(raw: &str) -> Option<String> {
         return None;
     }
     let upper = compact.to_ascii_uppercase();
-    Some((0..6).map(|i| &upper[i * 2..i * 2 + 2]).collect::<Vec<_>>().join(":"))
+    Some(
+        (0..6)
+            .map(|i| &upper[i * 2..i * 2 + 2])
+            .collect::<Vec<_>>()
+            .join(":"),
+    )
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
 fn os_version() -> String {
-    #[cfg(target_os = "android")] {
+    #[cfg(target_os = "android")]
+    {
         if let Ok(output) = std::process::Command::new("getprop")
             .arg("ro.build.version.release")
             .output()
@@ -234,29 +258,9 @@ fn os_version() -> String {
     kernel_release()
 }
 
-#[cfg(all(unix, target_os = "ios"))]
+#[cfg(target_os = "ios")]
 fn os_version() -> String {
-    use std::ffi::{c_char, c_void, CStr};
-    type Msg = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
-    unsafe {
-        let class = objc_getClass(b"NSProcessInfo\0".as_ptr() as *const c_char);
-        let selector = sel_registerName(b"processInfo\0".as_ptr() as *const c_char);
-        if class.is_null() || selector.is_null() {
-            return kernel_release();
-        }
-        let msg: Msg = std::mem::transmute(objc_msgSend as *const c_void);
-        let info = msg(class, selector);
-        let version_sel = sel_registerName(b"operatingSystemVersionString\0".as_ptr() as *const c_char);
-        let utf8_sel = sel_registerName(b"UTF8String\0".as_ptr() as *const c_char);
-        let version = msg(info, version_sel);
-        let utf8 = msg(version, utf8_sel);
-        if utf8.is_null() {
-            return kernel_release();
-        }
-        let text = CStr::from_ptr(utf8 as *const c_char).to_string_lossy();
-        // 形如 "Version 18.1.1 (Build 22B91)"：保留完整信息即可。
-        text.trim().to_owned()
-    }
+    kernel_release()
 }
 
 #[cfg(unix)]
@@ -274,13 +278,6 @@ fn kernel_release() -> String {
     }
 }
 
-#[cfg(target_os = "ios")]
-extern "C" {
-    fn objc_getClass(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
-    fn sel_registerName(name: *const std::ffi::c_char) -> *mut std::ffi::c_void;
-    fn objc_msgSend();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,7 +292,10 @@ mod tests {
 
     #[test]
     fn normalizes_mac_or_skips_placeholder() {
-        assert_eq!(normalize_mac("aa-bb-cc-dd-ee-ff"), Some("AA:BB:CC:DD:EE:FF".into()));
+        assert_eq!(
+            normalize_mac("aa-bb-cc-dd-ee-ff"),
+            Some("AA:BB:CC:DD:EE:FF".into())
+        );
         assert_eq!(normalize_mac("00:00:00:00:00:00"), None);
         assert_eq!(normalize_mac("not-a-mac"), None);
     }

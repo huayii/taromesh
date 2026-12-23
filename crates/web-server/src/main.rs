@@ -4472,10 +4472,14 @@ async fn peers_snapshot(state: &AppState, only_account: Option<&str>) -> Vec<Pee
                 services: meta.services,
                 node_type: default_node_type(),
                 account: account.unwrap_or_default(),
-                app_version: device.map(|row| row.app_version.clone()).unwrap_or_default(),
+                app_version: device
+                    .map(|row| row.app_version.clone())
+                    .unwrap_or_default(),
                 os_name: device.map(|row| row.os_name.clone()).unwrap_or_default(),
                 os_version: device.map(|row| row.os_version.clone()).unwrap_or_default(),
-                mac_address: device.map(|row| row.mac_address.clone()).unwrap_or_default(),
+                mac_address: device
+                    .map(|row| row.mac_address.clone())
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -9216,6 +9220,48 @@ mod tests {
         let records = state.db.list_peers().await?;
         assert_eq!(records.len(), 1, "上下线必须覆盖同一行");
         assert!(!records[0].is_online);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_device_metadata_is_exposed_in_peer_snapshot() -> anyhow::Result<()> {
+        let state = AppState::test().await;
+        let _ = peer_event(
+            State(state.clone()),
+            Json(PeerStateEvent {
+                peer_id: "device-peer".into(),
+                remote_ip: "203.0.113.20".into(),
+                is_online: true,
+                connected_at: 1_700_000_300,
+                signal_id: String::new(),
+            }),
+        )
+        .await;
+        let (status, Json(response)) = peer_device(
+            State(state.clone()),
+            Json(PeerDeviceRequest {
+                peer_id: "device-peer".into(),
+                device: common::ClientDeviceInfo {
+                    app_version: "0.1.4".into(),
+                    os_name: "Windows".into(),
+                    os_version: "10.0.26100".into(),
+                    mac_address: "AA:BB:CC:DD:EE:FF".into(),
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(response.success);
+        let Json(peers) = get_peers(State(state)).await;
+        let peer = peers
+            .iter()
+            .find(|peer| peer.peer_id == "device-peer")
+            .expect("节点应在快照中");
+        assert_eq!(peer.public_address, "203.0.113.20");
+        assert_eq!(peer.app_version, "0.1.4");
+        assert_eq!(peer.os_name, "Windows");
+        assert_eq!(peer.os_version, "10.0.26100");
+        assert_eq!(peer.mac_address, "AA:BB:CC:DD:EE:FF");
         Ok(())
     }
 

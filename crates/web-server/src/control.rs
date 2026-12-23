@@ -46,11 +46,7 @@ pub async fn ws_handler(
     let remote_ip = connect
         .map(|axum::extract::ConnectInfo(addr)| {
             let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-            common::resolve_client_ip(
-                addr.ip(),
-                header("x-forwarded-for"),
-                header("x-real-ip"),
-            )
+            common::resolve_client_ip(addr.ip(), header("x-forwarded-for"), header("x-real-ip"))
         })
         .unwrap_or_default();
     ws.on_upgrade(move |socket| handle_socket(socket, state, remote_ip))
