@@ -396,7 +396,7 @@ private fun ConnectedView(
         Box(
             Modifier
                 .fillMaxSize()
-            .pointerInput(remoteWidth, remoteHeight) {
+            .pointerInput(viewportWidth, viewportHeight, remoteWidth, remoteHeight) {
                 val viewportWidth = size.width.toFloat().coerceAtLeast(1f)
                 val viewportHeight = size.height.toFloat().coerceAtLeast(1f)
                 val base = RdpViewport.fit(

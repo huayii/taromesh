@@ -1156,7 +1156,6 @@ dependencies = [
  "ipnetwork",
  "jni 0.21.1",
  "ksni",
- "libc",
  "md-5",
  "mime_guess",
  "muda",

@@ -157,9 +157,40 @@ fn mac_address() -> Option<String> {
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 fn mac_address() -> Option<String> {
+    #[repr(C)]
+    struct IfAddrs {
+        ifa_next: *mut IfAddrs,
+        ifa_name: *const std::ffi::c_char,
+        ifa_flags: u32,
+        ifa_addr: *const SockAddr,
+        ifa_netmask: *const SockAddr,
+        ifa_dstaddr: *const SockAddr,
+        ifa_data: *mut std::ffi::c_void,
+    }
+    #[repr(C)]
+    struct SockAddr {
+        sa_len: u8,
+        sa_family: u8,
+        sa_data: [i8; 14],
+    }
+    #[repr(C)]
+    struct SockAddrDl {
+        sdl_len: u8,
+        sdl_family: u8,
+        sdl_index: u16,
+        sdl_type: u8,
+        sdl_nlen: u8,
+        sdl_alen: u8,
+        sdl_slen: u8,
+        sdl_data: [i8; 12],
+    }
+    extern "C" {
+        fn getifaddrs(ifap: *mut *mut IfAddrs) -> i32;
+        fn freeifaddrs(ifa: *mut IfAddrs);
+    }
     unsafe {
-        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut head) != 0 {
+        let mut head: *mut IfAddrs = std::ptr::null_mut();
+        if getifaddrs(&mut head) != 0 {
             return None;
         }
         let mut current = head;
@@ -167,16 +198,20 @@ fn mac_address() -> Option<String> {
         let mut result = None;
         while !current.is_null() {
             let ifa = &*current;
-            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family == libc::AF_LINK as u8 {
-                let sdl = ifa.ifa_addr as *const libc::sockaddr_dl;
+            // Darwin AF_LINK = 18.
+            if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family == 18 {
+                let sdl = ifa.ifa_addr as *const SockAddrDl;
                 let len = (*sdl).sdl_alen as usize;
                 if len == 6 {
-                    let name = std::ffi::CStr::from_ptr((*sdl).sdl_data.as_ptr())
-                        .to_string_lossy()
-                        .to_string();
-                    if !name.starts_with("lo") {
+                    let name_len = ((*sdl).sdl_nlen as usize).min((*sdl).sdl_data.len());
+                    let name = std::slice::from_raw_parts(
+                        (*sdl).sdl_data.as_ptr() as *const u8,
+                        name_len,
+                    );
+                    if !name.starts_with(b"lo") {
                         let bytes = std::slice::from_raw_parts(
-                            (*sdl).sdl_data.as_ptr().add((*sdl).sdl_nlen as usize) as *const u8,
+                            ((*sdl).sdl_data.as_ptr() as *const u8)
+                                .add((*sdl).sdl_nlen as usize),
                             6,
                         );
                         if bytes != [0; 6] {
@@ -185,7 +220,7 @@ fn mac_address() -> Option<String> {
                                 .map(|b| format!("{b:02X}"))
                                 .collect::<Vec<_>>()
                                 .join(":");
-                            if name.starts_with("en") {
+                            if name.starts_with(b"en") {
                                 result = Some(mac);
                                 break;
                             }
@@ -196,7 +231,7 @@ fn mac_address() -> Option<String> {
             }
             current = (*current).ifa_next;
         }
-        libc::freeifaddrs(head);
+        freeifaddrs(head);
         result.or(fallback)
     }
 }
@@ -263,13 +298,35 @@ fn os_version() -> String {
     kernel_release()
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn kernel_release() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|value| value.trim().to_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn kernel_release() -> String {
+    #[repr(C)]
+    struct Utsname {
+        sysname: [u8; 256],
+        nodename: [u8; 256],
+        release: [u8; 256],
+        version: [u8; 256],
+        machine: [u8; 256],
+    }
+    extern "C" {
+        fn uname(name: *mut Utsname) -> i32;
+    }
     unsafe {
-        let mut name: libc::utsname = std::mem::zeroed();
-        if libc::uname(&mut name) == 0 {
-            std::ffi::CStr::from_ptr(name.release.as_ptr())
-                .to_string_lossy()
+        let mut name: Utsname = std::mem::zeroed();
+        if uname(&mut name) == 0 {
+            let end = name
+                .release
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(name.release.len());
+            String::from_utf8_lossy(&name.release[..end])
                 .trim()
                 .to_owned()
         } else {

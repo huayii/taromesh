@@ -151,10 +151,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# 设备信息采集（仅 Unix）：uname / getifaddrs（macOS/iOS 的 MAC 地址）。
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [features]
 # 远程桌面（`rdp` crate，含 host 捕获/注入）。默认开启；所有桌面/移动端都带。
 # OpenWrt 目标用 `--no-default-features --features openwrt` 关闭整条 RDP：

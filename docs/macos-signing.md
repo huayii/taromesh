@@ -173,8 +173,12 @@ systemextensionsctl list | grep com.taromesh.client.ne
   `TaroMeshHost.app` 做一次激活验证）。
 - **已创建 profile**（2026-11-12）：`~/taromesh-profiles/TaroMeshClient.provisionprofile`
   与 `TaroMeshNE.provisionprofile`；Developer ID 签名已通过。
-- **`system-extension.install` 受限 entitlement**：当前 profile 不包含它。
-  带上它签名会导致 App 启动被 AMFI 拒绝（`launchd job spawn failed`，
-  POSIX 162）。分发版暂不携带；要让宿主 App 自己安装 NE，需要 Apple
-  批准该 entitlement 后重新生成 profile，并在
-  `ios/xcode/TaroMeshApp.entitlements` 里加回。
+- **2026-12-23 修复**：已在 App ID `com.taromesh.client` 启用
+  `SYSTEM_EXTENSION_INSTALL` capability，并重新生成两份 Developer ID
+  provisioning profile（`TaroMeshClientDevID20261223` /
+  `TaroMeshNEDevID20261223`）。分发版恢复为真正的
+  `TaroMeshNE.systemextension`（`CFBundlePackageType=SYSX`，`main.swift`
+  调用 `NEProvider.startSystemExtensionMode()`），宿主 App 带
+  `com.apple.developer.system-extension.install` entitlement。
+  旧版 App Extension（`.appex`）+ `packet-tunnel-provider-systemextension`
+  profile 的组合会被系统拒绝加载，表现为界面一直“网络扩展启动中/重新连接中”。
