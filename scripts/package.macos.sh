@@ -198,6 +198,8 @@ cp "$HELPER_DIR/libTaroMeshNEHelper.dylib" "$STAGE/Contents/Frameworks/libTaroMe
 RES_DIR="$STAGE/Contents/Resources/taromesh"
 SERVICE_DIR="$RES_DIR/service"
 mkdir -p "$SERVICE_DIR/certs" "$SERVICE_DIR/rdp-shared" "$NE_DEST"
+rm -rf "$STAGE/Contents/PlugIns" "$STAGE/Contents/Library/SystemExtensions"
+mkdir -p "$NE_DEST"
 for bin in client clientd ipc-probe rdp-probe service-installer taromesh-tray taromesh-input; do
   cp "$SRC/target/release/$bin" "$SERVICE_DIR/$bin"
   chmod +x "$SERVICE_DIR/$bin"

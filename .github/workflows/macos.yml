@@ -93,6 +93,9 @@ jobs:
           app="$(find /tmp/taromesh-template -maxdepth 2 -name 'TaroMesh.app' -print -quit)"
           [ -n "$app" ] || { echo "TaroMesh.app template missing"; exit 1; }
           cp -R "$app" "$app_dir/TaroMesh.app"
+          # 模板来自旧版发布包，可能残留旧的 App Extension；只保留新的
+          # System Extension，避免 PlugInKit 命中旧 .appex。
+          rm -rf "$app_dir/TaroMesh.app/Contents/PlugIns"
           gui="client-gui/src-tauri/target/release/client-gui"
           [ -f "$gui" ] || { echo "fresh client-gui binary missing: $gui"; exit 1; }
           cp "$gui" "$app_dir/TaroMesh.app/Contents/MacOS/client-gui"
