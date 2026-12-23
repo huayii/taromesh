@@ -1,6 +1,9 @@
 //! Input injection for the `_rdp` host.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use anyhow::{Context, Result};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
@@ -92,7 +95,8 @@ pub fn accessibility_trusted() -> bool {
 /// 请求辅助功能授权（首次会弹系统框），返回请求后的状态。
 #[cfg(target_os = "macos")]
 pub fn ensure_accessibility() -> bool {
-    if !ax_trusted() {
+    static PROMPTED: AtomicBool = AtomicBool::new(false);
+    if !ax_trusted() && !PROMPTED.swap(true, Ordering::Relaxed) {
         request_accessibility();
     }
     ax_trusted()
@@ -114,7 +118,9 @@ pub fn run_helper(socket_path: &str) -> Result<(), String> {
     let _ = std::fs::remove_file(socket_path);
     let listener = UnixListener::bind(socket_path)
         .map_err(|error| format!("绑定 {socket_path} 失败：{error}"))?;
-    let trusted = ensure_accessibility();
+    // 不在这里弹辅助功能授权：只有真正收到远端控制事件时才按需请求。
+    std::env::set_var("TAROMESH_INPUT_HELPER_PROCESS", "1");
+    let trusted = ax_trusted();
     let status_path = std::path::Path::new(socket_path).with_file_name("input-helper.status");
     let _ = std::fs::write(
         &status_path,
@@ -138,6 +144,12 @@ pub fn run_helper(socket_path: &str) -> Result<(), String> {
             }
             match serde_json::from_str::<HelperRequest>(&line) {
                 Ok(HelperRequest::Event { event }) => {
+                    if !ax_trusted() {
+                        let _ = ensure_accessibility();
+                    }
+                    if !ax_trusted() {
+                        continue;
+                    }
                     if let Err(error) = injector.apply(&event) {
                         tracing::warn!(%error, "键鼠注入失败");
                     }
@@ -240,7 +252,7 @@ impl InputInjector {
         #[cfg(target_os = "macos")]
         {
             // appex 自己的签名标识是 com.taromesh.client.ne：TCC 的辅助功能
-            if !ax_trusted() {
+            if std::env::var_os("TAROMESH_INPUT_HELPER_PROCESS").is_none() && !ax_trusted() {
                 if let Some(client) = HelperClient::connect() {
                     tracing::info!(
                         "键鼠注入已委托给 taromesh-input 助手（appex 自身无辅助功能授权）"
@@ -258,7 +270,6 @@ impl InputInjector {
                         last_point: None,
                     });
                 }
-                request_accessibility();
             }
         }
         let kind = platform::ensure_graphical_session();

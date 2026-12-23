@@ -1,6 +1,6 @@
 //! HTTP/1.1 反向代理：按 Host 中的 CNAME 前缀路由到发布方回环后端。
 
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use anyhow::{anyhow, Result};
 use tokio::{
@@ -25,7 +25,15 @@ pub async fn serve(listener: TcpListener, manager: ServiceManager, base_domain: 
                 let manager = manager.clone();
                 let base_domain = base_domain.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = proxy_http(stream, &manager, &base_domain).await {
+                    if let Err(error) = proxy_http_for_peer(
+                        stream,
+                        &manager,
+                        &base_domain,
+                        Vec::new(),
+                        Some(peer.ip()),
+                    )
+                    .await
+                    {
                         debug!(%peer, %error, "HTTP 代理连接结束");
                     }
                 });
@@ -53,6 +61,23 @@ pub async fn proxy_http_with_prefix<S>(
     manager: &ServiceManager,
     base_domain: &str,
     prefix: Vec<u8>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    proxy_http_for_peer(stream, manager, base_domain, prefix, None).await
+}
+
+/// 反向代理请求，并把观察到的真实客户端 IP 写入转发头。
+///
+/// 自定义域名（ws.taromesh.com 等）由本机 clientd 的 443 入口终止 TLS 后，
+/// 再回环到 Signal 的 127.0.0.1:8081；没有这个头时后端只能看到 127.0.0.1。
+pub async fn proxy_http_for_peer<S>(
+    mut stream: S,
+    manager: &ServiceManager,
+    base_domain: &str,
+    prefix: Vec<u8>,
+    client_ip: Option<IpAddr>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -106,12 +131,51 @@ where
         }
     };
 
-    // 把已读的请求头原样送进后端，再进入双向透传。
+    // 覆盖客户端自带的转发头，防止伪造来源 IP。
+    if let Some(ip) = client_ip {
+        rewrite_forwarded_ip_header(&mut request, header_len, ip);
+    }
     backend.write_all(&request).await?;
     let (from_client, from_backend) =
         tokio::io::copy_bidirectional(&mut stream, &mut backend).await?;
     debug!(%cname, port, from_client, from_backend, "HTTP 代理会话结束");
     Ok(())
+}
+
+/// 去掉客户端自带的 X-Forwarded-For / X-Real-IP，写入代理实际观察到的 IP。
+fn rewrite_forwarded_ip_header(request: &mut Vec<u8>, header_len: usize, ip: IpAddr) {
+    if header_len < 4 || header_len > request.len() {
+        return;
+    }
+    let Ok(text) = std::str::from_utf8(&request[..header_len]) else {
+        return;
+    };
+    let Some(text) = text.strip_suffix("\r\n\r\n") else {
+        return;
+    };
+    let mut lines = text.split("\r\n");
+    let Some(request_line) = lines.next() else {
+        return;
+    };
+    let mut rebuilt = String::with_capacity(text.len() + 96);
+    rebuilt.push_str(request_line);
+    rebuilt.push_str("\r\n");
+    for line in lines {
+        let name = line.split_once(':').map(|(name, _)| name.trim());
+        if name.is_some_and(|name| {
+            name.eq_ignore_ascii_case("x-forwarded-for")
+                || name.eq_ignore_ascii_case("x-real-ip")
+                || name.eq_ignore_ascii_case("forwarded")
+        }) {
+            continue;
+        }
+        rebuilt.push_str(line);
+        rebuilt.push_str("\r\n");
+    }
+    rebuilt.push_str(&format!("X-Forwarded-For: {ip}\r\nX-Real-IP: {ip}\r\n\r\n"));
+    let mut replaced = rebuilt.into_bytes();
+    replaced.extend_from_slice(&request[header_len..]);
+    *request = replaced;
 }
 
 /// 读到 HTTP 请求头结束（`\r\n\r\n`），返回头部字节数（含空行）。
@@ -230,7 +294,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{cname_from_host, find_header_end, header_host, host_without_port};
+    use super::{
+        cname_from_host, find_header_end, header_host, host_without_port,
+        rewrite_forwarded_ip_header,
+    };
 
     #[test]
     fn host_without_port_normalizes_hosts() {
@@ -285,6 +352,22 @@ mod tests {
     fn finds_header_terminator() {
         assert_eq!(find_header_end(b"GET / HTTP/1.1\r\n\r\nbody"), Some(18));
         assert_eq!(find_header_end(b"GET / HTTP/1.1\r\n"), None);
+    }
+
+    #[test]
+    fn overwrites_spoofed_forwarded_headers_but_keeps_body() {
+        let mut request = b"GET /ws HTTP/1.1\r\nHost: ws.example.com\r\nX-Forwarded-For: 1.2.3.4\r\nX-Real-IP: 5.6.7.8\r\nContent-Length: 4\r\n\r\nbody".to_vec();
+        let header_len = find_header_end(&request).expect("header end");
+        rewrite_forwarded_ip_header(
+            &mut request,
+            header_len,
+            "198.51.100.9".parse().expect("ip"),
+        );
+        let text = String::from_utf8(request).expect("utf8");
+        assert!(!text.contains("1.2.3.4"));
+        assert!(!text.contains("5.6.7.8"));
+        assert!(text.contains("X-Forwarded-For: 198.51.100.9\r\n"));
+        assert!(text.ends_with("\r\n\r\nbody"));
     }
 
     #[tokio::test]

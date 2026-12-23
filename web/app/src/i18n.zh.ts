@@ -86,6 +86,10 @@ export const ZH: Record<string, string> = {
   // Peer 列表
   "Polling endpoint: /api/v1/peers": "轮询接口：/api/v1/peers",
   "Public address/Tunnel": "公网地址/隧道",
+  "App version": "APP 版本",
+  "Operating system": "操作系统",
+  "OS version": "系统版本",
+  "MAC address": "MAC 地址",
   "Current policy": "当前策略",
   "User: {account}": "用户：{account}",
   "Disconnect": "断开",

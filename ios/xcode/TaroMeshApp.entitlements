@@ -5,14 +5,12 @@
 	<!-- Tauri 宿主 App 的 entitlements（Developer ID 分发用）。
 	     与 TaroMeshHost 的差异：不加 app-sandbox —— GUI 要拉起/管理
 	     service/ 下的守护进程、写安装目录，沙箱会直接挡住。
-	     下面两项是 NE 模式的最低要求：
+	     下面三项是 System Extension 模式的最低要求：
+	       * system-extension.install：允许提交 OSSystemExtensionRequest；
 	       * networkextension(packet-tunnel-provider-systemextension)：允许管理 VPN 配置；
-	       * application-groups：与 NE 共享 group.com.taromesh 容器。
-	     暂不包含 com.apple.developer.system-extension.install：
-	     它是受限 entitlement，必须出现在 Developer ID provisioning profile 里；
-	     当前 profile 没有它，带上会导致 App 启动被 AMFI 拒绝
-	     （launchd job spawn failed）。等 Apple 批准/后台 profile 加入后，
-	     再把这一项和 OSSystemExtensionRequest 激活调用一起打开。 -->
+	       * application-groups：与 NE 共享 group.com.taromesh 容器。 -->
+	<key>com.apple.developer.system-extension.install</key>
+	<true/>
 	<key>com.apple.developer.networking.networkextension</key>
 	<array>
 		<string>packet-tunnel-provider-systemextension</string>

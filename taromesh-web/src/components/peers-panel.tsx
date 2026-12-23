@@ -97,6 +97,10 @@ export function PeersPanel({ initial }: { initial: AccountPeersResponse }) {
                 <th className="px-5 py-3 font-medium">状态</th>
                 <th className="px-5 py-3 font-medium">最近在线</th>
                 <th className="px-5 py-3 font-medium">地址</th>
+                <th className="px-5 py-3 font-medium">APP 版本</th>
+                <th className="px-5 py-3 font-medium">操作系统</th>
+                <th className="px-5 py-3 font-medium">系统版本</th>
+                <th className="px-5 py-3 font-medium">MAC 地址</th>
                 <th className="px-5 py-3 font-medium">类型</th>
                 <th className="px-5 py-3 font-medium text-right">操作</th>
               </tr>
@@ -123,6 +127,12 @@ export function PeersPanel({ initial }: { initial: AccountPeersResponse }) {
                   </td>
                   <td className="px-5 py-3 text-slate-400">{formatLastSeen(peer.last_seen)}</td>
                   <td className="px-5 py-3 text-slate-400">{peer.remote_ip || "—"}</td>
+                  <td className="px-5 py-3 text-slate-400">{peer.app_version || "—"}</td>
+                  <td className="px-5 py-3 text-slate-400">{peer.os_name || "—"}</td>
+                  <td className="px-5 py-3 text-slate-400">{peer.os_version || "—"}</td>
+                  <td className="px-5 py-3 font-mono text-xs text-slate-400">
+                    {peer.mac_address || "—"}
+                  </td>
                   <td className="px-5 py-3 text-slate-400">
                     {peer.node_type === "server" ? "服务节点" : "普通节点"}
                   </td>

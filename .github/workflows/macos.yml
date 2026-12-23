@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.ref }}
       - uses: pnpm/action-setup@v4
         with:
           version: 12.16.1
@@ -40,10 +40,42 @@ jobs:
           pnpm --dir web/app build
           pnpm --dir client-gui build
           cargo build --release -p client --bins
+          cargo build --release -p client --lib
           cargo build --release -p client --features server --bin clientd
           cargo build --release -p client --features update --bin taromesh-updater
           cargo build --release -p rdp --features host --bin taromesh-input
           cargo build --release --manifest-path client-gui/src-tauri/Cargo.toml
+      - name: Restore Developer ID certificate (secrets)
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_NE_PROFILE: ${{ secrets.MACOS_NE_PROFILE }}
+          MACOS_APP_PROFILE: ${{ secrets.MACOS_APP_PROFILE }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/taromesh-profiles"
+          if [ -n "$MACOS_NE_PROFILE" ]; then
+            echo "$MACOS_NE_PROFILE" | base64 -d > "$HOME/taromesh-profiles/TaroMeshNE.provisionprofile"
+          fi
+          if [ -n "$MACOS_APP_PROFILE" ]; then
+            echo "$MACOS_APP_PROFILE" | base64 -d > "$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"
+          fi
+          if [ -n "$MACOS_CERT_P12" ]; then
+            echo "$MACOS_CERT_P12" | base64 -d > "$HOME/cert.p12"
+            KEYCHAIN_PASSWORD="taromesh-ci-$GITHUB_RUN_ID"
+            security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain || true
+            security default-keychain -s build.keychain || true
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+            security import "$HOME/cert.p12" -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain
+            security list-keychain -d user -s build.keychain login.keychain
+            rm -f "$HOME/cert.p12"
+            echo "Developer ID certificate imported"
+          else
+            echo "no certificate secret; unsigned fallback"
+          fi
+      - name: Install xcodegen
+        run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
       - name: Build app bundle (unsigned, best effort)
         continue-on-error: true
         env:
@@ -51,6 +83,9 @@ jobs:
         run: pnpm --dir client-gui tauri build --bundles app
       - name: Package
         shell: bash
+        env:
+          NOTARY_APPLE_ID: ${{ secrets.NOTARY_APPLE_ID }}
+          NOTARY_APP_PASSWORD: ${{ secrets.NOTARY_APP_PASSWORD }}
         run: |
           set -euo pipefail
           ver="$(python3 - <<'PY'
@@ -59,26 +94,45 @@ jobs:
           PY
           )"
           out="release"; mkdir -p "$out"
-          app="$(find client-gui/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
-          [ -n "$app" ] || { echo "TaroMesh.app not found; tauri build failed"; exit 1; }
-          res="$app/Contents/Resources/taromesh"
-          svc="$res/service"
-          mkdir -p "$svc/certs" "$svc/rdp-shared"
-          for b in client clientd ipc-probe service-installer taromesh-tray taromesh-input taromesh-updater rdp-probe; do
-            [ -f "target/release/$b" ] || { echo "missing binary: $b"; exit 1; }
-            install -m 0755 "target/release/$b" "$svc/$b"
-          done
-          cp certs/dev-ca.crt "$svc/certs/dev-ca.crt"
-          cp client-gui/config.default.ini "$res/config.ini"
-          cp client-gui/src-tauri/icons/tray-template.png "$res/tray-template.png"
-          python3 - "$res/config.ini" <<'PY'
+          export TAROMESH_SRC="$PWD"
+          export TAROMESH_TEAM_ID="${{ secrets.APPLE_TEAM_ID }}"
+          export TAROMESH_CA_FILE="$PWD/certs/dev-ca.crt"
+          export TAROMESH_DIST_DIR="$PWD/dist-macos"
+          export TAROMESH_DMG=1
+          export TAROMESH_SIGN_IDENTITY="$(security find-identity -v -p codesigning build.keychain 2>/dev/null | grep 'Developer ID Application' | head -1 | sed 's/.*"\(.*\)"/\1/' || true)"
+          export TAROMESH_NE_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshNE.provisionprofile"
+          export TAROMESH_APP_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"
+          if [ -n "$TAROMESH_SIGN_IDENTITY" ]; then
+            if [ -n "$NOTARY_APP_PASSWORD" ]; then
+              xcrun notarytool store-credentials taromesh-notary --apple-id "$NOTARY_APPLE_ID" --team-id "$TAROMESH_TEAM_ID" --password "$NOTARY_APP_PASSWORD" --keychain build.keychain 2>/dev/null || true
+              export TAROMESH_NOTARY_PROFILE=taromesh-notary
+            fi
+            bash scripts/package.macos.sh
+            cp dist-macos/TaroMesh-*.dmg "$out/taromesh-macos-x86_64-$ver.dmg"
+            cp dist-macos/TaroMesh-*.zip "$out/taromesh-macos-x86_64-$ver.zip"
+          else
+            echo "no Developer ID identity; fallback unsigned app without NE"
+            app="$(find client-gui/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
+            [ -n "$app" ] || { echo "TaroMesh.app not found; tauri build failed"; exit 1; }
+            res="$app/Contents/Resources/taromesh"
+            svc="$res/service"
+            mkdir -p "$svc/certs" "$svc/rdp-shared"
+            for b in client clientd ipc-probe service-installer taromesh-tray taromesh-input taromesh-updater rdp-probe; do
+              [ -f "target/release/$b" ] || { echo "missing binary: $b"; exit 1; }
+              install -m 0755 "target/release/$b" "$svc/$b"
+            done
+            cp certs/dev-ca.crt "$svc/certs/dev-ca.crt"
+            cp client-gui/config.default.ini "$res/config.ini"
+            cp client-gui/src-tauri/icons/tray-template.png "$res/tray-template.png"
+            python3 - "$res/config.ini" <<'PY'
           import re, sys
           p = sys.argv[1]
           t = open(p, encoding="utf-8").read()
           t = re.sub(r"(?m)^signal_ca_file=.*$", "signal_ca_file=certs/dev-ca.crt", t)
           open(p, "w", encoding="utf-8").write(t)
           PY
-          ditto -c -k --keepParent "$app" "$out/taromesh-macos-x86_64-$ver.zip"
+            ditto -c -k --keepParent "$app" "$out/taromesh-macos-x86_64-$ver.zip"
+          fi
           curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/update-artifacts.json" -o "$out/update-artifacts.json"
           python3 - "$out" "$ver" "${{ inputs.tag }}" "${{ github.repository }}" <<'PY'
           import hashlib, json, os, sys
@@ -87,7 +141,7 @@ jobs:
           path = os.path.join(out, asset)
           h = hashlib.sha256(open(path, "rb").read()).hexdigest()
           m = json.load(open(os.path.join(out, "update-artifacts.json"), encoding="utf-8"))
-          m["artifacts"] = [a for a in m.get("artifacts", []) if a.get("platform") != "macos"]
+          m["artifacts"] = [a for a in m.get("artifacts", []) if not (a.get("platform") == "macos" and a.get("arch") == "x86_64")]
           m["artifacts"].append({
               "platform": "macos",
               "arch": "x86_64",

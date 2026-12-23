@@ -3,7 +3,7 @@ import { configureUpstreamTls } from "./upstream";
 
 configureUpstreamTls();
 
-/** 官方 web-server 地址（旧部署曾配置为已下线的 hk.nindeli.com:7080）。 */
+/** 官方 web-server 地址（旧部署曾配置为已下线的 signal-hk.example.com:7080）。 */
 export const OFFICIAL_API_BASE = "https://bj.taromesh.com:7080";
 
 /** 把已下线的旧上游配置迁移到官方 web-server；其它自定义地址原样保留。 */
@@ -12,7 +12,7 @@ export function resolveApiBase(raw: string | undefined): string {
   if (!trimmed) return "";
   try {
     const host = new URL(trimmed).hostname.toLowerCase();
-    if (host === "hk.nindeli.com" || host.endsWith(".hk.nindeli.com")) {
+    if (host === "signal-hk.example.com" || host.endsWith(".signal-hk.example.com")) {
       return OFFICIAL_API_BASE;
     }
   } catch {

@@ -6,7 +6,7 @@ use axum::{
     body::Body,
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
     extract::State,
-    http::{header, HeaderValue, Request, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Request, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -41,9 +41,17 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<crate::AppState>,
     connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     let remote_ip = connect
-        .map(|axum::extract::ConnectInfo(addr)| addr.ip().to_string())
+        .map(|axum::extract::ConnectInfo(addr)| {
+            let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+            common::resolve_client_ip(
+                addr.ip(),
+                header("x-forwarded-for"),
+                header("x-real-ip"),
+            )
+        })
         .unwrap_or_default();
     ws.on_upgrade(move |socket| handle_socket(socket, state, remote_ip))
 }
@@ -83,7 +91,7 @@ async fn handle_socket(mut socket: WebSocket, state: crate::AppState, remote_ip:
                     continue;
                 };
                 match message {
-                    SignalMessage::Register { peer_id, token, server } => {
+                    SignalMessage::Register { peer_id, token, server, device } => {
                         let connected_at = unix_now();
                         let mut server_info = server.clone();
                         let mut rejection = None;
@@ -160,7 +168,7 @@ async fn handle_socket(mut socket: WebSocket, state: crate::AppState, remote_ip:
                                     previous.kick.notify_one();
                                 }
                             }
-                            mark_online(&state, &peer_id, &remote_ip, connected_at).await;
+                            mark_online(&state, &peer_id, &remote_ip, connected_at, &device).await;
                         }
                         let _ = send_register_success(
                             &sender,
@@ -348,7 +356,13 @@ fn unregister(
     state.control_peers.remove(peer_id).is_some()
 }
 
-async fn mark_online(state: &crate::AppState, peer_id: &str, remote_ip: &str, connected_at: u64) {
+async fn mark_online(
+    state: &crate::AppState,
+    peer_id: &str,
+    remote_ip: &str,
+    connected_at: u64,
+    device: &common::ClientDeviceInfo,
+) {
     let event = PeerStateEvent {
         peer_id: peer_id.to_owned(),
         remote_ip: remote_ip.to_owned(),
@@ -363,6 +377,11 @@ async fn mark_online(state: &crate::AppState, peer_id: &str, remote_ip: &str, co
         .await
     {
         warn!(%peer_id, %error, "控制面在线状态落库失败");
+    }
+    if !device.is_empty() {
+        if let Err(error) = state.db.upsert_peer_device(peer_id, device).await {
+            warn!(%peer_id, %error, "控制面设备信息落库失败");
+        }
     }
     state.commercial.audit("peer_online", peer_id, remote_ip);
 }

@@ -29,16 +29,18 @@ mod win {
     };
     use windows_sys::Win32::UI::Shell::{
         ExtractIconExW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-        NOTIFYICONDATAW,
+        NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetShellWindow,
-        GetWindowThreadProcessId, KillTimer, LoadIconW, PostMessageW, PostQuitMessage,
-        RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, ShowWindow,
-        TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG,
-        SW_RESTORE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP,
-        WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPED,
+        AppendMenuW, ChangeWindowMessageFilterEx, CopyIcon, CreatePopupMenu, CreateWindowExW,
+        DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+        GetCursorPos, GetMessageW, GetShellWindow, GetWindowThreadProcessId, KillTimer, LoadIconW,
+        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+        SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_SEPARATOR,
+        MF_STRING, MSG, MSGFLT_ALLOW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMECRITICAL,
+        PBT_APMRESUMESUSPEND, SW_RESTORE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE,
+        WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+        WS_OVERLAPPED,
     };
 
     use service::{ServiceSpec, ServiceState};
@@ -297,11 +299,17 @@ mod win {
         /// 图标视觉状态（正常 / 灰色 / 正在连接闪现）。
         state: crate::icon_state::StateCell,
         /// 当前已经画到通知区的那一帧：正常色 / 灰色 / 正在连接。
-        frame: IconFrame,
+        frame: Option<IconFrame>,
         /// 上一次刷新图标状态的时间（决定什么时候再探测一次）。
         last_probe: std::time::Instant,
         /// 上一次切换「闪现」帧的时间。
         last_blink: std::time::Instant,
+        /// 正在连接时下一次闪现是否画灰色。
+        blink_gray: bool,
+        /// 彩色/灰色图标由托盘自己持有并在退出时销毁（ExtractIconEx/CreateIconIndirect
+        /// 返回的 HICON 都必须 DestroyIcon；每秒重建会快速耗尽 USER/GDI 句柄）。
+        colour_icon: *mut core::ffi::c_void,
+        gray_icon_handle: *mut core::ffi::c_void,
         /// 实例 ID（多实例部署时区分托盘与控制端点）。
         instance: String,
     }
@@ -311,12 +319,19 @@ mod win {
     enum IconFrame {
         Colour,
         Gray,
-        Blink,
+    }
+
+    /// 图标句柄是否仍可用；空句柄不能交给 Shell_NotifyIcon。
+    fn valid_icon(icon: *mut core::ffi::c_void) -> bool {
+        !icon.is_null()
     }
 
     /// 往通知区加图标；成功才置标志（开机时可能失败，由定时器重试）。
     unsafe fn add_icon(state: &mut State) {
         if state.icon_added || state.hidden {
+            return;
+        }
+        if !valid_icon(state.icon.hIcon) {
             return;
         }
         if Shell_NotifyIconW(NIM_ADD, &state.icon) != 0 {
@@ -331,6 +346,7 @@ mod win {
     }
 
     /// 取 client-gui.exe 的图标；取不到就退回系统默认图标。
+    /// 返回的句柄始终归调用方所有（系统默认图标也 CopyIcon 一份）。
     unsafe fn gui_icon(dir: &Path) -> *mut core::ffi::c_void {
         let mut large = std::ptr::null_mut();
         let gui = gui_path(dir);
@@ -342,7 +358,12 @@ mod win {
                 return large;
             }
         }
-        LoadIconW(std::ptr::null_mut(), IDI_APPLICATION)
+        let fallback = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        if fallback.is_null() {
+            std::ptr::null_mut()
+        } else {
+            CopyIcon(fallback)
+        }
     }
 
     /// 灰色版本：把彩色图标转成灰度（保留 alpha），配置有错时使用。
@@ -356,7 +377,7 @@ mod win {
             BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CopyIcon, CreateIconIndirect, DestroyIcon, GetIconInfo, ICONINFO,
+            CopyIcon, CreateIconIndirect, GetIconInfo, ICONINFO,
         };
 
         if source.is_null() {
@@ -367,6 +388,16 @@ mod win {
             // 取不到位图信息：退回复制原图标（彩色总比没有图标好）。
             return CopyIcon(source);
         }
+        // GetIconInfo 会为调用方创建 hbmColor/hbmMask，必须显式 DeleteObject，
+        // 否则每次转换都在漏 GDI 位图。
+        let cleanup_info = |info: &ICONINFO| {
+            if !info.hbmColor.is_null() {
+                DeleteObject(info.hbmColor as *mut core::ffi::c_void);
+            }
+            if !info.hbmMask.is_null() {
+                DeleteObject(info.hbmMask as *mut core::ffi::c_void);
+            }
+        };
 
         // 用小尺寸图标：托盘显示的是 16/20/24px，取大图再缩会糊。
         let width = 32i32;
@@ -381,6 +412,7 @@ mod win {
 
         let dc = GetDC(std::ptr::null_mut());
         if dc.is_null() {
+            cleanup_info(&info);
             return CopyIcon(source);
         }
         let mut pixels = vec![0u8; (width * height * 4) as usize];
@@ -394,6 +426,7 @@ mod win {
             DIB_RGB_COLORS,
         );
         ReleaseDC(std::ptr::null_mut(), dc);
+        cleanup_info(&info);
         if read == 0 {
             return CopyIcon(source);
         }
@@ -429,6 +462,9 @@ mod win {
             0,
         );
         if colour.is_null() || colour_bits.is_null() {
+            if !colour.is_null() {
+                DeleteObject(colour as *mut core::ffi::c_void);
+            }
             return CopyIcon(source);
         }
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), colour_bits as *mut u8, pixels.len());
@@ -439,6 +475,10 @@ mod win {
             1,
             mask_bits.as_ptr() as *const core::ffi::c_void,
         );
+        if mask.is_null() {
+            DeleteObject(colour as *mut core::ffi::c_void);
+            return CopyIcon(source);
+        }
 
         let mut gray_info: ICONINFO = std::mem::zeroed();
         gray_info.fIcon = 1;
@@ -448,41 +488,33 @@ mod win {
 
         // CreateIconIndirect 会复制位图，这里可以安全释放中间产物。
         DeleteObject(colour as *mut core::ffi::c_void);
-        if !mask.is_null() {
-            DeleteObject(mask as *mut core::ffi::c_void);
-        }
+        DeleteObject(mask as *mut core::ffi::c_void);
         if gray.is_null() {
-            let _ = DestroyIcon;
             return CopyIcon(source);
         }
         gray
     }
 
-    /// 依据最新状态刷新通知区图标（必要时才真正改图标）。
-    unsafe fn apply_state(state: &mut State) {
-        let next = match state.state.get() {
-            crate::icon_state::TrayState::Normal => IconFrame::Colour,
-            crate::icon_state::TrayState::Grayed(problem) => {
-                if state.frame != IconFrame::Gray {
-                    crate::tray_log(&state.dir, &format!("托盘图标转灰：{}", problem.describe()));
-                }
-                IconFrame::Gray
-            }
-            crate::icon_state::TrayState::Blinking => IconFrame::Blink,
-        };
-        if next != state.frame {
-            state.frame = next;
-            // 重新入托盘：先删再加，保证通知区按新图标重绘。
-            remove_icon(state);
-            state.icon_added = false;
+    /// 切换托盘图标帧（彩色/灰色）。图标句柄只在启动时加载一次并复用；
+    /// 改图标走 NIM_MODIFY，不再每秒删了重加或重建 HICON。
+    unsafe fn apply_frame(state: &mut State, next: IconFrame) {
+        if state.frame == Some(next) {
+            return;
         }
-        // 灰色/闪现帧需要换一张图；彩色帧用原图。每次都要更新 nid.hIcon，
-        // 否则 NIM_MODIFY/NIM_ADD 仍会画旧图标。
-        let colour = gui_icon(&state.dir);
-        state.icon.hIcon = match state.frame {
-            IconFrame::Colour => colour,
-            IconFrame::Gray | IconFrame::Blink => gray_icon(colour),
+        state.frame = Some(next);
+        state.icon.hIcon = match next {
+            IconFrame::Colour => state.colour_icon,
+            IconFrame::Gray => state.gray_icon_handle,
         };
+        if state.icon_added {
+            if Shell_NotifyIconW(NIM_MODIFY, &state.icon) == 0 {
+                // 任务栏重建/Shell 重启后旧图标句柄注册失效：置回未添加，
+                // 由定时器重新 NIM_ADD。
+                state.icon_added = false;
+            }
+        } else if !state.hidden {
+            add_icon(state);
+        }
     }
 
     /// 定时器里跑的「状态体检」：读配置 + 探测控制面连接，推导三态图标。
@@ -509,20 +541,29 @@ mod win {
             }
         }
         // 闪现帧：按固定周期在彩色/灰之间切换。
-        if state.state.get() == crate::icon_state::TrayState::Blinking
-            && now.duration_since(state.last_blink)
-                >= std::time::Duration::from_millis(BLINK_PERIOD_MS)
-        {
-            state.last_blink = now;
-            state.frame = if state.frame == IconFrame::Colour {
-                IconFrame::Blink
-            } else {
-                IconFrame::Colour
-            };
-            remove_icon(state);
-            state.icon_added = false;
-        }
-        apply_state(state);
+        let next = match state.state.get() {
+            crate::icon_state::TrayState::Normal => IconFrame::Colour,
+            crate::icon_state::TrayState::Grayed(problem) => {
+                if state.frame != Some(IconFrame::Gray) {
+                    crate::tray_log(&state.dir, &format!("托盘图标转灰：{}", problem.describe()));
+                }
+                IconFrame::Gray
+            }
+            crate::icon_state::TrayState::Blinking => {
+                if now.duration_since(state.last_blink)
+                    >= std::time::Duration::from_millis(BLINK_PERIOD_MS)
+                {
+                    state.last_blink = now;
+                    state.blink_gray = !state.blink_gray;
+                }
+                if state.blink_gray {
+                    IconFrame::Gray
+                } else {
+                    IconFrame::Colour
+                }
+            }
+        };
+        apply_frame(state, next);
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -541,6 +582,9 @@ mod win {
             let state = &mut *state_ptr;
             if state.taskbar_created != 0 && msg == state.taskbar_created {
                 state.icon_added = false;
+                if !state.hidden {
+                    add_icon(state);
+                }
                 return 0;
             }
         }
@@ -558,6 +602,25 @@ mod win {
                     }
                 }
                 0
+            }
+            WM_POWERBROADCAST => {
+                // 休眠/快速启动唤醒后 Explorer 可能已清空通知区；重新注册图标，
+                // 并立刻做一次连接体检（不必等满 2 秒）。
+                if matches!(
+                    wparam as u32,
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
+                ) {
+                    if let Some(state) = state_ptr.as_mut() {
+                        state.icon_added = false;
+                        state.last_probe =
+                            std::time::Instant::now() - std::time::Duration::from_secs(3);
+                        if !state.hidden {
+                            add_icon(state);
+                        }
+                    }
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_TIMER => {
                 if let Some(state) = state_ptr.as_mut() {
@@ -584,10 +647,17 @@ mod win {
             // 托盘没有可见窗口；外部（任务栏/脚本/调试器）发来的关闭请求
             WM_CLOSE => 0,
             WM_DESTROY => {
-                if let Some(state) = state_ptr.as_ref() {
-                    let mut icon = state.icon;
-                    Shell_NotifyIconW(NIM_DELETE, &icon);
-                    let _ = &mut icon;
+                if let Some(state) = state_ptr.as_mut() {
+                    Shell_NotifyIconW(NIM_DELETE, &state.icon);
+                    state.icon_added = false;
+                    for icon in [state.colour_icon, state.gray_icon_handle] {
+                        if !icon.is_null() {
+                            DestroyIcon(icon);
+                        }
+                    }
+                    state.colour_icon = std::ptr::null_mut();
+                    state.gray_icon_handle = std::ptr::null_mut();
+                    state.icon.hIcon = std::ptr::null_mut();
                 }
                 KillTimer(hwnd, TIMER_ID);
                 PostQuitMessage(0);
@@ -601,6 +671,10 @@ mod win {
         SetForegroundWindow(state.hwnd);
         let running = matches!(service::state(&state.spec), Ok(ServiceState::Running));
         let menu = CreatePopupMenu();
+        if menu.is_null() {
+            crate::tray_log(&state.dir, "创建托盘右键菜单失败（资源不足）");
+            return;
+        }
         let open = wide(tr("Open"));
         let toggle = wide(if running { tr("Restart") } else { tr("Start") });
         let quit = wide(tr("Quit"));
@@ -674,6 +748,25 @@ mod win {
             config.clone(),
             Arc::clone(&show_requested),
         );
+        // 兼容已安装的旧版本：旧的 ONLOGON 计划任务带 72 小时上限且切电池
+        // 会结束托盘；每次托盘（管理员身份）启动时顺带修正，绿色包无权限则忽略。
+        {
+            let instance_for_task = instance.clone();
+            let dir_for_task = dir.clone();
+            std::thread::spawn(move || {
+                let task = if instance_for_task.trim().is_empty() {
+                    "TaroMeshTray".to_owned()
+                } else {
+                    format!("TaroMeshTray-{instance_for_task}")
+                };
+                if let Err(error) = service::configure_windows_tray_task(&task) {
+                    crate::tray_log(
+                        &dir_for_task,
+                        &format!("修正托盘计划任务失败（可能无管理员权限）: {error:#}"),
+                    );
+                }
+            });
+        }
 
         let class_name = wide("TaroMeshTrayWindow");
         let module = unsafe { GetModuleHandleW(std::ptr::null()) };
@@ -713,8 +806,17 @@ mod win {
             return;
         }
 
-        // 图标优先取 client-gui.exe 的图标，其次系统默认图标。
-        let large = unsafe { gui_icon(&dir) };
+        // 图标只加载一次：彩色来自 client-gui.exe，灰色由彩色转换；两者都由
+        // State 持有并在 WM_DESTROY 里 DestroyIcon。
+        let (large, gray) = unsafe {
+            let colour = gui_icon(&dir);
+            let gray = if colour.is_null() {
+                std::ptr::null_mut()
+            } else {
+                gray_icon(colour)
+            };
+            (colour, gray)
+        };
 
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -730,8 +832,21 @@ mod win {
         nid.szTip = tip_buffer;
 
         let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+        // 托盘以管理员（HIGHEST）运行，而 Explorer 是普通完整性级别；不放行
+        // TaskbarCreated 的话，资源管理器重启后本进程收不到广播，图标就永远
+        // 停在失效注册上（任务栏回落默认图标/空菜单）。
+        unsafe {
+            if taskbar_created != 0 {
+                ChangeWindowMessageFilterEx(
+                    hwnd,
+                    taskbar_created,
+                    MSGFLT_ALLOW,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
         let dir_for_state = dir.clone();
-        let state = Box::new(State {
+        let mut state = Box::new(State {
             spec,
             dir,
             config: config.clone(),
@@ -742,9 +857,12 @@ mod win {
             show_requested,
             taskbar_created,
             state: crate::icon_state::StateCell::new(),
-            frame: IconFrame::Colour,
+            frame: None,
             last_probe: std::time::Instant::now(),
             last_blink: std::time::Instant::now(),
+            blink_gray: false,
+            colour_icon: large,
+            gray_icon_handle: gray,
             instance: instance.clone(),
         });
         // 首次进通知区之前先按状态体检一次，避免开机瞬间闪一下错误的图标。
@@ -756,6 +874,17 @@ mod win {
             },
         };
         state.state.set(initial);
+        // 首帧在第一次 NIM_ADD 前就选对图标与颜色，避免启动时闪默认/错色。
+        let initial_frame = match initial {
+            crate::icon_state::TrayState::Normal => IconFrame::Colour,
+            crate::icon_state::TrayState::Grayed(_) => IconFrame::Gray,
+            crate::icon_state::TrayState::Blinking => IconFrame::Colour,
+        };
+        state.frame = Some(initial_frame);
+        state.icon.hIcon = match initial_frame {
+            IconFrame::Colour => state.colour_icon,
+            IconFrame::Gray => state.gray_icon_handle,
+        };
         let state_ptr = Box::into_raw(state);
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
@@ -780,14 +909,36 @@ mod win {
             }
         }
     }
+
+    /// 回归：灰色图标转换不能泄漏 GDI 位图（旧实现每次 GetIconInfo 后不
+    /// DeleteObject，且调用方每秒重建 HICON，运行约 1.5 小时耗尽 10000 GDI
+    /// 上限后托盘图标变默认、右键菜单创建失败变空）。
+    #[test]
+    fn gray_icon_keeps_gdi_handle_count_bounded() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS,
+        };
+        unsafe {
+            let source = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+            assert!(!source.is_null(), "加载系统图标失败");
+            let warm = gray_icon(source);
+            assert!(!warm.is_null());
+            DestroyIcon(warm);
+            let before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            for _ in 0..64 {
+                let converted = gray_icon(source);
+                assert!(!converted.is_null());
+                DestroyIcon(converted);
+            }
+            let after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+            assert!(
+                after <= before + 8,
+                "灰色图标转换泄漏 GDI 句柄：before={before} after={after}"
+            );
+        }
+    }
 }
 
-/// 从 config.ini 同步日志滚动策略（托盘日志与守护进程共用同一套配置）。
-#[cfg(any(
-    windows,
-    target_os = "macos",
-    all(target_os = "linux", feature = "tray-linux")
-))]
 fn configure_tray_log(config: &Option<std::path::PathBuf>) {
     let Some(path) = config.as_deref() else {
         return;

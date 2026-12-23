@@ -166,6 +166,9 @@ pub enum SignalMessage {
         /// Server 节点注册信息：`None` = 普通节点。
         #[serde(default)]
         server: Option<ServerNodeInfo>,
+        /// 客户端设备信息（旧客户端缺省为空，不影响注册）。
+        #[serde(default)]
+        device: ClientDeviceInfo,
     },
     /// 注册成功的回执：顺带下发当前配置的 STUN 服务器列表，让客户端在
     RegisterSuccess {
@@ -260,6 +263,59 @@ pub enum SignalMessage {
         success: bool,
         result: String,
     },
+}
+
+/// 客户端随注册上报的设备信息。全部字段带默认值以兼容旧服务端/旧客户端。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientDeviceInfo {
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub os_name: String,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub mac_address: String,
+}
+
+impl ClientDeviceInfo {
+    pub fn is_empty(&self) -> bool {
+        self.app_version.trim().is_empty()
+            && self.os_name.trim().is_empty()
+            && self.os_version.trim().is_empty()
+            && self.mac_address.trim().is_empty()
+    }
+}
+
+/// Resolve the real peer IP for a WebSocket connection.
+///
+/// Forwarded headers are only trusted when the immediate peer is the local
+/// reverse proxy (loopback). A direct public connection cannot spoof its IP.
+/// The first valid address in `X-Forwarded-For` wins, then `X-Real-IP`.
+pub fn resolve_client_ip(
+    peer: std::net::IpAddr,
+    forwarded_for: Option<&str>,
+    real_ip: Option<&str>,
+) -> String {
+    let loopback = peer.is_loopback()
+        || matches!(peer, std::net::IpAddr::V6(ipv6) if ipv6.to_ipv4_mapped().is_some_and(|ipv4| ipv4.is_loopback()));
+    if loopback {
+        if let Some(ip) = forwarded_for
+            .into_iter()
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .find_map(|value| value.parse::<std::net::IpAddr>().ok())
+        {
+            return ip.to_string();
+        }
+        if let Some(ip) = real_ip
+            .map(str::trim)
+            .and_then(|value| value.parse::<std::net::IpAddr>().ok())
+        {
+            return ip.to_string();
+        }
+    }
+    peer.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1164,16 +1220,47 @@ mod tests {
             peer_id: "p1".into(),
             token: Some("tk".into()),
             server: Some(info.clone()),
+            device: ClientDeviceInfo {
+                app_version: "0.1.4".into(),
+                os_name: "Windows".into(),
+                os_version: "10.0.26100".into(),
+                mac_address: "AA:BB:CC:DD:EE:FF".into(),
+            },
         };
         let json = serde_json::to_string(&message).expect("序列化");
         match serde_json::from_str::<SignalMessage>(&json).expect("反序列化") {
-            SignalMessage::Register { server, .. } => {
+            SignalMessage::Register { server, device, .. } => {
                 let server = server.expect("Server 节点信息应完整往返");
                 assert_eq!(server, info);
                 assert_eq!(server.port_range(), Some((20000, 20100)));
+                assert_eq!(device.app_version, "0.1.4");
+                assert_eq!(device.mac_address, "AA:BB:CC:DD:EE:FF");
             }
             other => panic!("期望 Register，得到 {other:?}"),
         }
+    }
+
+    #[test]
+    fn client_ip_headers_only_trusted_from_loopback_proxy() {
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let remote: std::net::IpAddr = "203.0.113.50".parse().unwrap();
+        assert_eq!(
+            resolve_client_ip(loopback, Some("198.51.100.7, 127.0.0.1"), None),
+            "198.51.100.7"
+        );
+        assert_eq!(
+            resolve_client_ip(loopback, Some("not-an-ip"), Some("198.51.100.8")),
+            "198.51.100.8"
+        );
+        assert_eq!(
+            resolve_client_ip(loopback, None, Some("not-an-ip")),
+            "127.0.0.1"
+        );
+        assert_eq!(
+            resolve_client_ip(remote, Some("127.0.0.1"), Some("127.0.0.1")),
+            "203.0.113.50",
+            "直连客户端伪造的转发头必须忽略"
+        );
     }
 
     /// 端口范围只在"两端都给出且首尾不颠倒"时生效：残缺的声明一律按

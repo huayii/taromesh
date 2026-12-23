@@ -11,6 +11,7 @@ struct RemoteDesktopView: View {
     @State private var keyboardVisible = false
     @State private var showClipboard = false
     @State private var showFiles = false
+    @State private var fullscreen = false
     @State private var recentFilter = ""
     @State private var renameTarget: RdpSession.RdpRecent?
     @State private var renameText = ""
@@ -27,19 +28,20 @@ struct RemoteDesktopView: View {
     }
 
     var body: some View {
-        Group {
-            switch rdp.state {
-            case .connected:
+        form
+            .navigationTitle(L10n.t("Remote Desktop"))
+            .navigationBarTitleDisplayMode(.inline)
+            .onDisappear { rdp.disconnect() }
+            .fullScreenCover(isPresented: Binding(
+                get: { rdp.state == .connected },
+                set: { presented in
+                    if !presented && rdp.state == .connected { rdp.disconnect() }
+                }
+            )) {
                 screen
-            default:
-                form
+                    .sheet(isPresented: $showClipboard) { ClipboardSheet(rdp: rdp) }
+                    .sheet(isPresented: $showFiles) { FileBrowserView(session: rdp) }
             }
-        }
-        .navigationTitle(L10n.t("Remote Desktop"))
-        .navigationBarTitleDisplayMode(.inline)
-        .sheet(isPresented: $showClipboard) { ClipboardSheet(rdp: rdp) }
-        .sheet(isPresented: $showFiles) { FileBrowserView(session: rdp) }
-        .onDisappear { rdp.disconnect() }
     }
 
     // MARK: - 连接表单
@@ -173,48 +175,142 @@ struct RemoteDesktopView: View {
     // MARK: - 画面
 
     private var screen: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text(rdp.hud.isEmpty ? L10n.t("Connected") : rdp.hud)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    rdp.audioEnabled.toggle()
-                } label: {
-                    Image(systemName: rdp.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                if !fullscreen { topBar }
+                RemoteCanvas(image: rdp.frame, size: rdp.remoteSize, video: rdp.video,
+                             button: buttonName) { phase in
+                    handle(phase)
                 }
-                .disabled(!rdp.audioAvailable)
-                .accessibilityLabel(Text(L10n.t(rdp.audioEnabled ? "Turn sound off" : "Turn sound on")))
-
-                Button {
-                    showClipboard = true
-                } label: {
-                    Image(systemName: "doc.on.clipboard")
-                }
-                .accessibilityLabel(Text(L10n.t("Clipboard")))
-
-                Button {
-                    showFiles = true
-                } label: {
-                    Image(systemName: "folder")
-                }
-                .accessibilityLabel(Text(L10n.t("File transfer")))
-
-                Button(L10n.t("Disconnect")) { rdp.disconnect() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.black)
+                if !fullscreen || keyboardVisible { inputBar }
             }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
-
-            RemoteCanvas(image: rdp.frame, size: rdp.remoteSize, video: rdp.video,
-                         button: buttonName) { phase in
-                handle(phase)
+            if fullscreen {
+                GeometryReader { proxy in
+                    HStack(spacing: 8) {
+                        Spacer()
+                        Button {
+                            keyboardVisible.toggle()
+                        } label: {
+                            Image(systemName: keyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
+                        }
+                        .accessibilityLabel(Text(L10n.t(keyboardVisible ? "Hide keyboard" : "Keyboard")))
+                        Button {
+                            rotateOrientation()
+                        } label: {
+                            Image(systemName: "rotate.right")
+                        }
+                        .accessibilityLabel(Text(L10n.t("Rotate")))
+                        Button {
+                            fullscreen = false
+                        } label: {
+                            Label(L10n.t("Exit fullscreen"),
+                                  systemImage: "arrow.down.right.and.arrow.up.left")
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.top, proxy.safeAreaInsets.top + 8)
+                    .padding(.trailing, proxy.safeAreaInsets.trailing + 12)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
             }
-            .background(Color.black)
+        }
+        .background(Color.black)
+        .ignoresSafeArea(fullscreen ? .all : [])
+        .statusBar(hidden: fullscreen)
+        .onAppear { fullscreen = false }
+        .onDisappear {
+            fullscreen = false
+            keyboardVisible = false
+            rdp.releaseAll()
+            restoreAutoOrientation()
+        }
+    }
 
-            inputBar
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            Text(rdp.hud.isEmpty ? L10n.t("Connected") : rdp.hud)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button {
+                rdp.audioEnabled.toggle()
+            } label: {
+                Image(systemName: rdp.audioEnabled ? "speaker.wave.2.fill" : "speaker.slash.fill")
+            }
+            .disabled(!rdp.audioAvailable)
+            .accessibilityLabel(Text(L10n.t(rdp.audioEnabled ? "Turn sound off" : "Turn sound on")))
+
+            Button {
+                showClipboard = true
+            } label: {
+                Image(systemName: "doc.on.clipboard")
+            }
+            .accessibilityLabel(Text(L10n.t("Clipboard")))
+
+            Button {
+                showFiles = true
+            } label: {
+                Image(systemName: "folder")
+            }
+            .accessibilityLabel(Text(L10n.t("File transfer")))
+
+            Button {
+                rotateOrientation()
+            } label: {
+                Image(systemName: "rotate.right")
+            }
+            .accessibilityLabel(Text(L10n.t("Rotate")))
+
+            Button {
+                fullscreen = true
+            } label: {
+                Image(systemName: "arrow.up.left.and.arrow.down.right")
+            }
+            .accessibilityLabel(Text(L10n.t("Fullscreen")))
+
+            Button(L10n.t("Disconnect")) { rdp.disconnect() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 6)
+    }
+
+    // MARK: - 横竖屏切换
+
+    private func activeWindowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    }
+
+    private func rotateOrientation() {
+        guard let scene = activeWindowScene() else { return }
+        let isLandscape = scene.interfaceOrientation.isLandscape
+        let target: UIInterfaceOrientationMask = isLandscape ? .portrait : .landscape
+        if #available(iOS 16.0, *) {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+            scene.windows.first(where: { $0.isKeyWindow })?
+                .rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        } else {
+            let orientation: UIInterfaceOrientation = isLandscape ? .portrait : .landscapeRight
+            UIDevice.current.setValue(orientation.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
+        }
+    }
+
+    private func restoreAutoOrientation() {
+        guard let scene = activeWindowScene() else { return }
+        if #available(iOS 16.0, *) {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .allButUpsideDown)) { _ in }
+            scene.windows.first(where: { $0.isKeyWindow })?
+                .rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        } else {
+            UIDevice.current.setValue(UIDeviceOrientation.unknown.rawValue, forKey: "orientation")
+            UIViewController.attemptRotationToDeviceOrientation()
         }
     }
 
@@ -277,6 +373,8 @@ struct RemoteDesktopView: View {
                 rdp.text(text)
             } onDelete: {
                 rdp.tapKey("Backspace", code: "Backspace")
+            } onReturn: {
+                rdp.tapKey("Enter", code: "Enter")
             }
             .frame(height: keyboardVisible ? 34 : 1)
             .opacity(keyboardVisible ? 1 : 0.02)
@@ -310,7 +408,7 @@ struct RemoteDesktopView: View {
 
 // MARK: - 画布（触屏 → 鼠标/滚轮）
 
-final class RemoteCanvasView: UIView {
+final class RemoteCanvasView: UIView, UIGestureRecognizerDelegate {
     enum Phase {
         case down(CGPoint)   // 归一化坐标 0..1
         case move(CGPoint)
@@ -321,18 +419,36 @@ final class RemoteCanvasView: UIView {
     var onPhase: ((Phase) -> Void)?
     var button = "left"
 
+    /// 画面容器：JPEG 与 H.264 共用同一层，缩放/平移整层生效。
+    private let contentLayer = CALayer()
     private let imageLayer = CALayer()
     /// H.264 硬件解码输出（VideoToolbox）直接上屏，不经过 UIImage。
     let videoLayer = AVSampleBufferDisplayLayer()
     private var video: VideoOutput?
     private var timebase: CMTimebase?
-    private var imageRect: CGRect = .zero
+    /// 适应窗口时的画面矩形（未缩放/未平移）。
+    private var baseRect: CGRect = .zero
     /// 远端画面尺寸（RFV1 头），JPEG 帧尚未到达时也用于触摸坐标换算。
     var imageSize: CGSize = .zero {
-        didSet { if oldValue != imageSize { setNeedsLayout() } }
+        didSet {
+            if oldValue != imageSize {
+                resetZoom()
+                setNeedsLayout()
+            }
+        }
     }
-    private var panLast: CGPoint?
+    private var zoom: CGFloat = 1
+    private var pan: CGPoint = .zero
+    private var lastLayoutSize: CGSize = .zero
     private var dragging = false
+    private var singleMoved = false
+    private var singleStart: CGPoint = .zero
+    private var singleLast: CGPoint = .zero
+    private var pinchActive = false
+    private var pinchStartZoom: CGFloat = 1
+    private var pinchAnchor: CGPoint = .zero
+    private weak var pinchRecognizer: UIPinchGestureRecognizer?
+    private weak var twoFingerPan: UIPanGestureRecognizer?
 
     var image: UIImage? {
         didSet {
@@ -345,9 +461,13 @@ final class RemoteCanvasView: UIView {
         super.init(frame: frame)
         isMultipleTouchEnabled = true
         backgroundColor = .black
+        clipsToBounds = true
 
+        contentLayer.anchorPoint = .zero
+        contentLayer.masksToBounds = true
         videoLayer.videoGravity = .resizeAspect
         videoLayer.backgroundColor = UIColor.black.cgColor
+        imageLayer.contentsGravity = .resizeAspect
         var tb: CMTimebase?
         CMTimebaseCreateWithSourceClock(
             allocator: kCFAllocatorDefault,
@@ -361,12 +481,35 @@ final class RemoteCanvasView: UIView {
             timebase = tb
         }
 
-        // 顺序很重要：AVSampleBufferDisplayLayer 不透明（黑底），必须在
-        layer.addSublayer(videoLayer)
-        layer.addSublayer(imageLayer)
+        // 顺序很重要：AVSampleBufferDisplayLayer 不透明（黑底），必须先于 JPEG 层。
+        layer.addSublayer(contentLayer)
+        contentLayer.addSublayer(videoLayer)
+        contentLayer.addSublayer(imageLayer)
+
+        // 双指缩放（看图式）；双指平行拖动在未放大时仍是滚轮。
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        pinch.delegate = self
+        pinch.cancelsTouchesInView = false
+        addGestureRecognizer(pinch)
+        pinchRecognizer = pinch
+
+        let panGesture = UIPanGestureRecognizer(target: self, action: #selector(handleTwoFingerPan(_:)))
+        panGesture.minimumNumberOfTouches = 2
+        panGesture.maximumNumberOfTouches = 2
+        panGesture.delegate = self
+        panGesture.cancelsTouchesInView = false
+        addGestureRecognizer(panGesture)
+        twoFingerPan = panGesture
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
 
     /// 绑定/解绑 H.264 输出（SwiftUI 生命周期里调用）。
     func bind(video next: VideoOutput?) {
@@ -376,91 +519,211 @@ final class RemoteCanvasView: UIView {
         next?.attach(videoLayer)
     }
 
+    private func resetZoom() {
+        zoom = 1
+        pan = .zero
+        pinchActive = false
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        videoLayer.frame = bounds
-        imageLayer.contentsScale = UIScreen.main.scale
-        imageLayer.magnificationFilter = .linear
+        // 横竖屏切换 / 窗口尺寸变化后回到适应窗口，避免旧平移把画面留在屏外。
+        if bounds.size != lastLayoutSize {
+            lastLayoutSize = bounds.size
+            resetZoom()
+        }
         let size = image?.size ?? imageSize
-        guard size.width > 0, size.height > 0 else {
-            imageLayer.frame = .zero
-            imageRect = .zero
+        guard size.width > 0, size.height > 0, bounds.width > 0, bounds.height > 0 else {
+            baseRect = .zero
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            contentLayer.isHidden = true
+            CATransaction.commit()
             return
         }
+        contentLayer.isHidden = false
         let scale = min(bounds.width / size.width, bounds.height / size.height)
         let width = size.width * scale
         let height = size.height * scale
-        imageRect = CGRect(
+        baseRect = CGRect(
             x: (bounds.width - width) / 2,
             y: (bounds.height - height) / 2,
             width: width,
             height: height
         )
-        imageLayer.frame = imageRect
+        pan = clampPan(pan, zoom: zoom)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.bounds = CGRect(origin: .zero, size: baseRect.size)
+        contentLayer.position = CGPoint(x: baseRect.minX + pan.x, y: baseRect.minY + pan.y)
+        contentLayer.transform = CATransform3DMakeScale(zoom, zoom, 1)
+        videoLayer.frame = contentLayer.bounds
+        imageLayer.frame = contentLayer.bounds
+        imageLayer.contentsScale = UIScreen.main.scale
+        imageLayer.magnificationFilter = .linear
+        CATransaction.commit()
     }
 
-    private func normalized(_ point: CGPoint) -> CGPoint? {
-        guard imageRect.width > 0, imageRect.height > 0, imageRect.contains(point) else {
-            return nil
-        }
-        return CGPoint(
-            x: (point.x - imageRect.minX) / imageRect.width,
-            y: (point.y - imageRect.minY) / imageRect.height
+    private func applyTransform() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        contentLayer.position = CGPoint(x: baseRect.minX + pan.x, y: baseRect.minY + pan.y)
+        contentLayer.transform = CATransform3DMakeScale(zoom, zoom, 1)
+        CATransaction.commit()
+    }
+
+    private func displayRect() -> CGRect {
+        CGRect(
+            x: baseRect.minX + pan.x,
+            y: baseRect.minY + pan.y,
+            width: baseRect.width * zoom,
+            height: baseRect.height * zoom
         )
     }
 
-    private func centroid(_ event: UIEvent?) -> CGPoint? {
-        guard let touches = event?.allTouches, !touches.isEmpty else { return nil }
-        var sum = CGPoint.zero
-        for touch in touches {
-            sum.x += touch.location(in: self).x
-            sum.y += touch.location(in: self).y
+    private func normalized(_ point: CGPoint) -> CGPoint? {
+        let rect = displayRect()
+        guard rect.width > 0, rect.height > 0, rect.contains(point) else { return nil }
+        return CGPoint(
+            x: min(max((point.x - rect.minX) / rect.width, 0), 1),
+            y: min(max((point.y - rect.minY) / rect.height, 0), 1)
+        )
+    }
+
+    private func clampPan(_ value: CGPoint, zoom: CGFloat) -> CGPoint {
+        guard zoom > 1.0001, baseRect.width > 0, baseRect.height > 0 else { return .zero }
+        func axis(_ v: CGFloat, start: CGFloat, size: CGFloat, viewport: CGFloat) -> CGFloat {
+            let scaled = size * zoom
+            if scaled <= viewport + 0.5 { return 0 }
+            return min(max(v, viewport - start - scaled), -start)
         }
-        return CGPoint(x: sum.x / CGFloat(touches.count), y: sum.y / CGFloat(touches.count))
+        return CGPoint(
+            x: axis(value.x, start: baseRect.minX, size: baseRect.width, viewport: bounds.width),
+            y: axis(value.y, start: baseRect.minY, size: baseRect.height, viewport: bounds.height)
+        )
+    }
+
+    @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        guard baseRect.width > 0, baseRect.height > 0 else { return }
+        switch recognizer.state {
+        case .began:
+            pinchActive = true
+            pinchStartZoom = zoom
+            let center = recognizer.location(in: self)
+            pinchAnchor = CGPoint(
+                x: (center.x - baseRect.minX - pan.x) / max(zoom, 0.0001),
+                y: (center.y - baseRect.minY - pan.y) / max(zoom, 0.0001)
+            )
+        case .changed:
+            let center = recognizer.location(in: self)
+            let nextZoom = min(max(pinchStartZoom * recognizer.scale, 1), 4)
+            zoom = nextZoom
+            if nextZoom <= 1.0001 {
+                pan = .zero
+            } else {
+                let raw = CGPoint(
+                    x: center.x - baseRect.minX - pinchAnchor.x * nextZoom,
+                    y: center.y - baseRect.minY - pinchAnchor.y * nextZoom
+                )
+                pan = clampPan(raw, zoom: nextZoom)
+            }
+            applyTransform()
+        default:
+            if recognizer.state == .ended || recognizer.state == .cancelled || recognizer.state == .failed {
+                pinchActive = false
+            }
+        }
+    }
+
+    @objc private func handleTwoFingerPan(_ recognizer: UIPanGestureRecognizer) {
+        if pinchActive || pinchRecognizer?.state == .began || pinchRecognizer?.state == .changed {
+            recognizer.setTranslation(.zero, in: self)
+            return
+        }
+        let delta = recognizer.translation(in: self)
+        switch recognizer.state {
+        case .changed:
+            recognizer.setTranslation(.zero, in: self)
+            if zoom > 1.0001 {
+                pan = clampPan(CGPoint(x: pan.x + delta.x, y: pan.y + delta.y), zoom: zoom)
+                applyTransform()
+            } else if abs(delta.x) > 0.01 || abs(delta.y) > 0.01 {
+                // 未放大时两指拖动保持滚轮：手指上滑 = 内容上滚（远程滚轮向下）。
+                onPhase?(.wheel(dx: Double(-delta.x) * 3, dy: Double(-delta.y) * 3))
+            }
+        default:
+            break
+        }
+    }
+
+    private func activeTouchCount(_ event: UIEvent?) -> Int {
+        event?.allTouches?.filter {
+            $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
+        }.count ?? 0
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         if (event?.allTouches?.count ?? touches.count) >= 2 {
-            // 第二根手指落下：结束单指拖拽（避免左键卡住），转为滚轮手势。
+            // 第二根手指落下：结束单指拖拽（避免左键卡住），改走缩放手势。
             if dragging {
                 dragging = false
-                onPhase?(.up)
+                singleMoved = false
+                if zoom <= 1.0001 { onPhase?(.up) }
             }
-            panLast = centroid(event)
             return
         }
-        guard let touch = touches.first, let point = normalized(touch.location(in: self)) else {
-            return
-        }
+        guard let touch = touches.first else { return }
+        let point = touch.location(in: self)
         dragging = true
-        onPhase?(.move(point))
-        onPhase?(.down(point))
+        singleMoved = false
+        singleStart = point
+        singleLast = point
+        if zoom > 1.0001 {
+            // 放大后单指拖动画面；轻点仍按落点发送左键点击。
+            return
+        }
+        guard let norm = normalized(point) else {
+            dragging = false
+            return
+        }
+        onPhase?(.move(norm))
+        onPhase?(.down(norm))
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        if (event?.allTouches?.count ?? touches.count) >= 2 {
-            guard let last = panLast, let now = centroid(event) else { return }
-            panLast = now
-            let dx = now.x - last.x
-            let dy = now.y - last.y
-            if abs(dx) > 0.01 || abs(dy) > 0.01 {
-                // 手指上滑 = 内容上滚（远程滚轮向下）。
-                onPhase?(.wheel(dx: Double(-dx) * 3, dy: Double(-dy) * 3))
+        if activeTouchCount(event) >= 2 { return }
+        guard dragging, let touch = touches.first else { return }
+        let point = touch.location(in: self)
+        if zoom > 1.0001 {
+            let delta = CGPoint(x: point.x - singleLast.x, y: point.y - singleLast.y)
+            singleLast = point
+            if hypot(point.x - singleStart.x, point.y - singleStart.y) > 6 {
+                singleMoved = true
+            }
+            if hypot(delta.x, delta.y) > 0.2 {
+                pan = clampPan(CGPoint(x: pan.x + delta.x, y: pan.y + delta.y), zoom: zoom)
+                applyTransform()
             }
             return
         }
-        guard dragging, let touch = touches.first,
-              let point = normalized(touch.location(in: self)) else { return }
-        onPhase?(.move(point))
+        singleLast = point
+        guard let norm = normalized(point) else { return }
+        onPhase?(.move(norm))
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        panLast = nil
+        let active = activeTouchCount(event)
         guard dragging else { return }
-        // 事件里仍包含刚结束的手指；只剩它自己时才算真正抬起。
-        let active = event?.allTouches?.filter {
-            $0.phase == .began || $0.phase == .moved || $0.phase == .stationary
-        }.count ?? 0
+        if zoom > 1.0001 {
+            guard active == 0 else { return }
+            dragging = false
+            if !singleMoved, let touch = touches.first, let norm = normalized(touch.location(in: self)) {
+                onPhase?(.move(norm))
+                onPhase?(.down(norm))
+                onPhase?(.up)
+            }
+            return
+        }
         if active == 0 {
             dragging = false
             onPhase?(.up)
@@ -468,11 +731,10 @@ final class RemoteCanvasView: UIView {
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        panLast = nil
-        if dragging {
-            dragging = false
-            onPhase?(.up)
-        }
+        guard dragging else { return }
+        dragging = false
+        singleMoved = false
+        if zoom <= 1.0001 { onPhase?(.up) }
     }
 }
 
@@ -562,13 +824,21 @@ struct ClipboardSheet: View {
 final class KeyInputField: UITextField {
     var onInsert: ((String) -> Void)?
     var onDelete: (() -> Void)?
+    var onReturn: (() -> Void)?
 
     override func insertText(_ text: String) {
-        onInsert?(text)
+        if text == "\n" || text == "\r" {
+            onReturn?()
+        } else if !text.isEmpty {
+            onInsert?(text)
+        }
+        // 保持输入框为空：只做系统输入法/硬件键盘的捕获层，不截断 IME 组合态。
+        if !(self.text ?? "").isEmpty { self.text = "" }
     }
 
     override func deleteBackward() {
         onDelete?()
+        if !(self.text ?? "").isEmpty { self.text = "" }
     }
 
     override func caretRect(for position: UITextPosition) -> CGRect { .zero }
@@ -580,6 +850,7 @@ struct KeyInputRepresentable: UIViewRepresentable {
     @Binding var focused: Bool
     var onInsert: (String) -> Void
     var onDelete: () -> Void
+    var onReturn: () -> Void
 
     func makeUIView(context: Context) -> KeyInputField {
         let field = KeyInputField()
@@ -591,12 +862,15 @@ struct KeyInputRepresentable: UIViewRepresentable {
         field.backgroundColor = .secondarySystemBackground
         field.placeholder = L10n.t("Type here to send text directly to the peer")
         field.textAlignment = .center
+        field.returnKeyType = .send
+        field.enablesReturnKeyAutomatically = false
         return field
     }
 
     func updateUIView(_ field: KeyInputField, context: Context) {
         field.onInsert = onInsert
         field.onDelete = onDelete
+        field.onReturn = onReturn
         if focused, !field.isFirstResponder {
             field.becomeFirstResponder()
         } else if !focused, field.isFirstResponder {

@@ -1,6 +1,10 @@
 //! 443 端口 TLS 多路复用。
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Result;
 use rustls::ServerConfig;
@@ -41,6 +45,7 @@ pub async fn serve(
                 let manager = manager.clone();
                 let base_domain = base_domain.clone();
                 let turn_sni = turn_sni.clone();
+                let peer_ip = peer.ip();
                 tokio::spawn(async move {
                     if let Err(error) = handle(
                         stream,
@@ -49,6 +54,7 @@ pub async fn serve(
                         &base_domain,
                         turn_internal,
                         &turn_sni,
+                        peer_ip,
                     )
                     .await
                     {
@@ -71,6 +77,7 @@ async fn handle(
     base_domain: &str,
     turn_internal: Option<SocketAddr>,
     turn_sni: &str,
+    peer_ip: IpAddr,
 ) -> Result<()> {
     let mut tls = match timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
         Ok(Ok(stream)) => stream,
@@ -104,7 +111,7 @@ async fn handle(
             .is_some_and(|name| name.trim().trim_end_matches('.') == base);
     if sni.is_some() && !(sni_is_base && turn_internal.is_some()) {
         // 有 SNI 且既不是 TURN 主机名也不是需要嗅探的裸 base_domain：按 HTTPS 反向代理处理。
-        return http::proxy_http(tls, manager, base_domain).await;
+        return http::proxy_http_for_peer(tls, manager, base_domain, Vec::new(), Some(peer_ip)).await;
     }
 
     // 无 SNI（如 `turns:<ip>:443`）或 SNI 等于裸 base_domain（如 `turns:<base_domain>:8443`）：
@@ -118,7 +125,7 @@ async fn handle(
         }
         warn!("检测到 TURN/TLS 报文，但 TURN 未启用，按 HTTP 处理");
     }
-    http::proxy_http_with_prefix(tls, manager, base_domain, prefix).await
+    http::proxy_http_for_peer(tls, manager, base_domain, prefix, Some(peer_ip)).await
 }
 
 /// 读到至少 8 字节（或超时/对端关闭），用于无 SNI 时的协议嗅探。

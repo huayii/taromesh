@@ -144,9 +144,16 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# 设备信息采集（仅 Unix）：uname / getifaddrs（macOS/iOS 的 MAC 地址）。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 # 远程桌面（`rdp` crate，含 host 捕获/注入）。默认开启；所有桌面/移动端都带。

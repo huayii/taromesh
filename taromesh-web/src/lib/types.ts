@@ -27,6 +27,10 @@ export interface AccountPeer {
   remote_ip: string;
   node_type: string;
   mesh_service_id: string;
+  app_version: string;
+  os_name: string;
+  os_version: string;
+  mac_address: string;
 }
 
 export interface AccountPeersResponse {

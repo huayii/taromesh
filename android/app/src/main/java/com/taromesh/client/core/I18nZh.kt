@@ -169,6 +169,8 @@ object I18nZh {
         "R" to "右",
         "Send text to remote" to "发送文本到远端",
         "Text (Chinese supported via InputConnection)" to "文本（支持中文，走 InputConnection 路径）",
+        "Type here to edit the remote field…" to "在此输入，直接编辑远端文本…",
+        "Done" to "完成",
         "Send" to "发送",
         "Shared folder root" to "共享目录根",
         "Failed to read directory" to "读取目录失败",
@@ -348,6 +350,9 @@ object I18nZh {
         "IPC connection closed" to "IPC 连接已关闭",
         "rdp_connect returned no data" to "rdp_connect 没有返回数据",
         "rdp_connect returned no ws_url" to "rdp_connect 没有返回 ws_url",
+        "Fullscreen" to "全屏",
+        "Exit fullscreen" to "退出全屏",
+        "Rotate" to "旋转",
 
         // 语言设置（语言名用自称，不走翻译）
         "Follow system" to "跟随系统",

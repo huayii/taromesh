@@ -7,7 +7,7 @@ import android.view.Surface
 import java.nio.ByteBuffer
 
 /**
- * H.264（RFV1 codec=4）→ MediaCodec 硬件解码 → SurfaceView。
+ * H.264（RFV1 codec=4）→ MediaCodec 硬件解码 → Surface（TextureView）。
  *
  * 发送端是 ffmpeg，参数 `-g 1 -bf 0`：每个 access unit 都是 IDR、都带重复的
  * SPS/PPS、没有 B 帧（见 crates/rdp/src/ffmpeg.rs）。因此：
@@ -31,7 +31,7 @@ class H264Decoder {
     private var ptsUs = 0L
     private var loggedFirst = false
 
-    /** 绑定输出 Surface（SurfaceView 的 holder）。 */
+    /** 绑定输出 Surface（TextureView 的 SurfaceTexture 包装出来的 Surface）。 */
     fun attach(surface: Surface?) {
         synchronized(lock) {
             this.surface = surface

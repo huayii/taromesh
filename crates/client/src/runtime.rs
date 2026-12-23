@@ -1406,6 +1406,7 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                                 peer_id: retry_peer,
                                                                 token: retry_token,
                                                                 server: retry_server,
+                                                                device: crate::device_info::current(),
                                                             },
                                                         );
                                                     });
@@ -1457,6 +1458,7 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                                 peer_id: retry_peer,
                                                                 token: None,
                                                                 server: None,
+                                                                device: crate::device_info::current(),
                                                             },
                                                         );
                                                     });
@@ -1490,6 +1492,7 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                             peer_id: retry_peer,
                                                             token: retry_token,
                                                             server: retry_server,
+                                                            device: crate::device_info::current(),
                                                         },
                                                     );
                                                 });
