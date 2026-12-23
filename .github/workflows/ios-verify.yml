@@ -2,6 +2,8 @@ name: iOS simulator verify
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ops/ios-verify]
 
 jobs:
   ios:
@@ -9,8 +11,6 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           targets: aarch64-apple-ios-sim
