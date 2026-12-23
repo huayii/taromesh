@@ -14,7 +14,7 @@ permissions:
 jobs:
   macos:
     runs-on: macos-15-intel
-    timeout-minutes: 75
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
         with:
@@ -116,6 +116,9 @@ jobs:
           export TAROMESH_DIST_DIR="$PWD/dist-macos"
           export TAROMESH_DMG=1
           export SDKROOT="$(xcrun --show-sdk-path)"
+          # client-gui / client libclient.a 已在本 job 的 Build 阶段编译完成；
+          # 禁止 Xcode 的 pre-build 脚本在另一套环境里重新编译整个 Rust 依赖树。
+          export TAROMESH_SKIP_LIBCLIENT_BUILD=1
           export TAROMESH_SIGN_IDENTITY="$(security find-identity -v -p codesigning build.keychain 2>/dev/null | grep 'Developer ID Application' | head -1 | sed 's/.*"\(.*\)"/\1/' || true)"
           export TAROMESH_NE_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshNE.provisionprofile"
           export TAROMESH_APP_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"
