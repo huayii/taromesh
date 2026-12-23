@@ -37,6 +37,7 @@ jobs:
           pnpm --dir client-gui install --frozen-lockfile
       - name: Build
         run: |
+          export SDKROOT="$(xcrun --show-sdk-path)"
           pnpm --dir web/app build
           pnpm --dir client-gui build
           cargo build --release -p client --bins
@@ -76,11 +77,26 @@ jobs:
           fi
       - name: Install xcodegen
         run: HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
-      - name: Build app bundle (unsigned, best effort)
-        continue-on-error: true
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: "false"
-        run: pnpm --dir client-gui tauri build --bundles app
+      - name: Assemble app bundle (fresh client-gui + release bundle resources)
+        run: |
+          set -euo pipefail
+          ver="$(python3 - <<'PY'
+          import tomllib
+          print(tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])
+          PY
+          )"
+          app_dir="client-gui/src-tauri/target/release/bundle/macos"
+          rm -rf "$app_dir/TaroMesh.app" /tmp/taromesh-template.zip /tmp/taromesh-template
+          mkdir -p "$app_dir"
+          curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/taromesh-macos-x86_64-$ver.zip" -o /tmp/taromesh-template.zip
+          ditto -x -k /tmp/taromesh-template.zip /tmp/taromesh-template
+          app="$(find /tmp/taromesh-template -maxdepth 2 -name 'TaroMesh.app' -print -quit)"
+          [ -n "$app" ] || { echo "TaroMesh.app template missing"; exit 1; }
+          cp -R "$app" "$app_dir/TaroMesh.app"
+          gui="client-gui/src-tauri/target/release/client-gui"
+          [ -f "$gui" ] || { echo "fresh client-gui binary missing: $gui"; exit 1; }
+          cp "$gui" "$app_dir/TaroMesh.app/Contents/MacOS/client-gui"
+          chmod +x "$app_dir/TaroMesh.app/Contents/MacOS/client-gui"
       - name: Package
         shell: bash
         env:
@@ -99,6 +115,7 @@ jobs:
           export TAROMESH_CA_FILE="$PWD/certs/dev-ca.crt"
           export TAROMESH_DIST_DIR="$PWD/dist-macos"
           export TAROMESH_DMG=1
+          export SDKROOT="$(xcrun --show-sdk-path)"
           export TAROMESH_SIGN_IDENTITY="$(security find-identity -v -p codesigning build.keychain 2>/dev/null | grep 'Developer ID Application' | head -1 | sed 's/.*"\(.*\)"/\1/' || true)"
           export TAROMESH_NE_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshNE.provisionprofile"
           export TAROMESH_APP_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"

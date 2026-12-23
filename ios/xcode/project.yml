@@ -133,10 +133,15 @@ targets:
             exit 0
           fi
           export PATH="/usr/local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          # 显式提供 macOS SDK：GitHub runner / 无登录会话下 cc-rs 不总能
+          # 通过 xcrun 自动探测，ring 的 C 编译会找不到 TargetConditionals.h。
+          if [ -z "${SDKROOT:-}" ] || [ ! -d "${SDKROOT:-}" ]; then
+            export SDKROOT="$(xcrun --show-sdk-path)"
+          fi
           # Xcode 会把 SDKROOT / MACOSX_DEPLOYMENT_TARGET 传给 Rust 的 cc
           # 依赖（sqlite 等），导致 cargo 指纹与普通构建不同、每次都重编。
           # 清掉这些变量，复用 target/release 缓存。
-          unset SDKROOT MACOSX_DEPLOYMENT_TARGET CARGO_TARGET_DIR CARGO_BUILD_TARGET RUSTFLAGS
+          unset MACOSX_DEPLOYMENT_TARGET CARGO_TARGET_DIR CARGO_BUILD_TARGET RUSTFLAGS
           cd "$SRCROOT/../.."
           cargo build -p client --lib --release
     settings:
