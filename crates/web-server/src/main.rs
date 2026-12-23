@@ -56,6 +56,18 @@ pub struct PeerInfo {
     /// 绑定用户（未绑定为空串）。前端据此显示归属，非管理员也只会看到
     #[serde(default)]
     pub account: String,
+    /// 最近一次注册上报的客户端 APP 版本。
+    #[serde(default)]
+    pub app_version: String,
+    /// 操作系统名称（Windows/macOS/Linux/Android/iOS）。
+    #[serde(default)]
+    pub os_name: String,
+    /// 操作系统版本。
+    #[serde(default)]
+    pub os_version: String,
+    /// 主网卡 MAC 地址。
+    #[serde(default)]
+    pub mac_address: String,
 }
 
 /// 节点类型的缺省值（老客户端/老库里没有这个概念）。
@@ -3270,6 +3282,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             post(peer_command_result),
         )
         .route("/api/v1/internal/peer_event", post(peer_event))
+        .route("/api/v1/internal/peer_device", post(peer_device))
         // Signal 接入注册：白名单校验不过一律 403（见 signal_register）。
         .route("/api/v1/internal/signal/register", post(signal_register))
         // 精准在线状态查询的上游端点（Signal 差集复核用）：只回指定
@@ -4400,6 +4413,14 @@ async fn peers_snapshot(state: &AppState, only_account: Option<&str>) -> Vec<Pee
     // 绑定关系与用户角色是「节点属于谁、按什么套餐」的唯一真源。
     let bindings = state.db.list_bindings().await.unwrap_or_default();
     let users = state.db.list_users().await.unwrap_or_default();
+    let device_meta: HashMap<String, shared_control::models::PeerMetaRecord> = state
+        .db
+        .list_peers()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|record| (record.peer_id.clone(), record))
+        .collect();
     let now = unix_now();
     let account_of_peer: HashMap<String, String> = bindings
         .iter()
@@ -4426,6 +4447,7 @@ async fn peers_snapshot(state: &AppState, only_account: Option<&str>) -> Vec<Pee
         })
         .map(|entry| {
             let event = entry.value();
+            let device = device_meta.get(&event.peer_id);
             let meta = state.meta.get(&event.peer_id);
             let meta = meta.as_deref().cloned().unwrap_or_default();
             // 绑定了用户就以该用户**此刻**的角色为准；未绑定才回退到
@@ -4450,6 +4472,14 @@ async fn peers_snapshot(state: &AppState, only_account: Option<&str>) -> Vec<Pee
                 services: meta.services,
                 node_type: default_node_type(),
                 account: account.unwrap_or_default(),
+                app_version: device
+                    .map(|row| row.app_version.clone())
+                    .unwrap_or_default(),
+                os_name: device.map(|row| row.os_name.clone()).unwrap_or_default(),
+                os_version: device.map(|row| row.os_version.clone()).unwrap_or_default(),
+                mac_address: device
+                    .map(|row| row.mac_address.clone())
+                    .unwrap_or_default(),
             }
         })
         .collect();
@@ -4993,6 +5023,50 @@ async fn peer_event(
             } else {
                 "节点已标记为下线".into()
             },
+        }),
+    )
+}
+
+/// Signal Server 随注册上报的客户端设备信息（内部接口）。
+#[derive(Debug, Deserialize)]
+struct PeerDeviceRequest {
+    peer_id: String,
+    #[serde(flatten)]
+    device: common::ClientDeviceInfo,
+}
+
+async fn peer_device(
+    State(state): State<AppState>,
+    Json(request): Json<PeerDeviceRequest>,
+) -> (StatusCode, Json<PeerActionResponse>) {
+    if request.peer_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(PeerActionResponse {
+                success: false,
+                message: "peer_id 不能为空".into(),
+            }),
+        );
+    }
+    if let Err(error) = state
+        .db
+        .upsert_peer_device(&request.peer_id, &request.device)
+        .await
+    {
+        warn!(%error, peer_id = %request.peer_id, "节点设备信息写入数据库失败");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(PeerActionResponse {
+                success: false,
+                message: format!("设备信息保存失败: {error}"),
+            }),
+        );
+    }
+    (
+        StatusCode::OK,
+        Json(PeerActionResponse {
+            success: true,
+            message: "节点设备信息已保存".into(),
         }),
     )
 }
@@ -6849,6 +6923,10 @@ struct AccountPeerEntry {
     node_type: String,
     /// 该节点 `_wireguard` 组网服务 ID（未启用为空串）。
     mesh_service_id: String,
+    app_version: String,
+    os_name: String,
+    os_version: String,
+    mac_address: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -6915,10 +6993,10 @@ async fn get_account_peers(
     let start = (page - 1).saturating_mul(page_size);
     let page_ids: Vec<String> = owned.iter().skip(start).take(page_size).cloned().collect();
 
-    let mut meta_map: HashMap<String, (i64, String)> = HashMap::new();
+    let mut meta_map: HashMap<String, shared_control::models::PeerMetaRecord> = HashMap::new();
     if let Ok(rows) = state.db.list_peers().await {
         for row in rows {
-            meta_map.insert(row.peer_id, (row.last_seen, row.remote_ip));
+            meta_map.insert(row.peer_id.clone(), row);
         }
     }
     let types = state.db.node_types(&page_ids).await.unwrap_or_default();
@@ -6935,7 +7013,9 @@ async fn get_account_peers(
             .get(peer_id)
             .map(|event| event.remote_ip.clone())
             .unwrap_or_default();
-        let (last_seen, meta_ip) = meta_map.get(peer_id).cloned().unwrap_or((0, String::new()));
+        let meta = meta_map.get(peer_id);
+        let last_seen = meta.map(|row| row.last_seen).unwrap_or(0);
+        let meta_ip = meta.map(|row| row.remote_ip.clone()).unwrap_or_default();
         let node_type = types
             .get(peer_id)
             .cloned()
@@ -6959,6 +7039,10 @@ async fn get_account_peers(
             remote_ip: if live_ip.is_empty() { meta_ip } else { live_ip },
             node_type,
             mesh_service_id,
+            app_version: meta.map(|row| row.app_version.clone()).unwrap_or_default(),
+            os_name: meta.map(|row| row.os_name.clone()).unwrap_or_default(),
+            os_version: meta.map(|row| row.os_version.clone()).unwrap_or_default(),
+            mac_address: meta.map(|row| row.mac_address.clone()).unwrap_or_default(),
         });
     }
 
@@ -9136,6 +9220,48 @@ mod tests {
         let records = state.db.list_peers().await?;
         assert_eq!(records.len(), 1, "上下线必须覆盖同一行");
         assert!(!records[0].is_online);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_device_metadata_is_exposed_in_peer_snapshot() -> anyhow::Result<()> {
+        let state = AppState::test().await;
+        let _ = peer_event(
+            State(state.clone()),
+            Json(PeerStateEvent {
+                peer_id: "device-peer".into(),
+                remote_ip: "203.0.113.20".into(),
+                is_online: true,
+                connected_at: 1_700_000_300,
+                signal_id: String::new(),
+            }),
+        )
+        .await;
+        let (status, Json(response)) = peer_device(
+            State(state.clone()),
+            Json(PeerDeviceRequest {
+                peer_id: "device-peer".into(),
+                device: common::ClientDeviceInfo {
+                    app_version: "0.1.4".into(),
+                    os_name: "Windows".into(),
+                    os_version: "10.0.26100".into(),
+                    mac_address: "AA:BB:CC:DD:EE:FF".into(),
+                },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(response.success);
+        let Json(peers) = get_peers(State(state)).await;
+        let peer = peers
+            .iter()
+            .find(|peer| peer.peer_id == "device-peer")
+            .expect("节点应在快照中");
+        assert_eq!(peer.public_address, "203.0.113.20");
+        assert_eq!(peer.app_version, "0.1.4");
+        assert_eq!(peer.os_name, "Windows");
+        assert_eq!(peer.os_version, "10.0.26100");
+        assert_eq!(peer.mac_address, "AA:BB:CC:DD:EE:FF");
         Ok(())
     }
 

@@ -11,6 +11,7 @@ pub mod commands;
 pub mod config;
 pub mod coordination;
 pub mod daemon;
+pub mod device_info;
 pub mod engine;
 pub mod frames;
 pub mod friendly_error;

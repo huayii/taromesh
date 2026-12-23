@@ -65,6 +65,7 @@ targets:
         CFBundleDisplayName: TaroMesh Host
         NSPrincipalClass: NSApplication
         LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        NSSystemExtensionUsageDescription: TaroMesh uses its network extension to provide the mesh VPN and intranet tunnel.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.taromesh.client
@@ -76,15 +77,9 @@ targets:
       properties:
         com.apple.security.app-sandbox: true
         com.apple.security.network.client: true
+        com.apple.developer.system-extension.install: true
         com.apple.developer.networking.networkextension:
-          - app-proxy-provider
-          - content-filter-provider
-          - packet-tunnel-provider
-          - dns-proxy
-          - dns-settings
-          - relay
-          - url-filter-provider
-          - hotspot-provider
+          - packet-tunnel-provider-systemextension
         com.apple.security.application-groups:
           - group.com.taromesh
     dependencies:
@@ -92,15 +87,13 @@ targets:
         embed: true
         codeSign: true
   TaroMeshNE:
-    # 本地开发用 **App Extension（.appex）**：由用户进程加载，和 GUI 共享
-    # App Group（config.ini / IPC socket / data 都是同一份），不需要
-    # System Extension 审批、开发者模式或 SIP，删除 App 即清理。
-    # System Extension（.systemextension）保留为后续分发路线；两者共用
-    # PacketTunnelProvider.swift，但 system extension 需要 main.swift +
-    # NetworkExtension/NEProviderClasses + 完整的 bundle id 产品名。
-    type: app-extension
+    # macOS 分发使用 System Extension（.systemextension）：宿主 App 嵌入
+    # Contents/Library/SystemExtensions，由 sysextd 启动。与 App Extension
+    # 的 entitlements（packet-tunnel-provider-systemextension）和 profile 对齐。
+    type: system-extension
     platform: macOS
     sources:
+      - path: ../TaroMeshNE/main.swift
       - path: ../TaroMeshNE/PacketTunnelProvider.swift
       - path: ../TaroMeshNE/TaroMesh-Bridging-Header.h
       - path: Shared/AppGroup.swift
@@ -108,9 +101,12 @@ targets:
       path: TaroMeshNE/Info.plist
       properties:
         CFBundleDisplayName: TaroMeshNE
-        NSExtension:
-          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
-          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+        CFBundlePackageType: SYSX
+        NSSystemExtensionUsageDescription: TaroMesh uses its network extension to provide the mesh VPN and intranet tunnel.
+        NetworkExtension:
+          NEMachServiceName: $(TeamIdentifierPrefix)com.taromesh.client.ne
+          NEProviderClasses:
+            com.apple.networkextension.packet-tunnel: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
     entitlements:
       # 本地开发签名：与 com.taromesh.client.ne 的 development profile 对齐
       # （不带 -systemextension）。Developer ID 分发由 package.macos.sh 用
@@ -118,14 +114,7 @@ targets:
       path: TaroMeshNE/TaroMeshNE.entitlements
       properties:
         com.apple.developer.networking.networkextension:
-          - app-proxy-provider
-          - content-filter-provider
-          - packet-tunnel-provider
-          - dns-proxy
-          - dns-settings
-          - relay
-          - url-filter-provider
-          - hotspot-provider
+          - packet-tunnel-provider-systemextension
         com.apple.security.app-sandbox: true
         com.apple.security.network.client: true
         com.apple.security.network.server: true
@@ -144,10 +133,15 @@ targets:
             exit 0
           fi
           export PATH="/usr/local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+          # 显式提供 macOS SDK：GitHub runner / 无登录会话下 cc-rs 不总能
+          # 通过 xcrun 自动探测，ring 的 C 编译会找不到 TargetConditionals.h。
+          if [ -z "${SDKROOT:-}" ] || [ ! -d "${SDKROOT:-}" ]; then
+            export SDKROOT="$(xcrun --show-sdk-path)"
+          fi
           # Xcode 会把 SDKROOT / MACOSX_DEPLOYMENT_TARGET 传给 Rust 的 cc
           # 依赖（sqlite 等），导致 cargo 指纹与普通构建不同、每次都重编。
           # 清掉这些变量，复用 target/release 缓存。
-          unset SDKROOT MACOSX_DEPLOYMENT_TARGET CARGO_TARGET_DIR CARGO_BUILD_TARGET RUSTFLAGS
+          unset MACOSX_DEPLOYMENT_TARGET CARGO_TARGET_DIR CARGO_BUILD_TARGET RUSTFLAGS
           cd "$SRCROOT/../.."
           cargo build -p client --lib --release
     settings:

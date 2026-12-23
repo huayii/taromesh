@@ -13,6 +13,46 @@ pub const DISPLAY_NAME: &str = "TaroMesh Daemon";
 /// 描述服务用途。
 pub const DESCRIPTION: &str = "TaroMesh P2P 组网与发布守护进程";
 
+/// 修正 Windows 托盘登录任务的电源/超时设置。
+///
+/// `schtasks /Create` 生成的默认任务带 72 小时运行上限，且会在切到电池时
+/// 结束进程——休眠唤醒/拔电后托盘会凭空消失。这里把任务改为无限时长、允许
+/// 电池运行、失败自动重启；需要管理员权限（安装器/托盘本身就是提权运行）。
+#[cfg(windows)]
+pub fn configure_windows_tray_task(task_name: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if task_name.is_empty() || task_name.contains('\'') || task_name.contains('"') {
+        anyhow::bail!("非法托盘任务名: {task_name}");
+    }
+    let script = format!(
+        "$ErrorActionPreference='Stop'; \
+         $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries \
+           -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) \
+           -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) \
+           -MultipleInstances IgnoreNew; \
+         Set-ScheduledTask -TaskName '{task_name}' -Settings $s | Out-Null"
+    );
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "配置计划任务 {task_name} 失败: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// 服务描述（安装到系统里的那一份）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceSpec {

@@ -267,6 +267,13 @@ private fun TaroMeshRoot(viewModel: AppViewModel) {
         viewModel.disconnectRdp()
     }
 
+    if (rdpState is RdpSession.State.Connected) {
+        // 连接后让画面占满整个窗口（顶部/底部导航不再挤压查看器）；查看器
+        // 自己提供 HUD、工具栏和全屏切换。
+        RemoteDesktopScreen(viewModel)
+        return
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(

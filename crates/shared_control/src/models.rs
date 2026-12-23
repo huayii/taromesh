@@ -15,7 +15,11 @@ pub const SCHEMA_SQL: &[&str] = &[
         role TEXT NOT NULL DEFAULT 'node',
         user_type TEXT NOT NULL DEFAULT 'no_user',
         policy TEXT NOT NULL DEFAULT 'no_user',
-        services TEXT NOT NULL DEFAULT '[]'
+        services TEXT NOT NULL DEFAULT '[]',
+        app_version TEXT NOT NULL DEFAULT '',
+        os_name TEXT NOT NULL DEFAULT '',
+        os_version TEXT NOT NULL DEFAULT '',
+        mac_address TEXT NOT NULL DEFAULT ''
     )"#,
     r#"CREATE TABLE IF NOT EXISTS policies (
         user_type TEXT PRIMARY KEY,
@@ -180,6 +184,14 @@ pub struct PeerMetaRecord {
     #[sqlx(try_from = "i64")]
     pub is_online: bool,
     pub last_seen: i64,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub os_name: String,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub mac_address: String,
 }
 
 /// `server_nodes` row.

@@ -334,6 +334,10 @@ impl Database {
             "ALTER TABLE peers_meta ADD COLUMN user_type TEXT NOT NULL DEFAULT 'no_user'",
             "ALTER TABLE peers_meta ADD COLUMN policy TEXT NOT NULL DEFAULT 'no_user'",
             "ALTER TABLE peers_meta ADD COLUMN services TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE peers_meta ADD COLUMN app_version TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE peers_meta ADD COLUMN os_name TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE peers_meta ADD COLUMN os_version TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE peers_meta ADD COLUMN mac_address TEXT NOT NULL DEFAULT ''",
         ] {
             if let Err(error) = sqlx::query(column).execute(&self.pool).await {
                 let message = error.to_string();
@@ -472,10 +476,37 @@ impl Database {
 
     pub async fn list_peers(&self) -> Result<Vec<PeerMetaRecord>> {
         Ok(sqlx::query_as::<_, PeerMetaRecord>(
-            "SELECT peer_id, remote_ip, is_online, last_seen FROM peers_meta ORDER BY peer_id",
+            "SELECT peer_id, remote_ip, is_online, last_seen, app_version, os_name, os_version, mac_address FROM peers_meta ORDER BY peer_id",
         )
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// 更新节点设备信息；空字段保留旧值（移动端拿不到 MAC 时不清空历史）。
+    pub async fn upsert_peer_device(
+        &self,
+        peer_id: &str,
+        device: &common::ClientDeviceInfo,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO peers_meta (peer_id, app_version, os_name, os_version, mac_address)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT(peer_id) DO UPDATE SET
+                app_version = CASE WHEN excluded.app_version <> '' THEN excluded.app_version ELSE peers_meta.app_version END,
+                os_name = CASE WHEN excluded.os_name <> '' THEN excluded.os_name ELSE peers_meta.os_name END,
+                os_version = CASE WHEN excluded.os_version <> '' THEN excluded.os_version ELSE peers_meta.os_version END,
+                mac_address = CASE WHEN excluded.mac_address <> '' THEN excluded.mac_address ELSE peers_meta.mac_address END
+            "#,
+        )
+        .bind(peer_id)
+        .bind(device.app_version.trim())
+        .bind(device.os_name.trim())
+        .bind(device.os_version.trim())
+        .bind(device.mac_address.trim())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// 删除一个 Peer 的在线快照与管理属性（身份漂移清理用）。
@@ -2340,6 +2371,42 @@ mod tests {
         assert_eq!(peer_a.remote_ip, "10.0.0.9");
         assert_eq!(peer_a.last_seen, 1_700_000_200);
         fs::remove_file(&path).ok();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_device_metadata_persists_and_blank_fields_do_not_erase_history() -> Result<()> {
+        let db = Database::init(":memory:").await?;
+        db.upsert_peer("peer-a", "203.0.113.9", true, 100).await?;
+        db.upsert_peer_device(
+            "peer-a",
+            &common::ClientDeviceInfo {
+                app_version: "0.1.4".into(),
+                os_name: "Windows".into(),
+                os_version: "10.0.26100".into(),
+                mac_address: "AA:BB:CC:DD:EE:FF".into(),
+            },
+        )
+        .await?;
+        // 上下线刷新与空字段更新都不能清掉设备信息。
+        db.upsert_peer("peer-a", "203.0.113.10", false, 200).await?;
+        db.upsert_peer_device(
+            "peer-a",
+            &common::ClientDeviceInfo {
+                app_version: "0.1.5".into(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let peers = db.list_peers().await?;
+        assert_eq!(peers.len(), 1);
+        let peer = &peers[0];
+        assert_eq!(peer.app_version, "0.1.5");
+        assert_eq!(peer.os_name, "Windows");
+        assert_eq!(peer.os_version, "10.0.26100");
+        assert_eq!(peer.mac_address, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(peer.remote_ip, "203.0.113.10");
+        assert!(!peer.is_online);
         Ok(())
     }
 

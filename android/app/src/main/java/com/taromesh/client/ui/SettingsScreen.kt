@@ -189,7 +189,9 @@ fun SettingsScreen(viewModel: AppViewModel, onOpenDiagnostics: () -> Unit) {
             SectionCard(I18n.t("About")) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Image(
-                        painter = painterResource(R.mipmap.ic_launcher),
+                        // API 26+ 上 R.mipmap.ic_launcher 是 adaptive-icon XML，
+                        // Compose painterResource 只支持矢量图/位图，加载会崩溃。
+                        painter = painterResource(R.mipmap.ic_launcher_foreground),
                         contentDescription = I18n.t("Open website"),
                         modifier = Modifier
                             .size(48.dp)

@@ -110,6 +110,7 @@ pub async fn connect_and_register_signal(
             peer_id: peer_id.to_owned(),
             token: verify_token.clone(),
             server,
+            device: crate::device_info::current(),
         },
     )
     .await
@@ -148,6 +149,7 @@ pub async fn register_peer(
             peer_id: peer_id.to_owned(),
             token: verify_token.clone(),
             server,
+            device: crate::device_info::current(),
         },
     )
     .await

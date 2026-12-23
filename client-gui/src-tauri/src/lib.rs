@@ -1745,8 +1745,6 @@ pub fn run() {
             // 内嵌网络扩展的 macOS 构建：启动隧道（sysext 先激活）。
             #[cfg(target_os = "macos")]
             if ne_mode() {
-                // 被控端键鼠注入需要“辅助功能”授权（appex 里请求不会出现在
-                request_accessibility();
                 // 拖到废纸篓 = 卸载：App 包消失后自动清理系统残留。
                 watch_uninstall(app.handle().clone());
                 // 菜单栏图标由独立托盘进程持有（GUI 关闭后仍然存在）。
@@ -2155,57 +2153,6 @@ fn ne_daemon_alive() -> bool {
     ne_socket_path()
         .and_then(|path| UnixStream::connect(path).ok())
         .is_some()
-}
-
-/// macOS「辅助功能」授权：没有它，被控端的键鼠注入会被系统丢弃
-#[cfg(target_os = "macos")]
-fn request_accessibility() {
-    type CFRef = *const std::ffi::c_void;
-    #[link(name = "ApplicationServices", kind = "framework")]
-    extern "C" {
-        fn AXIsProcessTrustedWithOptions(options: CFRef) -> bool;
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFDictionaryCreate(
-            allocator: CFRef,
-            keys: *const CFRef,
-            values: *const CFRef,
-            num_values: isize,
-            key_callbacks: CFRef,
-            value_callbacks: CFRef,
-        ) -> CFRef;
-        fn CFRelease(value: CFRef);
-        static kAXTrustedCheckOptionPrompt: CFRef;
-        static kCFBooleanTrue: CFRef;
-        static kCFTypeDictionaryKeyCallBacks: u8;
-        static kCFTypeDictionaryValueCallBacks: u8;
-    }
-    // SAFETY: 只创建/释放一个 CFDictionary 并查询一次授权状态。
-    unsafe {
-        let keys = [kAXTrustedCheckOptionPrompt];
-        let values = [kCFBooleanTrue];
-        let dict = CFDictionaryCreate(
-            std::ptr::null(),
-            keys.as_ptr(),
-            values.as_ptr(),
-            1,
-            &kCFTypeDictionaryKeyCallBacks as *const u8 as CFRef,
-            &kCFTypeDictionaryValueCallBacks as *const u8 as CFRef,
-        );
-        if dict.is_null() {
-            return;
-        }
-        let trusted = AXIsProcessTrustedWithOptions(dict);
-        CFRelease(dict);
-        if trusted {
-            tracing::info!("已获得 macOS 辅助功能授权（被控端键鼠可用）");
-        } else {
-            tracing::warn!(
-                "未获得 macOS 辅助功能授权：被控端只能观看。请在 系统设置 → 隐私与安全性 → 辅助功能 勾选 TaroMesh"
-            );
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

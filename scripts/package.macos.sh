@@ -137,24 +137,12 @@ if [ "$SKIP_NE_BUILD" != "1" ]; then
       CODE_SIGNING_ALLOWED=NO \
       build )
 fi
-# NE 产物按 project.yml 的实际形态查找（两处都看）：
-#   * .systemextension（分发路线：sysextd 按完整 bundle id
-#     com.taromesh.client.ne.systemextension 查找）；
-#   * .appex（本地开发路线：App Extension，TaroMeshHost.app/PlugIns 下，
-#     package.macos-dev.sh 的开发流程）。
-# 找到哪种就按哪种嵌入：.appex 嵌 PlugIns，.systemextension 嵌
-# Library/SystemExtensions。
-# macOS bash 3.2 在 set -e 下：命令替换里的 find 非零退出（目录不存在/
-# 没匹配）会直接终止脚本，所以两个 find 都要 || true 兜底。
+# 分发版必须使用 System Extension（.systemextension），嵌入
+# Contents/Library/SystemExtensions。App Extension（.appex）与当前 Developer ID
+# profile 中的 packet-tunnel-provider-systemextension 不匹配，系统会拒绝加载。
 NE="$(find "$NE_APP/Contents/Library/SystemExtensions" -maxdepth 1 -name '*.systemextension' -print -quit 2>/dev/null || true)"
-if [ -z "$NE" ]; then
-  NE="$(find "$NE_APP/Contents/PlugIns" -maxdepth 1 \( -name '*.appex' -o -name '*.systemextension' \) -print -quit 2>/dev/null || true)"
-fi
-[ -n "$NE" ] && [ -d "$NE" ] || die "NE 构建产物不存在（$NE_APP 的 SystemExtensions/PlugIns 里既无 .systemextension 也无 .appex）"
-case "$(basename "$NE")" in
-  *.systemextension) NE_DEST="$STAGE/Contents/Library/SystemExtensions" ;;
-  *.appex)           NE_DEST="$STAGE/Contents/PlugIns" ;;
-esac
+[ -n "$NE" ] && [ -d "$NE" ] || die "NE 构建产物不存在：$NE_APP/Contents/Library/SystemExtensions/*.systemextension（App Extension .appex 不能用于分发）"
+NE_DEST="$STAGE/Contents/Library/SystemExtensions"
 
 say "签名 TaroMeshNE"
 if [ "$SIGN_IDENTITY" = "-" ]; then
@@ -188,6 +176,19 @@ xcrun --sdk macosx swiftc -O -target "$HOST_ARCH-apple-macos12.0" \
 say "组装绿色包（${STAGE}）"
 rm -rf "$STAGE"
 ditto "$APP_SRC" "$STAGE"
+# System Extension 激活要求宿主 App 的 Info.plist 带用途说明。
+python3 - "$STAGE/Contents/Info.plist" <<'PY'
+import plistlib, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    data = plistlib.load(f)
+data.setdefault(
+    "NSSystemExtensionUsageDescription",
+    "TaroMesh uses its network extension to provide the mesh VPN and intranet tunnel.",
+)
+with open(path, "wb") as f:
+    plistlib.dump(data, f)
+PY
 # GUI 通过 dlopen 加载 Frameworks/libTaroMeshNEHelper.dylib（见
 # client-gui/src-tauri/src/ne_bridge.rs:helper_path）。
 mkdir -p "$STAGE/Contents/Frameworks"
@@ -197,6 +198,8 @@ cp "$HELPER_DIR/libTaroMeshNEHelper.dylib" "$STAGE/Contents/Frameworks/libTaroMe
 RES_DIR="$STAGE/Contents/Resources/taromesh"
 SERVICE_DIR="$RES_DIR/service"
 mkdir -p "$SERVICE_DIR/certs" "$SERVICE_DIR/rdp-shared" "$NE_DEST"
+rm -rf "$STAGE/Contents/PlugIns" "$STAGE/Contents/Library/SystemExtensions"
+mkdir -p "$NE_DEST"
 for bin in client clientd ipc-probe rdp-probe service-installer taromesh-tray taromesh-input; do
   cp "$SRC/target/release/$bin" "$SERVICE_DIR/$bin"
   chmod +x "$SERVICE_DIR/$bin"
@@ -280,7 +283,13 @@ fi
 say "校验"
 codesign --verify --deep --strict --verbose=2 "$STAGE"
 if [ "$SIGN_IDENTITY" != "-" ]; then
-  codesign -d --entitlements :- "$STAGE" 2>/dev/null | grep -E "system-extension|packet-tunnel|group.com.taromesh" || true
+  codesign -d --entitlements :- "$STAGE" >/tmp/taromesh-app-entitlements.plist 2>/dev/null || true
+  grep -q "system-extension.install" /tmp/taromesh-app-entitlements.plist \
+    || die "宿主 App 缺少 com.apple.developer.system-extension.install entitlement（需更新 Developer ID profile）"
+  grep -q "packet-tunnel-provider-systemextension" /tmp/taromesh-app-entitlements.plist \
+    || die "宿主 App 缺少 packet-tunnel-provider-systemextension entitlement"
+  grep -q "group.com.taromesh" /tmp/taromesh-app-entitlements.plist \
+    || die "宿主 App 缺少 App Group entitlement"
   codesign -dv --verbose=4 "$STAGE" 2>&1 | grep -E "Identifier|TeamIdentifier|Authority=|Timestamp"
 fi
 

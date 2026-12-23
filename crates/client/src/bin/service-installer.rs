@@ -384,6 +384,9 @@ fn ensure_tray(dir: &std::path::Path, config: Option<&std::path::PathBuf>, insta
         ])
         .creation_flags(0x0800_0000)
         .output();
+    if let Err(error) = service::configure_windows_tray_task(&task) {
+        log_line(dir, &format!("配置托盘计划任务失败: {error:#}"));
+    }
 }
 
 /// 卸载时移除托盘进程与登录任务。

@@ -1,9 +1,16 @@
 package com.taromesh.client.ui
 
-import android.view.SurfaceHolder
+import android.app.Activity
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.view.Surface
+import android.view.TextureView
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.lazy.LazyColumn
@@ -16,27 +23,35 @@ import com.taromesh.client.rdp.FileChannel
 import com.taromesh.client.rdp.RemoteFile
 import kotlinx.coroutines.launch
 import java.io.File
-import android.view.SurfaceView
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -57,22 +72,36 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.viewinterop.AndroidView
 import com.taromesh.client.rdp.RdpSession
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
-import kotlin.math.min
+import kotlin.math.roundToInt
 
 /** 远程桌面控制端页。 */
 @Composable
@@ -307,17 +336,30 @@ private fun ConnectedView(
 ) {
     val session = viewModel.rdp
     val clipboard = LocalClipboardManager.current
-    var showTextInput by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
+    val configuration = LocalConfiguration.current
+    val landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    var keyboardOpen by remember { mutableStateOf(false) }
     var showFiles by remember { mutableStateOf(false) }
     /** 左键按住（拖拽/框选用）：按下后移动即拖拽，再点一次松开。 */
     var leftHeld by remember { mutableStateOf(false) }
-    // 最近一次鼠标位置（0..1），右键按钮在当前位置点击。用普通数组而不是
+    /** 全屏时不显示系统状态栏/导航栏与应用内顶部工具栏。 */
+    var fullscreen by remember { mutableStateOf(false) }
+    /** 看图式缩放/平移；scale=1 时恢复直接遥控鼠标。 */
+    var zoom by remember { mutableStateOf(RdpZoomState()) }
+    // 最近一次鼠标位置（0..1），右键按钮在当前位置点击。
     val lastNorm = remember { floatArrayOf(0.5f, 0.5f) }
 
-    // 离开查看器时确保释放按键，避免远端残留“按住”状态。
+    // 离开查看器时释放按键、恢复系统栏和自动旋转，避免远端残留“按住”。
     DisposableEffect(Unit) {
-        onDispose { session.mouseButton("left", false) }
+        onDispose {
+            session.mouseButton("left", false)
+            applyFullscreen(activity, false)
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
     }
+    LaunchedEffect(fullscreen) { applyFullscreen(activity, fullscreen) }
 
     val remoteSize by session.remoteSize.collectAsState()
     val codec by session.codec.collectAsState()
@@ -328,29 +370,56 @@ private fun ConnectedView(
     val remoteWidth = remoteSize.first
     val remoteHeight = remoteSize.second
 
-    // 查看器整体接手势：JPEG（Bitmap）与 H.264（SurfaceView）两种上屏方式
-    Box(
+    // 横竖屏切换或远端分辨率变化后回到「适应窗口」，避免旧缩放落在新画布外。
+    LaunchedEffect(configuration.orientation, remoteWidth, remoteHeight) {
+        zoom = RdpZoomState()
+    }
+
+    BoxWithConstraints(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(remoteWidth, remoteHeight) {
-                val imageWidth = remoteWidth.coerceAtLeast(1)
-                val imageHeight = remoteHeight.coerceAtLeast(1)
-                // 坐标换算全部用 px（pointerInput 的 size/position 都是 px）。
-                val scale = min(
-                    size.width.toFloat() / imageWidth,
-                    size.height.toFloat() / imageHeight,
+            .clipToBounds()
+    ) {
+        val viewportWidth = constraints.maxWidth.toFloat()
+        val viewportHeight = constraints.maxHeight.toFloat()
+        val base = RdpViewport.fit(
+            viewportWidth,
+            viewportHeight,
+            remoteWidth.coerceAtLeast(1).toFloat(),
+            remoteHeight.coerceAtLeast(1).toFloat(),
+        )
+        val density = LocalDensity.current
+        val image = frame?.asImageBitmap()
+        // 手势层只覆盖画面本身：顶部工具条/底部输入面板是它的兄弟节点，
+        // 点按钮不会穿透到远端桌面触发误点击。
+        Box(
+            Modifier
+                .fillMaxSize()
+            .pointerInput(viewportWidth, viewportHeight, remoteWidth, remoteHeight) {
+                val viewportWidth = size.width.toFloat().coerceAtLeast(1f)
+                val viewportHeight = size.height.toFloat().coerceAtLeast(1f)
+                val base = RdpViewport.fit(
+                    viewportWidth,
+                    viewportHeight,
+                    remoteWidth.coerceAtLeast(1).toFloat(),
+                    remoteHeight.coerceAtLeast(1).toFloat(),
                 )
-                val offsetX = (size.width - imageWidth * scale) / 2f
-                val offsetY = (size.height - imageHeight * scale) / 2f
-                val drawnWidth = (imageWidth * scale).coerceAtLeast(1f)
-                val drawnHeight = (imageHeight * scale).coerceAtLeast(1f)
 
-                fun normX(x: Float): Double =
-                    ((x - offsetX) / drawnWidth).toDouble().coerceIn(0.0, 1.0)
+                fun norm(point: Offset): Offset? = RdpViewport.normalized(point, zoom, base)
 
-                fun normY(y: Float): Double =
-                    ((y - offsetY) / drawnHeight).toDouble().coerceIn(0.0, 1.0)
+                fun updateLastNorm(point: Offset) {
+                    val n = norm(point) ?: return
+                    lastNorm[0] = n.x
+                    lastNorm[1] = n.y
+                }
+
+                fun moveTo(point: Offset) {
+                    val n = norm(point) ?: return
+                    lastNorm[0] = n.x
+                    lastNorm[1] = n.y
+                    session.mouseMove(n.x.toDouble(), n.y.toDouble())
+                }
 
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -358,18 +427,9 @@ private fun ConnectedView(
                     var moved = false
                     var rightClicked = false
                     var twoFinger = false
-                    var lastCentroid = down.position
+                    var leftDown = false
                     val startedAt = System.currentTimeMillis()
-
-                    fun moveTo(point: Offset) {
-                        val nx = normX(point.x)
-                        val ny = normY(point.y)
-                        lastNorm[0] = nx.toFloat()
-                        lastNorm[1] = ny.toFloat()
-                        session.mouseMove(nx, ny)
-                    }
-
-                    moveTo(down.position)
+                    if (zoom.scale <= 1.0001f) moveTo(down.position)
                     while (true) {
                         // 用超时等待：手指按住不动时不会有新事件，长按右键
                         val event = withTimeoutOrNull(120) { awaitPointerEvent() }
@@ -377,78 +437,136 @@ private fun ConnectedView(
                             if (!moved && !twoFinger && !rightClicked &&
                                 System.currentTimeMillis() - startedAt >= 550
                             ) {
-                                moveTo(last)
-                                session.mouseButton("right", true)
-                                session.mouseButton("right", false)
+                                if (norm(last) != null) {
+                                    updateLastNorm(last)
+                                    session.mouseMove(lastNorm[0].toDouble(), lastNorm[1].toDouble())
+                                    session.mouseButton("right", true)
+                                    session.mouseButton("right", false)
+                                }
                                 rightClicked = true
                             }
                             continue
                         }
-                        val pressed = event.changes.count { it.pressed }
-                        if (pressed == 0) break
+                        val pressedChanges = event.changes.filter { it.pressed }
+                        val pressed = pressedChanges.size
+                        if (pressed == 0) {
+                            event.changes.firstOrNull()?.let { last = it.position }
+                            break
+                        }
                         if (pressed >= 2) {
                             twoFinger = true
-                            val points = event.changes.filter { it.pressed }.map { it.position }
-                            val sum = points.fold(Offset.Zero) { acc, p -> acc + p }
-                            val centroid = sum / points.size.toFloat()
-                            val dy = centroid.y - lastCentroid.y
-                            val dx = centroid.x - lastCentroid.x
-                            if (abs(dy) > 2f || abs(dx) > 2f) {
-                                // 被控端每 100 单位算一格滚轮；约 35px 手指
-                                session.wheel(dx * 3.0, dy * 3.0)
+                            if (leftDown) {
+                                session.mouseButton("left", false)
+                                leftDown = false
                             }
-                            lastCentroid = centroid
-                        } else {
-                            val change = event.changes.first()
+                            val before = zoom
+                            val zoomChange = event.calculateZoom()
+                            val panChange = event.calculatePan()
+                            val sum = pressedChanges.fold(Offset.Zero) { acc, c -> acc + c.position }
+                            val centroid = sum / pressedChanges.size.toFloat()
+                            val previousCentroid = centroid - panChange
+                            var next = before
+                            val zooming = if (before.scale > 1.0001f) {
+                                abs(zoomChange - 1f) > 0.001f
+                            } else {
+                                zoomChange > 1.02f
+                            }
+                            if (zooming) {
+                                next = RdpViewport.zoomAt(
+                                    next, zoomChange, previousCentroid, base,
+                                    viewportWidth, viewportHeight,
+                                )
+                            }
+                            if (next.scale > 1.0001f) {
+                                next = RdpViewport.panBy(
+                                    next, panChange, base, viewportWidth, viewportHeight,
+                                )
+                                zoom = next
+                            } else {
+                                zoom = RdpZoomState()
+                                // 未放大时的两指拖动保持原来的滚轮语义。
+                                if (abs(panChange.x) > 0.5f || abs(panChange.y) > 0.5f) {
+                                    session.wheel(panChange.x * 3.0, panChange.y * 3.0)
+                                }
+                            }
+                            last = centroid
+                        } else if (!twoFinger) {
+                            val change = pressedChanges.first()
                             val delta = change.position - last
-                            if (delta.getDistance() > 3f) {
+                            if (zoom.scale > 1.0001f) {
+                                // 放大后单指拖动画面（像看图），不移动远端鼠标。
+                                if (delta.getDistance() > 0.2f) {
+                                    zoom = RdpViewport.panBy(
+                                        zoom, delta, base, viewportWidth, viewportHeight,
+                                    )
+                                    if (delta.getDistance() > 1.5f) moved = true
+                                }
+                                updateLastNorm(change.position)
+                            } else if (!rightClicked && delta.getDistance() > 3f) {
                                 moved = true
+                                if (!leftDown) {
+                                    // 单指拖动 = 按住左键拖动（选择文字、拖文件、框选）。
+                                    session.mouseButton("left", true)
+                                    leftDown = true
+                                }
                                 moveTo(change.position)
                             }
                             last = change.position
+                        } else {
+                            // 双指后先抬起一根：等剩下那根也抬起，期间不触发点击。
+                            last = pressedChanges.firstOrNull()?.position ?: last
                         }
                     }
-                    if (!moved && !twoFinger && !rightClicked) {
-                        moveTo(last)
+                    if (leftDown) {
+                        session.mouseButton("left", false)
+                        leftDown = false
+                    }
+                    if (!moved && !twoFinger && !rightClicked && norm(last) != null) {
+                        updateLastNorm(last)
+                        session.mouseMove(lastNorm[0].toDouble(), lastNorm[1].toDouble())
                         session.mouseButton("left", true)
                         session.mouseButton("left", false)
                     }
                 }
             },
-    ) {
-        val image = frame?.asImageBitmap()
+        ) {
+        // 画面本体按远端宽高比放置；缩放围绕左上角展开，再用 pan 平移。
+        Box(
+            Modifier
+                .offset {
+                    IntOffset(
+                        (base.left + zoom.pan.x).roundToInt(),
+                        (base.top + zoom.pan.y).roundToInt(),
+                    )
+                }
+                .size(
+                    width = with(density) { base.width.toDp() },
+                    height = with(density) { base.height.toDp() },
+                )
+                .graphicsLayer {
+                    scaleX = zoom.scale
+                    scaleY = zoom.scale
+                    transformOrigin = TransformOrigin(0f, 0f)
+                },
+        ) {
+            when {
+                codec == 4 -> AndroidView(
+                    // TextureView（而非 SurfaceView）才能跟随外层缩放/平移做双指缩放。
+                    factory = { ctx -> createVideoTextureView(ctx, session) },
+                    modifier = Modifier.fillMaxSize(),
+                )
 
-        when {
-            codec == 4 -> {
-                // H.264：MediaCodec 直接渲染到 SurfaceView（零拷贝上屏）。
-                AndroidView(
-                    factory = { context ->
-                        SurfaceView(context).also { view ->
-                            view.holder.addCallback(object : SurfaceHolder.Callback {
-                                override fun surfaceCreated(holder: SurfaceHolder) =
-                                    session.attachSurface(holder.surface)
-
-                                override fun surfaceChanged(
-                                    holder: SurfaceHolder, format: Int, width: Int, height: Int,
-                                ) = Unit
-
-                                override fun surfaceDestroyed(holder: SurfaceHolder) =
-                                    session.attachSurface(null)
-                            })
-                        }
-                    },
+                image != null -> Image(
+                    bitmap = image,
+                    contentDescription = I18n.t("Remote desktop screen"),
+                    contentScale = ContentScale.FillBounds,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
+        }
 
-            image != null -> Image(
-                bitmap = image,
-                contentDescription = I18n.t("Remote desktop screen"),
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize(),
-            )
-
-            else -> Column(
+        if (codec != 4 && image == null) {
+            Column(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -458,88 +576,126 @@ private fun ConnectedView(
                 Text(I18n.t("Connected, waiting for the host's first frame…"), color = Color.White)
             }
         }
+        }
 
-        // 顶部状态条 + 工具条：**不要放到底部**——底部是 Windows 任务栏/
-        Column(
-            modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth(),
-        ) {
+        if (fullscreen) {
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color(0xCC000000))
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .align(Alignment.TopEnd)
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    text = hud.ifEmpty { I18n.t("Connected") },
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelMedium,
-                )
-                Spacer(Modifier.weight(1f))
-                TextButton(onClick = { viewModel.disconnectRdp() }) {
-                    Text(I18n.t("Disconnect"), color = Color(0xFFFF8080))
+                SmallFloatingActionButton(onClick = { keyboardOpen = !keyboardOpen }) {
+                    Text("⌨")
+                }
+                SmallFloatingActionButton(onClick = {
+                    activity?.requestedOrientation = if (landscape) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    }
+                }) { Text(I18n.t("Rotate")) }
+                SmallFloatingActionButton(onClick = { fullscreen = false }) {
+                    Text(I18n.t("Exit fullscreen"))
                 }
             }
-            Row(
+        } else {
+            // 顶部状态条 + 工具条：不要放到底部——底部是 Windows 任务栏/导航条，
+            // 横向滚动保持所有按钮可及。
+            Column(
                 modifier = Modifier
+                    .align(Alignment.TopCenter)
                     .fillMaxWidth()
-                    .background(Color(0xAA000000))
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .statusBarsPadding(),
             ) {
-                SmallFloatingActionButton(onClick = { showTextInput = true }) { Text("⌨") }
-                SmallFloatingActionButton(onClick = {
-                    clipboard.getText()?.text?.let { session.sendClipboard(it) }
-                }) { Text("↑") }
-                SmallFloatingActionButton(onClick = { session.requestClipboard() }) { Text("↓") }
-                SmallFloatingActionButton(onClick = { session.tapKey("Escape", "Escape") }) {
-                    Text("Esc")
-                }
-                SmallFloatingActionButton(onClick = { session.releaseAll() }) { Text(I18n.t("Rls")) }
-                SmallFloatingActionButton(onClick = {
-                    audioOn = !audioOn
-                    session.audioEnabled = audioOn
-                }) { Text(if (audioOn) I18n.t("Snd") else I18n.t("Mute")) }
-                // 编码三档（自动 / JPEG / H.264）：点一下在 自动 → JPEG → H.264
-                // 之间循环，与桌面端的编码选择保持一致。
-                SmallFloatingActionButton(onClick = {
-                    session.setCodec(
-                        when (codecPreference) {
-                            "auto" -> "jpeg"
-                            "jpeg" -> "h264"
-                            else -> "auto"
-                        },
-                    )
-                }) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xCC000000))
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
-                        when (codecPreference) {
-                            "jpeg" -> "JPEG"
-                            "h264" -> "H264"
-                            else -> I18n.t("Auto")
-                        },
+                        text = hud.ifEmpty { I18n.t("Connected") },
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
                     )
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { viewModel.disconnectRdp() }) {
+                        Text(I18n.t("Disconnect"), color = Color(0xFFFF8080))
+                    }
                 }
-                SmallFloatingActionButton(onClick = { showFiles = true }) { Text(I18n.t("Files")) }
-                // 左键按住（拖拽/框选）：再点一次松开。
-                SmallFloatingActionButton(
-                    onClick = {
-                        session.mouseButton("left", !leftHeld)
-                        leftHeld = !leftHeld
-                    },
-                    containerColor = if (leftHeld) Color(0xFF2563EB) else Color(0xFF374151),
-                    contentColor = Color.White,
-                ) { Text(if (leftHeld) I18n.t("L•") else I18n.t("L")) }
-                SmallFloatingActionButton(
-                    onClick = {
-                        session.mouseMove(lastNorm[0].toDouble(), lastNorm[1].toDouble())
-                        session.mouseButton("right", true)
-                        session.mouseButton("right", false)
-                    },
-                    containerColor = Color(0xFF374151),
-                    contentColor = Color.White,
-                ) { Text(I18n.t("R")) }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xAA000000))
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    SmallFloatingActionButton(onClick = { keyboardOpen = !keyboardOpen }) { Text("⌨") }
+                    SmallFloatingActionButton(onClick = {
+                        clipboard.getText()?.text?.let { session.sendClipboard(it) }
+                    }) { Text("↑") }
+                    SmallFloatingActionButton(onClick = { session.requestClipboard() }) { Text("↓") }
+                    SmallFloatingActionButton(onClick = { session.tapKey("Escape", "Escape") }) {
+                        Text("Esc")
+                    }
+                    SmallFloatingActionButton(onClick = { session.releaseAll() }) { Text(I18n.t("Rls")) }
+                    SmallFloatingActionButton(onClick = {
+                        audioOn = !audioOn
+                        session.audioEnabled = audioOn
+                    }) { Text(if (audioOn) I18n.t("Snd") else I18n.t("Mute")) }
+                    // 编码三档（自动 / JPEG / H.264）：点一下在 自动 → JPEG → H.264
+                    // 之间循环，与桌面端的编码选择保持一致。
+                    SmallFloatingActionButton(onClick = {
+                        session.setCodec(
+                            when (codecPreference) {
+                                "auto" -> "jpeg"
+                                "jpeg" -> "h264"
+                                else -> "auto"
+                            },
+                        )
+                    }) {
+                        Text(
+                            when (codecPreference) {
+                                "jpeg" -> "JPEG"
+                                "h264" -> "H264"
+                                else -> I18n.t("Auto")
+                            },
+                        )
+                    }
+                    SmallFloatingActionButton(onClick = { showFiles = true }) { Text(I18n.t("Files")) }
+                    // 左键按住（拖拽/框选）：再点一次松开。
+                    SmallFloatingActionButton(
+                        onClick = {
+                            session.mouseButton("left", !leftHeld)
+                            leftHeld = !leftHeld
+                        },
+                        containerColor = if (leftHeld) Color(0xFF2563EB) else Color(0xFF374151),
+                        contentColor = Color.White,
+                    ) { Text(if (leftHeld) I18n.t("L•") else I18n.t("L")) }
+                    SmallFloatingActionButton(
+                        onClick = {
+                            session.mouseMove(lastNorm[0].toDouble(), lastNorm[1].toDouble())
+                            session.mouseButton("right", true)
+                            session.mouseButton("right", false)
+                        },
+                        containerColor = Color(0xFF374151),
+                        contentColor = Color.White,
+                    ) { Text(I18n.t("R")) }
+                    SmallFloatingActionButton(onClick = {
+                        activity?.requestedOrientation = if (landscape) {
+                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                        } else {
+                            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        }
+                    }) { Text(I18n.t("Rotate")) }
+                    SmallFloatingActionButton(onClick = { fullscreen = true }) {
+                        Text(I18n.t("Fullscreen"))
+                    }
+                }
             }
         }
 
@@ -550,10 +706,14 @@ private fun ConnectedView(
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .then(if (fullscreen) Modifier else Modifier.navigationBarsPadding())
                     .padding(bottom = 24.dp)
                     .background(Color(0xCC000000), RoundedCornerShape(8.dp))
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             )
+        }
+        if (keyboardOpen) {
+            RemoteKeyboardPanel(session, onClose = { keyboardOpen = false })
         }
     }
 
@@ -561,30 +721,185 @@ private fun ConnectedView(
         FileBrowserDialog(session, onDismiss = { showFiles = false })
     }
 
-    if (showTextInput) {
-        var text by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { showTextInput = false },
-            title = { Text(I18n.t("Send text to remote")) },
-            text = {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    label = { Text(I18n.t("Text (Chinese supported via InputConnection)")) },
-                    modifier = Modifier.fillMaxWidth(),
+}
+
+/**
+ * 远端键盘输入条：挂在系统输入法上，已提交文本（composition == null）按增量
+ * 发 text 事件，退格发 Backspace，中文输入法组合期间不发送拼音字母。
+ */
+@Composable
+private fun BoxScope.RemoteKeyboardPanel(session: RdpSession, onClose: () -> Unit) {
+    var field by remember { mutableStateOf(TextFieldValue("")) }
+    var committed by remember { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    var modifiers by remember { mutableStateOf(setOf<String>()) }
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+        kotlinx.coroutines.delay(80)
+        keyboard?.show()
+    }
+    DisposableEffect(Unit) {
+        onDispose { keyboard?.hide() }
+    }
+
+    Column(
+        modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .background(Color(0xF2111827))
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            OutlinedTextField(
+                value = field,
+                onValueChange = { next ->
+                    val composing = next.composition != null
+                    if (!composing) {
+                        applyRemoteTextEdits(committed, next.text) { edit ->
+                            when (edit) {
+                                is RemoteTextEdit.Insert -> session.text(edit.text)
+                                RemoteTextEdit.Backspace -> session.tapKey("Backspace", "Backspace")
+                            }
+                        }
+                        committed = next.text
+                    }
+                    field = next
+                },
+                singleLine = true,
+                placeholder = { Text(I18n.t("Type here to edit the remote field…")) },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = {
+                    session.tapKey("Enter", "Enter")
+                }),
+                modifier = Modifier.weight(1f).focusRequester(focusRequester),
+            )
+            TextButton(onClick = {
+                keyboard?.hide()
+                onClose()
+            }) { Text(I18n.t("Done")) }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            RemoteKeyButton("Esc") { session.tapKey("Escape", "Escape") }
+            RemoteKeyButton("Tab") { session.tapKey("Tab", "Tab") }
+            RemoteKeyButton("⌫") { session.tapKey("Backspace", "Backspace") }
+            RemoteKeyButton("⏎") { session.tapKey("Enter", "Enter") }
+            RemoteKeyButton("←") { session.tapKey("ArrowLeft", "ArrowLeft") }
+            RemoteKeyButton("↑") { session.tapKey("ArrowUp", "ArrowUp") }
+            RemoteKeyButton("↓") { session.tapKey("ArrowDown", "ArrowDown") }
+            RemoteKeyButton("→") { session.tapKey("ArrowRight", "ArrowRight") }
+            listOf(
+                Triple("Ctrl", "Control", "ControlLeft"),
+                Triple("Alt", "Alt", "AltLeft"),
+                Triple("Shift", "Shift", "ShiftLeft"),
+            ).forEach { (label, key, code) ->
+                val active = modifiers.contains(code)
+                RemoteKeyButton(
+                    label,
+                    active = active,
+                    onClick = {
+                        if (active) {
+                            modifiers = modifiers - code
+                            session.key(key, code, false)
+                        } else {
+                            modifiers = modifiers + code
+                            session.key(key, code, true)
+                        }
+                    },
                 )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (text.isNotEmpty()) session.text(text)
-                    showTextInput = false
-                }) { Text(I18n.t("Send")) }
-            },
-            dismissButton = { TextButton(onClick = { showTextInput = false }) { Text(I18n.t("Cancel")) } },
-        )
+            }
+        }
     }
 }
 
+@Composable
+private fun RemoteKeyButton(
+    label: String,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
+    SmallFloatingActionButton(
+        onClick = onClick,
+        containerColor = if (active) Color(0xFF2563EB) else Color(0xFF374151),
+        contentColor = Color.White,
+    ) { Text(label) }
+}
+
+/** H.264 解码输出用 TextureView 承载，外层缩放/平移才会对视频生效。 */
+private fun createVideoTextureView(context: Context, session: RdpSession): TextureView {
+    var surface: Surface? = null
+    return TextureView(context).apply {
+        surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(
+                surfaceTexture: SurfaceTexture,
+                width: Int,
+                height: Int,
+            ) {
+                surface?.release()
+                val next = Surface(surfaceTexture)
+                surface = next
+                session.attachSurface(next)
+            }
+
+            override fun onSurfaceTextureSizeChanged(
+                surfaceTexture: SurfaceTexture,
+                width: Int,
+                height: Int,
+            ) = Unit
+
+            override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+                session.attachSurface(null)
+                surface?.release()
+                surface = null
+                return true
+            }
+
+            override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
+        }
+    }
+}
+
+/** 全屏切换：隐藏/恢复系统栏并允许内容进入刘海区域。 */
+private fun applyFullscreen(activity: Activity?, fullscreen: Boolean) {
+    val window = activity?.window ?: return
+    val controller = WindowCompat.getInsetsController(window, window.decorView)
+    controller.systemBarsBehavior =
+        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    if (fullscreen) {
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    } else {
+        controller.show(WindowInsetsCompat.Type.systemBars())
+    }
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+        val attributes = window.attributes
+        attributes.layoutInDisplayCutoutMode = if (fullscreen) {
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        } else {
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+        }
+        window.attributes = attributes
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 /**
  * 文件通道浏览器：浏览远端共享目录、下载文件、上传本地文件。

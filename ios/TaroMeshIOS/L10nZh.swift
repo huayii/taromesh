@@ -307,6 +307,9 @@ enum L10nZh {
         "IPC request failed (no reason given)": "IPC 处理失败（无原因）",
         "Failed to read IPC (errno {code})": "读取 IPC 失败（errno {code}）",
         "Failed to write IPC (errno {code})": "写入 IPC 失败（errno {code}）",
+        "Fullscreen": "全屏",
+        "Exit fullscreen": "退出全屏",
+        "Rotate": "旋转",
 
         // 托盘（TrayHelper）
         "Quit": "退出",

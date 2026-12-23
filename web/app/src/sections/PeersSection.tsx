@@ -24,6 +24,10 @@ export default function PeersSection({ visible, canWrite, peers, onDisconnect, o
               <th className="py-2 pr-4">Peer ID</th>
               <th className="py-2 pr-4">{t('Role/User')}</th>
               <th className="py-2 pr-4">{t('Public address/Tunnel')}</th>
+              <th className="py-2 pr-4">{t('App version')}</th>
+              <th className="py-2 pr-4">{t('Operating system')}</th>
+              <th className="py-2 pr-4">{t('OS version')}</th>
+              <th className="py-2 pr-4">{t('MAC address')}</th>
               <th className="py-2 pr-4">{t('Current policy')}</th>
               <th className="py-2 pr-4">{t('Status')}</th>
               <th className="py-2 pr-4">{t('Actions')}</th>
@@ -42,6 +46,10 @@ export default function PeersSection({ visible, canWrite, peers, onDisconnect, o
                   ) : null}
                 </td>
                 <td className="py-3 pr-4">{peer.public_address}</td>
+                <td className="py-3 pr-4">{peer.app_version || '—'}</td>
+                <td className="py-3 pr-4">{peer.os_name || '—'}</td>
+                <td className="py-3 pr-4">{peer.os_version || '—'}</td>
+                <td className="py-3 pr-4 font-mono text-xs">{peer.mac_address || '—'}</td>
                 <td className="py-3 pr-4">{peer.policy}</td>
                 <td className="py-3 pr-4">
                   <span
