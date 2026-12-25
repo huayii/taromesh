@@ -626,7 +626,21 @@ jobs:
           pem.write(p8); pem.close()
           proc = subprocess.run(["openssl", "dgst", "-sha256", "-sign", pem.name, "-binary"],
                                 input=signing_input, capture_output=True)
-          sig = base64.urlsafe_b64encode(proc.stdout).rstrip(b"=")
+          # openssl 输出 DER（SEQUENCE { INTEGER r, INTEGER s }）；JWT ES256 要求
+          # IEEE P1363 的 raw R||S（各 32 字节），直接 base64 DER 会被 ASC 401 拒绝。
+          der = proc.stdout
+          def read_len(buf, i):
+              l = buf[i]; i += 1
+              if l & 0x80:
+                  n = l & 0x7f; l = int.from_bytes(buf[i:i+n], "big"); i += n
+              return l, i
+          assert der[0] == 0x30
+          _, i = read_len(der, 1)
+          assert der[i] == 0x02
+          lr, i = read_len(der, i + 1); r = der[i:i+lr]; i += lr
+          assert der[i] == 0x02
+          ls, i = read_len(der, i + 1); s = der[i:i+ls]
+          sig = base64.urlsafe_b64encode(r.lstrip(b"\0").rjust(32, b"\0") + s.lstrip(b"\0").rjust(32, b"\0")).rstrip(b"=")
           print((signing_input + b"." + sig).decode())
           PY
           )"

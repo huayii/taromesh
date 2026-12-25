@@ -1,4 +1,4 @@
-import { API_BASE } from "@/lib/api";
+import { API_BASE, OFFICIAL_API_BASE } from "@/lib/api";
 
 // 客户端自动更新入口的反向代理。
 
@@ -142,7 +142,6 @@ async function proxy(
   const { path } = await context.params;
   const incoming = new URL(request.url);
   const suffix = path.map((segment) => encodeURIComponent(segment)).join("/");
-  const target = `${API_BASE}/api/v1/update/${suffix}${incoming.search}`;
 
   const headers = new Headers();
   const accept = request.headers.get("accept");
@@ -150,16 +149,26 @@ async function proxy(
   const range = request.headers.get("range");
   if (range) headers.set("range", range);
 
+  // 配置的上游不可达（或返回 5xx）时，回退到官方 web-server。
+  // 官方 Vercel/EdgeOne 部署的环境变量可能仍指向已下线的旧地址；
+  // 未自建 web-server 的社区客户端也应能通过官方更新入口拿到清单。
+  const bases = [API_BASE, OFFICIAL_API_BASE].filter(
+    (base, index, list) => base && list.indexOf(base) === index,
+  );
   let upstream: Response | null = null;
-  try {
-    upstream = await fetch(target, {
-      method: "GET",
-      headers,
-      cache: "no-store",
-      redirect: "follow",
-    });
-  } catch {
-    upstream = null;
+  for (const base of bases) {
+    try {
+      const response = await fetch(`${base}/api/v1/update/${suffix}${incoming.search}`, {
+        method: "GET",
+        headers,
+        cache: "no-store",
+        redirect: "follow",
+      });
+      upstream = response;
+      if (response.status < 500) break;
+    } catch {
+      upstream = null;
+    }
   }
   if (!upstream || upstream.status >= 500) {
     const fallback = await githubUpdateFallback(request, path);
