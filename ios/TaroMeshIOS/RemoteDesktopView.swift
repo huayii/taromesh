@@ -73,6 +73,19 @@ struct RemoteDesktopView: View {
             } footer: {
                 Text(L10n.t("Clarity first: JPEG is recommended on LANs (RGB 92, sharpest text). Smoothness first: H.264 is hardware-decoded by the iPad and saves bandwidth, but the host bitrate is fixed at 2500kbps and fast dragging appears blurry."))
             }
+            Section {
+                Picker(L10n.t("Encoding resolution"), selection: $rdp.resolutionPreference) {
+                    Text(L10n.t("Original resolution")).tag(0)
+                    Text("2560×1440").tag(2560)
+                    Text("1920×1080").tag(1920)
+                    Text("1600×900").tag(1600)
+                    Text("1280×720").tag(1280)
+                    Text("1024×768").tag(1024)
+                    Text("800×600").tag(800)
+                }
+            } footer: {
+                Text(L10n.t("Original resolution sends the host's native pixels; lower widths trade sharpness for less bandwidth."))
+            }
             if !rdp.recent.isEmpty {
                 Section(header: Text(L10n.t("Recent connections (tap to connect)"))) {
                     TextField(L10n.t("Filter: name / service ID / peer ID"), text: $recentFilter)
@@ -819,31 +832,70 @@ struct ClipboardSheet: View {
     }
 }
 
-// MARK: - 系统键盘输入（逐字发送 text 事件）
+// MARK: - 系统键盘输入（捕获已提交文本，支持中文输入法组合态）
 
-final class KeyInputField: UITextField {
+/// 不能只重写 insertText：软键盘/中文输入法（marked text）下部分输入不会经过它，
+/// 组合期间还会把拼音字母误发到远端。改为让系统输入法在隐藏输入框里正常组合，
+/// 只在组合结束、文本已提交后通过 editingChanged 取出内容清空并发送；
+/// 空框的退格单独用 deleteBackward 捕获，Return 用 delegate 捕获。
+final class KeyInputField: UITextField, UITextFieldDelegate {
     var onInsert: ((String) -> Void)?
     var onDelete: (() -> Void)?
     var onReturn: (() -> Void)?
+    private var focusLogged: Bool?
 
-    override func insertText(_ text: String) {
-        if text == "\n" || text == "\r" {
-            onReturn?()
-        } else if !text.isEmpty {
-            onInsert?(text)
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configureCapture()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureCapture()
+    }
+
+    private func configureCapture() {
+        delegate = self
+        addTarget(self, action: #selector(handleEditingChanged), for: .editingChanged)
+    }
+
+    @objc private func handleEditingChanged() {
+        if markedTextRange != nil {
+            RdpSession.diag("editingChanged: marked text active, wait for commit")
+            return
         }
-        // 保持输入框为空：只做系统输入法/硬件键盘的捕获层，不截断 IME 组合态。
-        if !(self.text ?? "").isEmpty { self.text = "" }
+        let committed = text ?? ""
+        guard !committed.isEmpty else { return }
+        text = ""
+        RdpSession.diag("editingChanged: commit chars=\(committed.count)")
+        onInsert?(committed)
     }
 
     override func deleteBackward() {
-        onDelete?()
-        if !(self.text ?? "").isEmpty { self.text = "" }
+        if markedTextRange == nil, (text ?? "").isEmpty {
+            RdpSession.diag("deleteBackward: empty field")
+            onDelete?()
+            return
+        }
+        super.deleteBackward()
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        RdpSession.diag("textFieldShouldReturn")
+        onReturn?()
+        return false
     }
 
     override func caretRect(for position: UITextPosition) -> CGRect { .zero }
 
     override func selectionRects(for range: UITextRange) -> [UITextSelectionRect] { [] }
+
+    func logFocusIfChanged(_ focused: Bool) {
+        if focusLogged != focused {
+            focusLogged = focused
+            RdpSession.diag("updateUIView focused=\(focused) isFirstResponder=\(isFirstResponder) window=\(window != nil)")
+        }
+    }
 }
 
 struct KeyInputRepresentable: UIViewRepresentable {
@@ -859,6 +911,7 @@ struct KeyInputRepresentable: UIViewRepresentable {
         field.spellCheckingType = .no
         field.smartQuotesType = .no
         field.smartDashesType = .no
+        field.keyboardType = .default
         field.backgroundColor = .secondarySystemBackground
         field.placeholder = L10n.t("Type here to send text directly to the peer")
         field.textAlignment = .center
@@ -872,9 +925,12 @@ struct KeyInputRepresentable: UIViewRepresentable {
         field.onDelete = onDelete
         field.onReturn = onReturn
         if focused, !field.isFirstResponder {
-            field.becomeFirstResponder()
+            let became = field.becomeFirstResponder()
+            RdpSession.diag("becomeFirstResponder -> \(became)")
         } else if !focused, field.isFirstResponder {
             field.resignFirstResponder()
+            RdpSession.diag("resignFirstResponder")
         }
+        field.logFocusIfChanged(focused)
     }
 }

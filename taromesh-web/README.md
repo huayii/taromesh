@@ -15,7 +15,7 @@ TaroMesh 的面向终端用户的宣传官网 + 账号自助后台（独立域�
   - `login-{zh,en}.png` / `register-{zh,en}.png`：本地 `next start` 后由 headless Chrome 截取的真实页面（1440×900）。
   - `mesh-android.png` / `remote-desktop-android.png`：复制自仓库 `artifacts/android/` 的 Android 模拟器实机截图。
   - `publish-{zh,en}.png` / `remote-desktop-session-{zh,en}.png`：按桌面客户端真实布局与品牌程序化绘制的界面示意图（HTML + headless Chrome 渲染），文档图注已注明。
-- 下载清单集中在 `src/lib/site-config.ts`：`RELEASE_VERSION`（当前 0.1.4）、`PLATFORMS`（客户端）与 `SERVER_PRODUCTS`（Linux 服务端，amd64/arm64）；链接跟随 GitHub 最新 Release 的制品名（`/releases/latest/download/<asset>`）。
+- 下载清单集中在 `src/lib/site-config.ts`：`RELEASE_VERSION`（当前 0.1.5）、`PLATFORMS`（客户端）与 `SERVER_PRODUCTS`（Linux 服务端，amd64/arm64）；链接跟随 GitHub 最新 Release 的制品名（`/releases/latest/download/<asset>`）。
 
 ## 目录
 

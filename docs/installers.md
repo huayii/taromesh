@@ -112,7 +112,9 @@ Windows 每个架构只保留两份产物：`TaroMesh-Setup-<版本>-<x64|arm64>
 
 ```text
 /opt/taromesh/client-gui           桌面界面
+/opt/taromesh/taromesh-updater -> bin/taromesh-updater  自动更新器
 /opt/taromesh/bin/client           RDP/组网守护进程
+/opt/taromesh/bin/taromesh-updater 自动更新器（check/download/apply/rollback）
 /opt/taromesh/bin/service-installer
 /opt/taromesh/bin/taromesh-tray
 /opt/taromesh/service/client -> ../bin/client   （GUI 按此路径找守护进程）

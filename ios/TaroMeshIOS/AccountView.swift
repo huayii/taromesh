@@ -350,7 +350,7 @@ struct AccountView: View {
                 Button {
                     _ = UpdateManager.openWebsite()
                 } label: {
-                    if let logo = brand.logo {
+                    if let logo = brand.logo ?? UIImage(named: "BrandLogo") {
                         Image(uiImage: logo)
                             .resizable()
                             .scaledToFit()

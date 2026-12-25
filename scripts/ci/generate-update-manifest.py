@@ -4,9 +4,9 @@
 Scans release assets named:
   TaroMesh-<ver>-x64.zip / TaroMesh-<ver>-arm64.zip (Windows portable/update)
   taromesh-desktop-<ver>-linux-x86_64.zip / ...-aarch64.zip (Linux desktop)
-  taromesh-macos-aarch64-<ver>.zip
+  taromesh-macos-<ver>.zip (Apple Silicon) / taromesh-macos-aarch64-<ver>.zip
   taromesh-macos-x86_64-<ver>.zip
-  taromesh-android-universal-<ver>.apk
+  taromesh-android-[release-|debug-]universal-<ver>.apk
   taromesh-openwrt-<ipk-arch>-<plain|compressed>-<ver>.ipk
 
 The generated file can be imported with scripts/ci/import-update-artifacts.py.
@@ -55,10 +55,16 @@ def parse_name(name: str, version: str):
         return "windows", m.group(1)
     if name.startswith("taromesh-linux-") and name.endswith(f"{version}.tar.gz"):
         return "linux", "x86_64"
-    m = re.match(rf"taromesh-macos-(aarch64|x86_64)-{v}\.zip$", name)
+    m = re.match(rf"taromesh-macos-(aarch64|x86_64)-{v}\.zip$", name) or re.match(
+        rf"taromesh-macos-{v}-(aarch64|x86_64)\.zip$", name
+    )
     if m:
         return "macos", m.group(1)
-    m = re.match(rf"taromesh-android-universal-{re.escape(version)}\.apk$", name)
+    # release.yml 的 Apple Silicon 便携包不带架构后缀（官网下载页也用它）。
+    if re.match(rf"taromesh-macos-{v}\.zip$", name):
+        return "macos", "aarch64"
+    # 正式包带 release-，调试构建带 debug-；两者都可更新，正式包优先。
+    m = re.match(rf"taromesh-android-(release-|debug-)?universal-{re.escape(version)}\.apk$", name)
     if m:
         return "android", ""
     m = re.match(rf"taromesh-openwrt-([A-Za-z0-9_\-]+)-(plain|compressed)-{re.escape(version)}\.ipk$", name)

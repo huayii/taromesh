@@ -68,8 +68,10 @@ to_win_path() {
 fetch_dmg() {
   local result_file="$1"   # 远端打包日志（dev=package.log）
   local remote_dmg local_dmg remote_hash local_hash
+  # package.macos.sh 输出的是绝对路径（/Users/...），这里匹配不到属正常，
+  # 由下面的 ls -t 兜底；必须 || true，否则 pipefail + set -e 会直接退出。
   remote_dmg="$(grep -oE '~/taromesh-dist/TaroMesh-[0-9-]+\.dmg' "$result_file" \
-    | tail -1 | sed 's#^~#$HOME#')"
+    | tail -1 | sed 's#^~#$HOME#' || true)"
   if [ -z "$remote_dmg" ]; then
     remote_dmg="$(rssh "ls -t ~/taromesh-dist/TaroMesh-*.dmg 2>/dev/null | head -1")"
   fi
@@ -82,8 +84,13 @@ fetch_dmg() {
   local_dmg="$DIST/$(basename "$remote_dmg")"
   scp $SSH_OPTS "$HOST:$remote_dmg" "$(to_win_path "$local_dmg")" >/dev/null
   remote_hash="$(rssh "shasum -a 256 '$remote_dmg' | cut -d' ' -f1")"
-  local_hash="$(shasum -a 256 "$(to_win_path "$local_dmg")" 2>/dev/null \
-    | cut -d' ' -f1 || sha256sum "$(to_win_path "$local_dmg")" 2>/dev/null | cut -d' ' -f1)"
+  # 本机哈希工具（Git Bash 的 sha256sum/shasum）只认 MSYS 路径，不能传
+  # cygpath -w 的 E:\... 反斜杠路径；scp 才需要 Windows 路径。
+  if command -v sha256sum >/dev/null 2>&1; then
+    local_hash="$(sha256sum "$local_dmg" | cut -d' ' -f1)"
+  else
+    local_hash="$(shasum -a 256 "$local_dmg" 2>/dev/null | cut -d' ' -f1 || true)"
+  fi
   if [ -n "$remote_hash" ] && [ -n "$local_hash" ] && [ "$remote_hash" != "$local_hash" ]; then
     echo "错误：dmg 回传后 SHA-256 不一致（$remote_dmg）" >&2
     return 1
@@ -175,9 +182,16 @@ fi
 
 STEP="打包 / 签名 / 公证"
 rssh "export PATH=\"\$HOME/.cargo/bin:$NODE_BIN:/opt/homebrew/bin:\$PATH\"
+  if [ -n '${TAROMESH_KEYCHAIN_PASSWORD:-}' ]; then
+    security unlock-keychain -p '${TAROMESH_KEYCHAIN_PASSWORD:-}' \"\$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 || true
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k '${TAROMESH_KEYCHAIN_PASSWORD:-}' \"\$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 || true
+  fi
   cd \"\$HOME/$REMOTE_DIR\"
   export TAROMESH_SIGNAL_URL='${TAROMESH_SIGNAL_URL:-wss://ws.taromesh.com/ws}'
   export TAROMESH_RDP_PASSWORD='${TAROMESH_RDP_PASSWORD:-}'
+  export TAROMESH_SIGN_IDENTITY='${TAROMESH_SIGN_IDENTITY:-}'
+  export TAROMESH_TEAM_ID='${TAROMESH_TEAM_ID:-}'
+  export TAROMESH_CA_FILE='${TAROMESH_CA_FILE:-}'
   export TAROMESH_NE_PROFILE_FILE='${TAROMESH_NE_PROFILE_FILE:-}'
   export TAROMESH_APP_PROFILE_FILE='${TAROMESH_APP_PROFILE_FILE:-}'
   export TAROMESH_NOTARY_PROFILE='${TAROMESH_NOTARY_PROFILE:-}'

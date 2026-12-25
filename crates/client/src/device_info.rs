@@ -204,14 +204,11 @@ fn mac_address() -> Option<String> {
                 let len = (*sdl).sdl_alen as usize;
                 if len == 6 {
                     let name_len = ((*sdl).sdl_nlen as usize).min((*sdl).sdl_data.len());
-                    let name = std::slice::from_raw_parts(
-                        (*sdl).sdl_data.as_ptr() as *const u8,
-                        name_len,
-                    );
+                    let name =
+                        std::slice::from_raw_parts((*sdl).sdl_data.as_ptr() as *const u8, name_len);
                     if !name.starts_with(b"lo") {
                         let bytes = std::slice::from_raw_parts(
-                            ((*sdl).sdl_data.as_ptr() as *const u8)
-                                .add((*sdl).sdl_nlen as usize),
+                            ((*sdl).sdl_data.as_ptr() as *const u8).add((*sdl).sdl_nlen as usize),
                             6,
                         );
                         if bytes != [0; 6] {

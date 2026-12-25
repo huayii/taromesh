@@ -1732,13 +1732,17 @@ mod unix_common {
             // 产物），`open -b` 会随机打开旧副本；而运行目录附近又找不到
             // client-gui（gui_candidates() 在原实现里因此静默失败）。
             let app_bundle = std::env::current_exe().ok().and_then(|exe| {
-                exe.parent()
-                    .and_then(|macos| macos.parent()) // Contents/MacOS
-                    .and_then(|contents| contents.parent()) // TaroMeshTray.app
-                    .and_then(|loginitems| loginitems.parent()) // LoginItems
-                    .and_then(|library| library.parent()) // Contents
-                    .and_then(|app| app.parent()) // TaroMesh.app
-                    .map(Path::to_path_buf)
+                let mut dir = exe.parent()?.to_path_buf();
+                loop {
+                    if dir.extension().and_then(|value| value.to_str()) == Some("app")
+                        && dir.join("Contents/MacOS/client-gui").is_file()
+                    {
+                        return Some(dir);
+                    }
+                    if !dir.pop() {
+                        return None;
+                    }
+                }
             });
             let opened = if let Some(bundle) = app_bundle.filter(|p| p.exists()) {
                 Command::new("open")
@@ -2112,6 +2116,7 @@ mod macos {
 
     use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
+    use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     use crate::unix_common;
@@ -2158,12 +2163,59 @@ mod macos {
         let _ = Command::new("osascript").args(["-e", &script]).status();
     }
 
+    /// 单实例锁：GUI 每次启动都会尝试拉起托盘，已有托盘时必须直接退出，
+    /// 否则每次打开窗口都会多出一个菜单栏图标。
+    fn acquire_instance_lock(dir: &std::path::Path) -> Option<PathBuf> {
+        let path = dir.join("taromesh-tray.lock");
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    let _ = write!(file, "{}", std::process::id());
+                    return Some(path);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let alive = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<u32>().ok())
+                        .map(|pid| {
+                            Command::new("ps")
+                                .args(["-p", &pid.to_string(), "-o", "comm="])
+                                .output()
+                                .ok()
+                                .map(|out| {
+                                    out.status.success()
+                                        && String::from_utf8_lossy(&out.stdout)
+                                            .trim_end()
+                                            .ends_with("taromesh-tray")
+                                })
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    if alive {
+                        return None;
+                    }
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     pub fn run() {
         let (dir, config) = unix_common::parse_args();
         crate::configure_tray_log(&config);
         let spec = Arc::new(unix_common::service_spec(&dir, &config));
         let instance =
             appconfig::instance_id(&config.clone().unwrap_or_else(|| dir.join("config.ini")));
+        let Some(_instance_lock) = acquire_instance_lock(&dir) else {
+            // 已有托盘在运行：GUI 重复打开时静默退出，不添加第二个状态栏图标。
+            return;
+        };
         let instance_id = instance.clone();
         crate::spawn_control_ipc(
             Arc::clone(&spec),
@@ -2242,7 +2294,11 @@ mod macos {
         let mut blink_on = true;
         let mut painted = crate::tray_art::Frame::Colour;
 
-        let event_loop = EventLoopBuilder::new().build();
+        let mut event_loop = EventLoopBuilder::new().build();
+        // tao 默认按 Regular 启动，会在 Dock 留一个托盘进程图标；
+        // 托盘只应出现在菜单栏，启动事件循环前切 Accessory 并隐藏 Dock。
+        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        event_loop.set_dock_visibility(false);
         let mut next_tick = std::time::Instant::now() + std::time::Duration::from_millis(300);
         let quit_flag_for_loop = Arc::clone(&quit_flag);
         event_loop.run(move |_event, _target, control_flow| {

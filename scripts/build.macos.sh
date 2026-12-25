@@ -184,9 +184,11 @@ rssh "export PATH=\"\$HOME/.cargo/bin:$NODE_BIN:/opt/homebrew/bin:\$PATH\"
   cargo build -p client --bin rdp-probe ${CARGO_PROFILE_ARGS[*]:-}
   # 键鼠注入助手（macOS 被控端；appex 自身没有辅助功能授权）
   cargo build -p rdp --features host --bin taromesh-input ${CARGO_PROFILE_ARGS[*]:-}
+  # 自动更新器（check/download 需要 update feature）
+  cargo build -p client --features update --bin taromesh-updater ${CARGO_PROFILE_ARGS[*]:-}
   ls -lh target/$PROFILE/client target/$PROFILE/clientd target/$PROFILE/web-server \
         target/$PROFILE/ipc-probe target/$PROFILE/rdp-probe target/$PROFILE/service-installer \
-        target/$PROFILE/taromesh-tray
+        target/$PROFILE/taromesh-tray target/$PROFILE/taromesh-updater
 " 2>&1 | tee "$LOG_DIR/build.log"
 
 if [ "$SKIP_TESTS" -eq 0 ]; then
@@ -249,7 +251,7 @@ if [ "$NO_ARTIFACTS" -eq 0 ]; then
   STEP="回传产物"
   DIST="$REPO/dist/macos"
   mkdir -p "$ART/bin-$PROFILE" "$DIST"
-  for bin in client clientd web-server ipc-probe rdp-probe service-installer taromesh-tray; do
+  for bin in client clientd web-server ipc-probe rdp-probe service-installer taromesh-tray taromesh-updater; do
     scp $SSH_OPTS "$HOST:$REMOTE_DIR/target/$PROFILE/$bin" "$(to_win_path "$ART/bin-$PROFILE/$bin")" >/dev/null
     scp $SSH_OPTS "$HOST:$REMOTE_DIR/target/$PROFILE/$bin" "$(to_win_path "$DIST/$bin")" >/dev/null
     chmod +x "$DIST/$bin" 2>/dev/null || true

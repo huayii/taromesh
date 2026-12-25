@@ -30,6 +30,14 @@
      pwsh -File scripts/build.ps1 -Platform macos -Package
      # Delegates to scripts/build.macos-app.sh; -Mode debug uses dev signing.
      # Without -Package only binaries/GUI are built, no dmg is produced.
+     # Signing: -TeamId / -MacSignIdentity / -MacAppProfile / -MacNeProfile
+     # (or TAROMESH_TEAM_ID / TAROMESH_SIGN_IDENTITY / TAROMESH_APP_PROFILE_FILE /
+     # TAROMESH_NE_PROFILE_FILE env vars); TAROMESH_KEYCHAIN_PASSWORD unlocks the Mac keychain.
+
+   iOS real-device build + install to connected iPad/iPhone (from Windows via SSH):
+     pwsh -File scripts/build.ps1 -Platform ios -Device -Install -TeamId <TEAM> `
+       -IosDevice <UDID> -IosSignIdentity <SHA1> -IosAppProfile <APP_UUID> -IosNeProfile <NE_UUID>
+     # Requires TAROMESH_KEYCHAIN_PASSWORD. Without -Device builds for the simulator.
 
 .NOTES
   需要 PowerShell 7+。Windows 的 Windows PowerShell 5.1 不支持本脚本使用的
@@ -100,6 +108,19 @@ param(
     # iOS：真机构建（需要 iOS Development profile，仅 --Platform ios）
     [switch]$Device,
 
+    # 以下签名参数可选；不传时沿用同名环境变量（见 scripts/build.ios.sh / package.macos.sh）。
+    # TeamId -> TAROMESH_TEAM_ID（macOS 打包与 iOS 真机共用）
+    [string]$TeamId = "",
+    # macOS Developer ID 打包（配合 -Package）
+    [string]$MacSignIdentity = "",
+    [string]$MacAppProfile = "",
+    [string]$MacNeProfile = "",
+    # iOS 真机签名与安装
+    [string]$IosDevice = "",
+    [string]$IosSignIdentity = "",
+    [string]$IosAppProfile = "",
+    [string]$IosNeProfile = "",
+
     # Linux 静态版（musl）：产出不依赖目标机 GLIBC 的 clientd + client-web
     # （以及纯服务端的 web-server / signal）。
     #
@@ -115,6 +136,16 @@ $ErrorActionPreference = "Stop"
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $repo
+
+# 显式参数映射到子脚本读取的环境变量；空参数不覆盖调用方已有环境。
+if ($TeamId) { $env:TAROMESH_TEAM_ID = $TeamId }
+if ($MacSignIdentity) { $env:TAROMESH_SIGN_IDENTITY = $MacSignIdentity }
+if ($MacAppProfile) { $env:TAROMESH_APP_PROFILE_FILE = $MacAppProfile }
+if ($MacNeProfile) { $env:TAROMESH_NE_PROFILE_FILE = $MacNeProfile }
+if ($IosDevice) { $env:TAROMESH_IOS_DEVICE = $IosDevice }
+if ($IosSignIdentity) { $env:TAROMESH_IOS_SIGN_IDENTITY = $IosSignIdentity }
+if ($IosAppProfile) { $env:TAROMESH_IOS_APP_PROFILE = $IosAppProfile }
+if ($IosNeProfile) { $env:TAROMESH_IOS_NE_PROFILE = $IosNeProfile }
 
 # 版本号单一真源：把根 Cargo.toml 的版本同步到 Tauri/package/About 等非 Rust
 # 清单（node 缺失时告警但继续——纯 Rust 构建不依赖它）。
@@ -739,7 +770,7 @@ function Package-LinuxDesktopInstaller($plan, [string]$OutDir) {
         "-Version", $version,
         "-Arch", $arch
     ) "生成 Linux 桌面版安装程序" @(
-        "桌面版需要 client-gui/client/service-installer/taromesh-tray 都已构建。",
+        "桌面版需要 client-gui/client/service-installer/taromesh-tray/taromesh-updater 都已构建。",
         "安装时会检测图形会话、glibc 与系统依赖（GTK3/WebKitGTK 4.1/ffmpeg）。"
     )
 }
@@ -866,6 +897,11 @@ if ($Platform -eq "macos" -and -not $IsMacOS -and -not $TargetTriple) {
         # 完整打包：NE 签名 + 绿色包 + dmg + 回传 dist/macos/。
         $macArgs = @("scripts/build.macos-app.sh")
         if ($Mode -eq "debug") { $macArgs += "--dev" }
+        Write-Section "macOS 打包命令：bash $($macArgs -join ' ')"
+        if ($env:TAROMESH_TEAM_ID) { Write-Host "  TAROMESH_TEAM_ID=$($env:TAROMESH_TEAM_ID)" }
+        if ($env:TAROMESH_SIGN_IDENTITY) { Write-Host "  TAROMESH_SIGN_IDENTITY=$($env:TAROMESH_SIGN_IDENTITY)" }
+        if ($env:TAROMESH_APP_PROFILE_FILE) { Write-Host "  TAROMESH_APP_PROFILE_FILE=$($env:TAROMESH_APP_PROFILE_FILE)" }
+        if ($env:TAROMESH_NE_PROFILE_FILE) { Write-Host "  TAROMESH_NE_PROFILE_FILE=$($env:TAROMESH_NE_PROFILE_FILE)" }
         if ($DryRun) {
             Write-Section "DryRun：将执行 bash $($macArgs -join ' ')"
             exit 0
@@ -899,12 +935,21 @@ if ($Platform -eq "ios" -and -not $IsMacOS -and -not $TargetTriple) {
     if ($Mode -eq "release") { $iosArgs += "--release" } else { $iosArgs += "--debug" }
     if ($CheckOnly) { $iosArgs += "--check-only" }
     # 真机构建需要 iOS 签名 profile；默认走模拟器（免签名）。
-    if ($Device -or $env:TAROMESH_IOS_DEVICE -eq "1") { $iosArgs += "--device" }
+    # TAROMESH_IOS_DEVICE 现在可能是设备 UDID（或旧值 1），非空即按真机构建处理。
+    if ($Device -or (-not [string]::IsNullOrWhiteSpace($env:TAROMESH_IOS_DEVICE) -and $env:TAROMESH_IOS_DEVICE -ne "0")) {
+        $iosArgs += "--device"
+    }
     if ($Install) { $iosArgs += "--install" }
     if ($DryRun) {
         Write-Section "DryRun：将执行 bash $($iosArgs -join ' ')"
         exit 0
     }
+    Write-Section "iOS 构建命令：bash $($iosArgs -join ' ')"
+    if ($env:TAROMESH_TEAM_ID) { Write-Host "  TAROMESH_TEAM_ID=$($env:TAROMESH_TEAM_ID)" }
+    if ($env:TAROMESH_IOS_DEVICE) { Write-Host "  TAROMESH_IOS_DEVICE=$($env:TAROMESH_IOS_DEVICE)" }
+    if ($env:TAROMESH_IOS_SIGN_IDENTITY) { Write-Host "  TAROMESH_IOS_SIGN_IDENTITY=$($env:TAROMESH_IOS_SIGN_IDENTITY)" }
+    if ($env:TAROMESH_IOS_APP_PROFILE) { Write-Host "  TAROMESH_IOS_APP_PROFILE=$($env:TAROMESH_IOS_APP_PROFILE)" }
+    if ($env:TAROMESH_IOS_NE_PROFILE) { Write-Host "  TAROMESH_IOS_NE_PROFILE=$($env:TAROMESH_IOS_NE_PROFILE)" }
     Write-Section "iOS 远端构建（scripts/build.ios.sh）"
     & bash @iosArgs
     exit $LASTEXITCODE

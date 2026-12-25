@@ -237,13 +237,15 @@ Windows 侧远程脚本：`scripts/build-linux.ps1`
    - `cargo test --workspace --no-fail-fast -- --test-threads=4`（无 DISPLAY 时
      自动套 `xvfb-run`，RDP display 测试也能跑）
    - `cargo build --release -p client --bin rdp-probe`
+   - `cargo build --release -p client --features server --bin clientd`
+   - `cargo build --release -p client --features update --bin taromesh-updater`
    `-RdpOnly` 时改为执行 `scripts/rdp-linux-test.sh`，只检查 `rdp` host 和
    `rdp-probe`，不要求 Web/GUI 依赖。
 4. 在构建机原生执行 `pnpm tauri build --no-bundle` 生成 Linux 桌面端；
    `-SkipGui` 或 `-RdpOnly` 可跳过。
-5. 默认把 `client` / `client-gui` / `service-installer` / `ipc-probe` /
-   `web-server` / `signal` / `rdp-probe` 复制到本机 `dist/linux`，再部署到
-   `devserver:~/taromesh-linux-bin`。
+5. 默认把 `client` / `client-gui` / `service-installer` / `taromesh-tray` /
+   `taromesh-updater` / `ipc-probe` / `web-server` / `signal` / `rdp-probe`
+   复制到本机 `dist/linux`，再部署到 `devserver:~/taromesh-linux-bin`。
 
 前提：
 

@@ -28,7 +28,10 @@ fn spawn_process(config: &crate::rdp::worker::WorkerConfig) -> Result<u32> {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
-        Security::{DuplicateTokenEx, SecurityImpersonation, TokenPrimary, TOKEN_ALL_ACCESS},
+        Security::{
+            DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenLinkedToken,
+            TokenPrimary, TOKEN_ALL_ACCESS, TOKEN_LINKED_TOKEN,
+        },
         System::{
             RemoteDesktop::{
                 ProcessIdToSessionId, WTSGetActiveConsoleSessionId, WTSQueryUserToken,
@@ -73,6 +76,48 @@ fn spawn_process(config: &crate::rdp::worker::WorkerConfig) -> Result<u32> {
     if duplicated == 0 {
         anyhow::bail!("DuplicateTokenEx 失败");
     }
+    // WTSQueryUserToken 返回管理员账户被 UAC 过滤的 Medium 令牌。Medium 进程
+    // 的 SendInput 会被 Windows UIPI 静默丢弃：当前台窗口以管理员运行（High
+    // 完整性）时，远端只能看画面、鼠标键盘全无反应。改用它关联的 High 令牌
+    // 启动用户会话 Worker（控制端本来就是 SYSTEM 服务，不降低安全性）；
+    // 标准用户没有 High 关联令牌时退回原令牌（其前台程序本来也是 Medium）。
+    let mut launch_token: HANDLE = primary_token;
+    let primary_rid = token_integrity_rid(primary_token);
+    if primary_rid.is_some_and(|rid| rid < 0x3000) {
+        let mut linked: TOKEN_LINKED_TOKEN = unsafe { std::mem::zeroed() };
+        let mut linked_len = 0u32;
+        let got_linked = unsafe {
+            GetTokenInformation(
+                primary_token,
+                TokenLinkedToken,
+                &mut linked as *mut TOKEN_LINKED_TOKEN as *mut std::ffi::c_void,
+                size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                &mut linked_len,
+            )
+        } != 0;
+        if got_linked && !linked.LinkedToken.is_null() {
+            if should_prefer_linked_token(
+                primary_rid.unwrap_or(0x2000),
+                token_integrity_rid(linked.LinkedToken).unwrap_or(0),
+            ) {
+                let mut elevated: HANDLE = ptr::null_mut();
+                let duplicated_elevated = unsafe {
+                    DuplicateTokenEx(
+                        linked.LinkedToken,
+                        TOKEN_ALL_ACCESS,
+                        ptr::null(),
+                        SecurityImpersonation,
+                        TokenPrimary,
+                        &mut elevated,
+                    )
+                };
+                if duplicated_elevated != 0 {
+                    launch_token = elevated;
+                }
+            }
+            unsafe { CloseHandle(linked.LinkedToken) };
+        }
+    }
 
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let password = B64.encode(config.password.as_bytes());
@@ -96,7 +141,7 @@ fn spawn_process(config: &crate::rdp::worker::WorkerConfig) -> Result<u32> {
     let mut process = PROCESS_INFORMATION::default();
     let started = unsafe {
         CreateProcessAsUserW(
-            primary_token,
+            launch_token,
             ptr::null(),
             command_wide.as_mut_ptr(),
             ptr::null(),
@@ -111,6 +156,9 @@ fn spawn_process(config: &crate::rdp::worker::WorkerConfig) -> Result<u32> {
     };
     let pid = process.dwProcessId;
     unsafe {
+        if launch_token != primary_token {
+            CloseHandle(launch_token);
+        }
         CloseHandle(primary_token);
         if !process.hProcess.is_null() {
             CloseHandle(process.hProcess);
@@ -123,6 +171,61 @@ fn spawn_process(config: &crate::rdp::worker::WorkerConfig) -> Result<u32> {
         anyhow::bail!("CreateProcessAsUserW 启动用户会话 Worker 失败");
     }
     Ok(pid)
+}
+
+/// UIPI 修复的令牌选择：仅当主令牌低于 High 且关联令牌达到 High 时才提升；
+/// High/System 主令牌绝不降级。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn should_prefer_linked_token(primary_rid: u32, linked_rid: u32) -> bool {
+    primary_rid < 0x3000 && linked_rid >= 0x3000
+}
+
+/// 读取令牌完整性级别 RID（Medium = 0x2000，High = 0x3000），失败返回 None。
+#[cfg(windows)]
+fn token_integrity_rid(token: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
+    use windows_sys::Win32::Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+        TOKEN_MANDATORY_LABEL,
+    };
+
+    let mut needed = 0u32;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if needed == 0 {
+        return None;
+    }
+    let words = (needed as usize + std::mem::size_of::<usize>() - 1) / std::mem::size_of::<usize>();
+    let mut buffer = vec![0usize; words];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            buffer.as_mut_ptr() as *mut std::ffi::c_void,
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let label = unsafe { &*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+    if label.Label.Sid.is_null() {
+        return None;
+    }
+    unsafe {
+        let count = *GetSidSubAuthorityCount(label.Label.Sid);
+        if count == 0 {
+            return None;
+        }
+        Some(*GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)))
+    }
 }
 
 /// Terminate a worker process. Best effort: the monitor drops all references
@@ -347,5 +450,17 @@ mod tests {
 
         let other = spawn_failure_hint("CreateProcessAsUserW 启动用户会话 Worker 失败");
         assert!(other.contains("LocalSystem"), "hint={other}");
+    }
+
+    /// 回归：Medium Worker 的 SendInput 会被 UIPI 丢弃，必须改用管理员账户
+    /// 关联的 High 令牌；但 High/System 主令牌不能被反向降级成 Medium。
+    #[test]
+    fn elevates_worker_only_from_medium_to_high() {
+        assert!(should_prefer_linked_token(0x2000, 0x3000));
+        assert!(should_prefer_linked_token(0x2000, 0x4000));
+        assert!(!should_prefer_linked_token(0x3000, 0x2000));
+        assert!(!should_prefer_linked_token(0x3000, 0x3000));
+        assert!(!should_prefer_linked_token(0x1000, 0x2000));
+        assert!(!should_prefer_linked_token(0x2000, 0x2000));
     }
 }

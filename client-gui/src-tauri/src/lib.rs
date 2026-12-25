@@ -1551,7 +1551,17 @@ fn spawn_tray() {
         tracing::warn!(path = %tray.display(), "缺少 taromesh-tray，菜单栏图标不可用");
         return;
     }
-    match std::process::Command::new(&tray)
+    // 托盘默认目录是自身可执行文件所在位置（签名包内的 LoginItems/<App>.app），
+    // 不能把日志写进已签名 App 包（会破坏外层签名），也读不到 App Group 里的
+    // 配置。显式传入运行目录与配置，让托盘日志/状态落在可写数据目录。
+    let mut command = std::process::Command::new(&tray);
+    let runtime = runtime_dir();
+    let _ = std::fs::create_dir_all(&runtime);
+    command.arg("--dir").arg(&runtime);
+    if let Some(config) = config_path() {
+        command.arg("--config").arg(config);
+    }
+    match command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1809,6 +1819,13 @@ pub fn run() {
                             continue;
                         }
                         let current = ip.to_owned();
+                        // 与 NE 共享真实 VIP：系统扩展以 root 运行时
+                        // sendProviderMessage 可能拿不到应答，文件通道更可靠。
+                        if let Some(path) = ne_group_dir()
+                            .map(|dir| dir.join("data").join("virtual_ip"))
+                        {
+                            let _ = std::fs::write(path, &current);
+                        }
                         let task_ip = current.clone();
                         match tauri::async_runtime::spawn_blocking(move || {
                             ne_bridge::set_virtual_ip(&task_ip)
@@ -2344,6 +2361,9 @@ fn watch_uninstall(app: tauri::AppHandle) {
 fn start_ne_runtime() -> Result<(), String> {
     // 重新安装（App 包换了一份）：删掉上一份安装留下的 VPN 配置，下面
     let kind = ne_plugin_kind();
+    if let Some(dir) = ne_group_dir() {
+        let _ = std::fs::remove_file(dir.join("data").join("virtual_ip"));
+    }
     if matches!(kind, Some(NePluginKind::AppExtension)) {
         if install_fingerprint_changed() {
             tracing::warn!("检测到重新安装的 App：删除旧 VPN 配置，重新请求系统授权");

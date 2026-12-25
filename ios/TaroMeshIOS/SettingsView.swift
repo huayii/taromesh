@@ -9,7 +9,7 @@ struct SettingsView: View {
     @State private var confirmDisconnect = false
     @State private var showDiagnostics = false
     @State private var updateStatus = ""
-    @State private var brandLogo: UIImage?
+    @State private var brandLogo: UIImage? = UIImage(named: "BrandLogo")
     @State private var updateNotes: String?
 
     private var appVersion: String {
@@ -114,7 +114,7 @@ struct SettingsView: View {
                     Button {
                         _ = UpdateManager.openWebsite()
                     } label: {
-                        if let logo = brandLogo {
+                        if let logo = brandLogo ?? UIImage(named: "BrandLogo") {
                             Image(uiImage: logo)
                                 .resizable()
                                 .scaledToFit()

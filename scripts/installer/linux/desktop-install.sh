@@ -321,12 +321,14 @@ info "数据目录 / data dir: $DATA_DIR" "data dir: $DATA_DIR"
 [ -f "$SOURCE_DIR/client" ] || die "安装包不完整：缺少 bin/client" "Incomplete package: bin/client missing"
 [ -f "$SOURCE_DIR/client-gui" ] || die "安装包不完整：缺少 bin/client-gui" "Incomplete package: bin/client-gui missing"
 [ -f "$SOURCE_DIR/service-installer" ] || die "安装包不完整：缺少 bin/service-installer" "Incomplete package: bin/service-installer missing"
+[ -f "$SOURCE_DIR/taromesh-updater" ] || die "安装包不完整：缺少 bin/taromesh-updater" "Incomplete package: bin/taromesh-updater missing"
 
 check_support
 remove_previous
 install_dependencies
 check_binary "$SOURCE_DIR/client"
 check_binary "$SOURCE_DIR/client-gui"
+check_binary "$SOURCE_DIR/taromesh-updater"
 
 log "安装程序文件" "Installing program files"
 install -d -m 0755 "$PREFIX" "$PREFIX/bin" "$PREFIX/service"
@@ -336,9 +338,7 @@ for binary in client service-installer taromesh-tray taromesh-updater ipc-probe;
     fi
 done
 install -m 0755 "$SOURCE_DIR/client-gui" "$PREFIX/client-gui"
-if [ -f "$SOURCE_DIR/taromesh-updater" ]; then
-    ln -sf "bin/taromesh-updater" "$PREFIX/taromesh-updater"
-fi
+ln -sf "bin/taromesh-updater" "$PREFIX/taromesh-updater"
 
 # GUI 按 `<GUI 目录>/service/<binary>` 查找守护进程与安装器。
 ln -sf "../bin/client" "$PREFIX/service/client"

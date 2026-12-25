@@ -94,10 +94,11 @@ if [ "${TAROMESH_SKIP_RUST_BUILD:-0}" != "1" ]; then
   cargo build -p client --bin rdp-probe --release
   # 键鼠注入助手（macOS 被控端；appex 自身没有辅助功能授权）
   cargo build -p rdp --features host --bin taromesh-input --release
+  cargo build -p client --features update --bin taromesh-updater --release
 else
   say "跳过 Rust 构建"
 fi
-for bin in client clientd ipc-probe rdp-probe service-installer taromesh-tray taromesh-input; do
+for bin in client clientd ipc-probe rdp-probe service-installer taromesh-tray taromesh-input taromesh-updater; do
   [ -x "$SRC/target/release/$bin" ] || die "缺少 release 二进制：target/release/$bin"
 done
 [ -f "$SRC/target/release/libclient.a" ] || die "缺少 target/release/libclient.a（NE 链接用）"
@@ -239,6 +240,8 @@ for bin in client clientd ipc-probe rdp-probe service-installer taromesh-tray ta
   cp "$SRC/target/release/$bin" "$SERVICE/$bin"
   chmod +x "$SERVICE/$bin"
 done
+cp "$SRC/target/release/taromesh-updater" "$RES/taromesh-updater"
+chmod +x "$RES/taromesh-updater"
 cp "$CA_FILE" "$SERVICE/certs/dev-ca.crt"
 # 菜单栏图标（模板图，跟随深浅色）+ 托盘可执行文件。
 cp "$SRC/client-gui/src-tauri/icons/tray-template.png" "$RES/tray-template.png"
@@ -288,6 +291,9 @@ for bin in "$SERVICE"/*; do
   [ -f "$bin" ] && [ -x "$bin" ] || continue
   codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$bin"
 done
+if [ -f "$RES/taromesh-updater" ]; then
+  codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$RES/taromesh-updater"
+fi
 codesign --force --options runtime --timestamp=none --sign "$IDENTITY" \
   "$STAGE/Contents/MacOS/client-gui"
 # 托盘使用普通签名（受限 entitlements 的辅助可执行文件必须有内嵌

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!--
+    小尺寸黑白商标（16–48px）：与 taromesh-icon-small.svg 共用同一路径、节点坐标与几何；
+    仅替换填充/描边颜色：白底黑图，无渐变、无滤镜、无节点切口。
+  -->
+  <rect width="1024" height="1024" fill="#FFFFFF"/>
+
+  <g id="icon-mark">
+    <path d="M 512 167
+             C 620 167, 700 250, 733 385
+             C 755 475, 835 560, 811 685
+             C 790 795, 675 840, 512 762
+             C 349 840, 234 795, 213 685
+             C 189 560, 269 475, 291 385
+             C 324 250, 404 167, 512 167 Z"
+          fill="none"
+          stroke="#000000"
+          stroke-width="120"
+          stroke-linecap="round"
+          stroke-linejoin="round"/>
+
+    <g fill="#000000">
+      <circle cx="512" cy="167" r="54"/>
+      <circle cx="811" cy="685" r="54"/>
+      <circle cx="213" cy="685" r="54"/>
+      <circle cx="512" cy="512" r="112"/>
+    </g>
+    <g fill="#FFFFFF">
+      <circle cx="512" cy="167" r="30"/>
+      <circle cx="811" cy="685" r="30"/>
+      <circle cx="213" cy="685" r="30"/>
+      <circle cx="512" cy="512" r="48"/>
+    </g>
+  </g>
+</svg>

@@ -9,28 +9,38 @@ enum ConfigBootstrap {
         let certsDir = container.appendingPathComponent("certs", isDirectory: true)
         try? fm.createDirectory(at: certsDir, withIntermediateDirectories: true)
 
-        // CA：随 App 包分发，复制到容器。已存在则做内容比对：重新签发/
-        // 轮换证书后升级 App，旧 CA 若不刷新，信令 wss 握手会报
+        // CA：随 App 包分发，写入 App Group 容器。已存在则做内容比对：
+        // 重新签发/轮换证书后升级 App，旧 CA 若不刷新，信令 wss 握手会报
         // "certificate not valid yet / expired"（iOS 真机复现过）。
-        // 与 Android AppFiles.syncCaFromAssets 行为一致。
+        // 用 Data.write(.atomic) 先写临时文件再替换，避免 remove+copy 期间
+        // 宿主 App 的并发 prepare() 或 NE 读到一个缺失/半截的 CA。
         if let bundledCA = Bundle.main.url(forResource: "dev-ca", withExtension: "crt") {
             let destination = certsDir.appendingPathComponent("dev-ca.crt")
-            if !fm.fileExists(atPath: destination.path) {
-                try? fm.copyItem(at: bundledCA, to: destination)
-            } else if !Self.filesContentEqual(bundledCA, destination) {
-                try? fm.removeItem(at: destination)
-                try? fm.copyItem(at: bundledCA, to: destination)
+            if let bytes = try? Data(contentsOf: bundledCA), !bytes.isEmpty {
+                let current = try? Data(contentsOf: destination)
+                if current != bytes {
+                    try? bytes.write(to: destination, options: .atomic)
+                }
             }
         }
 
         let configURL = container.appendingPathComponent("config.ini")
-        guard !fm.fileExists(atPath: configURL.path),
-              let bundled = Bundle.main.url(forResource: "config", withExtension: "ini"),
+        guard let bundled = Bundle.main.url(forResource: "config", withExtension: "ini"),
               let text = try? String(contentsOf: bundled, encoding: .utf8)
         else { return }
         let caPath = certsDir.appendingPathComponent("dev-ca.crt").path
         let rewritten = rewrite(text, caPath: caPath)
-        try? rewritten.write(to: configURL, atomically: true, encoding: .utf8)
+        guard fm.fileExists(atPath: configURL.path) else {
+            try? rewritten.write(to: configURL, atomically: true, encoding: .utf8)
+            return
+        }
+        // 升级迁移：新包可能已更换信令域名/端口，但旧 config.ini 还在用上一版包内
+        // 写入的 signal=（守护进程一直 Connection refused）。只同步 [Service] signal=，
+        // 保留 user_token / node_id / auto_update_url / control_server_url 等用户态。
+        guard let existing = try? String(contentsOf: configURL, encoding: .utf8),
+              let migrated = migratedSignal(existing: existing, bundled: rewritten)
+        else { return }
+        try? migrated.write(to: configURL, atomically: true, encoding: .utf8)
     }
 
     // MARK: - 功能开关（[Wireguard]/[Rdp]/[Publish] enabled）
@@ -143,18 +153,60 @@ enum ConfigBootstrap {
         try? lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
-    /// 流式比对两个文件内容（CA 只有 ~1KB，但保持通用、不整载入内存）。
-    private static func filesContentEqual(_ a: URL, _ b: URL) -> Bool {
-        guard let fa = try? FileHandle(forReadingFrom: a),
-              let fb = try? FileHandle(forReadingFrom: b) else { return false }
-        defer { try? fa.close(); try? fb.close() }
-        let chunk = 8 * 1024
-        while true {
-            let da = fa.readData(ofLength: chunk)
-            let db = fb.readData(ofLength: chunk)
-            if da != db { return false }
-            if da.isEmpty { return true }
+    // MARK: - 升级迁移：同步包内 [Service] signal=
+
+    /// 返回把 `bundled` 的 `[Service] signal=` 同步进 `existing` 后的文本；
+    /// 已一致或包内没有非空 signal 时返回 nil（不写盘）。
+    /// 只改这一行，其余行（注释、顺序、token、node_id 等）原样保留。
+    static func migratedSignal(existing: String, bundled: String) -> String? {
+        guard let desired = iniValue(bundled, section: "Service", key: "signal"), !desired.isEmpty else {
+            return nil
         }
+        if iniValue(existing, section: "Service", key: "signal") == desired { return nil }
+        var lines = existing.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var inService = false
+        var insertAt: Int?
+        for i in lines.indices {
+            let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") {
+                inService = trimmed.lowercased() == "[service]"
+                if inService { insertAt = i + 1 }
+                continue
+            }
+            guard inService, !trimmed.hasPrefix("#"), let eq = trimmed.firstIndex(of: "=") else { continue }
+            if trimmed[..<eq].trimmingCharacters(in: .whitespaces).lowercased() == "signal" {
+                let indent = String(lines[i].prefix { $0 == " " || $0 == "\t" })
+                lines[i] = "\(indent)signal=\(desired)"
+                return lines.joined(separator: "\n")
+            }
+        }
+        if let insertAt {
+            lines.insert("signal=\(desired)", at: insertAt)
+        } else {
+            if lines.last?.isEmpty == true { lines.removeLast() }
+            lines.append("[Service]")
+            lines.append("signal=\(desired)")
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 读取 INI 指定段里的 key 值（忽略注释与其它段），不存在返回 nil。
+    static func iniValue(_ text: String, section: String, key: String) -> String? {
+        var current = ""
+        let wanted = "[\(section.lowercased())]"
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(raw).trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                current = line.lowercased()
+                continue
+            }
+            guard current == wanted, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
+            if line[..<eq].trimmingCharacters(in: .whitespaces).lowercased() == key.lowercased() {
+                return line[line.index(after: eq)...].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
     }
 
     private static func rewrite(_ text: String, caPath: String) -> String {

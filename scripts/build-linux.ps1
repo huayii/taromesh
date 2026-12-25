@@ -232,7 +232,7 @@ try {
         } elseif ($RdpOnly) {
             @("rdp-probe")
         } else {
-            @("client", "clientd", "service-installer", "ipc-probe", "web-server", "rdp-probe", "taromesh-tray")
+            @("client", "clientd", "service-installer", "ipc-probe", "web-server", "rdp-probe", "taromesh-tray", "taromesh-updater")
         }
         foreach ($bin in $bins) {
             & scp -o BatchMode=yes "${BuildHost}:$remoteRelease/$bin" (Join-Path $outDir $bin)
@@ -319,7 +319,7 @@ try {
         } elseif ($RdpOnly) {
             @("rdp-probe")
         } else {
-            @("client", "clientd", "service-installer", "ipc-probe", "web-server", "rdp-probe", "taromesh-tray")
+            @("client", "clientd", "service-installer", "ipc-probe", "web-server", "rdp-probe", "taromesh-tray", "taromesh-updater")
         }
         if (-not $SkipGui -and -not $Static) { $deployBins += "client-gui" }
         $deployed = @()

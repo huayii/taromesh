@@ -9,7 +9,7 @@ on:
       tag:
         description: "Existing release tag (e.g. v0.1.1)"
         required: true
-        default: "v0.1.4"
+        default: "v0.1.5"
       upload_asc:
         description: "iOS 构建后上传 App Store Connect（TestFlight）"
         type: boolean

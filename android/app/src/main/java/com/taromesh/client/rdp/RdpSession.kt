@@ -24,6 +24,21 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** 下发给被控端的视频参数；`maxWidth=0` 表示保持远端原始分辨率。 */
+internal data class RdpVideoProfile(
+    val maxWidth: Int,
+    val quality: Int,
+    val fps: Int,
+)
+
+/** 保留被控端当前画质/帧率，只覆盖客户端显式选择的宽度上限。 */
+internal fun rdpVideoProfile(maxWidth: Int, hostQuality: Int, hostFps: Int): RdpVideoProfile =
+    RdpVideoProfile(
+        maxWidth = maxWidth.coerceIn(0, 7680),
+        quality = (if (hostQuality > 0) hostQuality else 70).coerceIn(1, 100),
+        fps = (if (hostFps > 0) hostFps else 12).coerceIn(1, 60),
+    )
+
 /**
  * 远程桌面**控制端**会话（第一阶段 JPEG）。
  *
@@ -101,6 +116,15 @@ class RdpSession(private val repository: TaroMeshRepository) {
     /** 用户选择的编码档位（auto/jpeg/h264），供界面回显。 */
     val codecPreferenceFlow: StateFlow<String> = _codecPreferenceFlow
 
+    /** 远端编码宽度上限：0 = 原始分辨率（默认），其余为等比缩放后的最大宽度。 */
+    private val _resolutionPreference = MutableStateFlow(0)
+    val resolutionPreference: StateFlow<Int> = _resolutionPreference
+
+    /** 被控端 hello 带回的当前参数；切换分辨率时原样保留，避免顺带改画质/帧率。 */
+    @Volatile private var hostQuality = 70
+    @Volatile private var hostFps = 12
+    @Volatile private var helloReceived = false
+
     /** 运行期切换编码（被控端支持热切）。`auto` 把选择权交回被控端。 */
     fun setCodec(name: String) {
         val normalized = if (name == "jpeg" || name == "h264") name else "auto"
@@ -115,6 +139,28 @@ class RdpSession(private val repository: TaroMeshRepository) {
             "jpeg" -> I18n.t("Switched to Sharp (JPEG)")
             else -> I18n.t("Codec back to auto")
         }
+    }
+
+    /** 运行期切换远端编码分辨率（0 = 原始分辨率，不缩放）。 */
+    fun setResolution(maxWidth: Int) {
+        val normalized = maxWidth.coerceIn(0, 7680)
+        _resolutionPreference.value = normalized
+        if (helloReceived) sendVideoProfile(normalized)
+        _notice.value = if (normalized == 0) {
+            I18n.t("Resolution: original")
+        } else {
+            I18n.t("Resolution: {width}px", "width" to normalized)
+        }
+    }
+
+    private fun sendVideoProfile(maxWidth: Int) {
+        val profile = rdpVideoProfile(maxWidth, hostQuality, hostFps)
+        sendControl(JSONObject().apply {
+            put("type", "set_video_profile")
+            put("max_width", profile.maxWidth)
+            put("quality", profile.quality)
+            put("fps", profile.fps)
+        })
     }
 
     @Volatile private var socket: WebSocket? = null
@@ -202,6 +248,7 @@ class RdpSession(private val repository: TaroMeshRepository) {
         video.reset()
         _codec.value = -1
         currentCodec = -1
+        helloReceived = false
         val id = sessionId
         sessionId = ""
         _state.value = State.Idle
@@ -304,6 +351,8 @@ class RdpSession(private val repository: TaroMeshRepository) {
                 val width = objectValue.optInt("width", 0)
                 val height = objectValue.optInt("height", 0)
                 if (width > 0 && height > 0) _remoteSize.value = width to height
+                hostQuality = objectValue.optInt("quality", hostQuality)
+                hostFps = objectValue.optInt("fps", hostFps)
                 // 与桌面端一致：先 set_codec 锁住编码，避免 quality>=90 时
                 val codecs = objectValue.optJSONArray("codecs")
                 val available = if (codecs == null) emptyList() else
@@ -321,6 +370,11 @@ class RdpSession(private val repository: TaroMeshRepository) {
                     put("type", "set_codec")
                     put("codec", chosen)
                 })
+                // Android 之前从不发 set_video_profile，被控端一直沿用配置里的
+                // 默认 max_width=1920，2560×1440 的桌面会被先缩到 1920 再编码。
+                // 连接后默认请求原始分辨率（0），用户可在工具栏手动降档。
+                helloReceived = true
+                sendVideoProfile(_resolutionPreference.value)
             }
 
             "control" -> handleControl(objectValue.optJSONObject("event"))

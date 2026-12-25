@@ -44,6 +44,8 @@ struct sockaddr_ctl_swift {
 class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private var wireguardStarted = false
+    private var virtualIpTimer: DispatchSourceTimer?
+    private var currentVirtualIp = "100.64.0.2"
 
     /// macOS 的 App Nap / 后台调度会把 appex 的空闲唤醒合并，表现为
     private var dataPlaneActivity: NSObjectProtocol?
@@ -72,6 +74,8 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        virtualIpTimer?.cancel()
+        virtualIpTimer = nil
         #if os(macOS)
         if let activity = dataPlaneActivity {
             ProcessInfo.processInfo.endActivity(activity)
@@ -154,35 +158,51 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
                 userInfo: [NSLocalizedDescriptionKey: "无法获取底层 TUN FD"]))
             return
         }
-        // App Group 共享容器：NE 与宿主 App 都从这里取 config.ini / IPC socket。
-        TaroMeshAppGroup.prepare()
-        if let socket = TaroMeshAppGroup.socketPath {
-            unlink(socket) // 清掉上次异常退出留下的 socket，否则 bind 会失败
-            setenv("TAROMESH_IPC_SOCKET", socket, 1)
-            os_log("IPC socket 位于 App Group：%{public}@", type: .info, socket)
-        } else {
-            os_log("App Group 容器不可用（检查 group.com.taromesh entitlement）", type: .error)
+        // macOS System Extension 以 root 运行，`containerURL(forSecurityApplicationGroupIdentifier:)`
+        // 会解析到 /var/root 下的独立容器，和登录用户宿主 App 的 App Group 不是同一个目录。
+        // 宿主已把真实 config.ini 路径放进 providerConfiguration["config"]；优先使用它，
+        // 并从该路径推导 IPC socket / data 目录（iOS App Extension 仍走 App Group 回退）。
+        let runtimeConfig: (config: String, home: URL)? = {
+            if let proto = protocolConfiguration as? NETunnelProviderProtocol,
+               let passed = proto.providerConfiguration?["config"] as? String,
+               !passed.isEmpty {
+                let home = URL(fileURLWithPath: passed).deletingLastPathComponent()
+                return (passed, home)
+            }
+            if let config = TaroMeshAppGroup.configURL,
+               let home = TaroMeshAppGroup.container() {
+                return (config.path, home)
+            }
+            return nil
+        }()
+        guard let runtime = runtimeConfig else {
+            os_log("找不到 NE 运行目录（providerConfiguration/config 与 App Group 均不可用）", type: .error)
+            cancelTunnelWithError(NSError(domain: "TaroMeshNE", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "NE 运行配置不可用"]))
+            return
         }
-        if let data = TaroMeshAppGroup.dataDir {
-            setenv("TAROMESH_HOME", data.path, 1)
-            // 键鼠注入助手（由托盘拉起的 client-gui --input-helper）：
-            setenv(
-                "TAROMESH_INPUT_SOCKET",
-                data.appendingPathComponent("input.sock").path,
-                1
-            )
-            // appex 的 stderr 不进统一日志，排查组网/数据面问题只能落文件。
-            let logPath = data.appendingPathComponent("taromesh-ne.log").path
-            setenv("TAROMESH_LOG_FILE", logPath, 1)
-            os_log("Rust 核心日志文件：%{public}@", type: .info, logPath)
-        }
+        let data = runtime.home.appendingPathComponent("data", isDirectory: true)
+        try? FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
+        let socket = runtime.home.appendingPathComponent("taromesh-ipc.sock").path
+        unlink(socket) // 清掉上次异常退出留下的 socket，否则 bind 会失败
+        setenv("TAROMESH_IPC_SOCKET", socket, 1)
+        os_log("IPC socket 位于 App Group：%{public}@", type: .info, socket)
+        setenv("TAROMESH_HOME", data.path, 1)
+        // 键鼠注入助手（由托盘拉起的 client-gui --input-helper）：
+        setenv(
+            "TAROMESH_INPUT_SOCKET",
+            data.appendingPathComponent("input.sock").path,
+            1
+        )
+        // appex 的 stderr 不进统一日志，排查组网/数据面问题只能落文件。
+        let logPath = data.appendingPathComponent("taromesh-ne.log").path
+        setenv("TAROMESH_LOG_FILE", logPath, 1)
+        os_log("Rust 核心日志文件：%{public}@", type: .info, logPath)
         // 仅 macOS：NE 以 root 运行，IPC socket 的权限逻辑会把属主改成
         #if os(macOS)
-        if let container = TaroMeshAppGroup.container() {
-            setenv("HOME", container.path, 1)
-        }
+        setenv("HOME", runtime.home.path, 1)
         #endif
-        let configPath = TaroMeshAppGroup.configURL?.path ?? ""
+        let configPath = runtime.config
         // 设备信息采集（注册时上报）：系统版本/应用版本由宿主平台提供。
         let os = ProcessInfo.processInfo.operatingSystemVersion
         setenv(
@@ -199,11 +219,37 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         let rc = configPath.withCString { taromesh_ios_start(tunFd, 1280, $0) }
         if rc == 0 {
             wireguardStarted = true
+            startVirtualIpWatcher(file: data.appendingPathComponent("virtual_ip"))
             os_log("Rust 核心启动成功（fd=%d, config=%@）", type: .info, tunFd, configPath)
         } else {
             cancelTunnelWithError(NSError(domain: "TaroMeshNE", code: Int(rc),
                 userInfo: [NSLocalizedDescriptionKey: "Rust 核心启动失败"]))
         }
+    }
+
+    /// 宿主 App 把守护进程分配的虚拟 IP 写入共享目录；NE 轮询该文件并重建 utun 地址。
+    /// 系统扩展以 root 运行时 sendProviderMessage 可能拿不到应答，用文件作为可靠通道。
+    private func startVirtualIpWatcher(file: URL) {
+        virtualIpTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self,
+                  let raw = try? String(contentsOf: file, encoding: .utf8) else { return }
+            let ip = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !ip.isEmpty, ip != self.currentVirtualIp else { return }
+            self.currentVirtualIp = ip
+            DispatchQueue.main.async {
+                let routes = [
+                    NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0")
+                ]
+                self.updateNetworkSettings(virtualIp: ip, includedRoutes: routes,
+                                           excludedRoutes: [], dnsServers: [])
+                os_log("已从共享文件应用虚拟 IP: %{public}@", type: .info, ip)
+            }
+        }
+        timer.resume()
+        virtualIpTimer = timer
     }
 
     /// App Group 里共享的 config.ini 路径（App 与 NE 共用一份配置）。

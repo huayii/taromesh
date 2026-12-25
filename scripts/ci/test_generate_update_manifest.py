@@ -28,6 +28,16 @@ class ParseNameTests(unittest.TestCase):
     def test_old_version_asset_does_not_match(self):
         self.assertIsNone(manifest.parse_name("TaroMesh-0.1.2-x64.zip", "0.1.3"))
 
+    def test_macos_release_asset_names(self):
+        self.assertEqual(manifest.parse_name("taromesh-macos-0.1.5.zip", "0.1.5"), ("macos", "aarch64"))
+        self.assertEqual(manifest.parse_name("taromesh-macos-0.1.5-x86_64.zip", "0.1.5"), ("macos", "x86_64"))
+        self.assertEqual(manifest.parse_name("taromesh-macos-aarch64-0.1.5.zip", "0.1.5"), ("macos", "aarch64"))
+
+    def test_android_release_apk_is_update_package(self):
+        self.assertEqual(manifest.parse_name("taromesh-android-release-universal-0.1.5.apk", "0.1.5"), ("android", ""))
+        self.assertEqual(manifest.parse_name("taromesh-android-universal-0.1.5.apk", "0.1.5"), ("android", ""))
+        self.assertIsNone(manifest.parse_name("taromesh-android-release-universal-0.1.4.apk", "0.1.5"))
+
 
 if __name__ == "__main__":
     unittest.main()

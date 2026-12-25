@@ -211,6 +211,10 @@ enum L10nZh {
         "Remote desktop password": "远程桌面密码",
         "Codec": "编码",
         "Video codec": "视频编码",
+        "Encoding resolution": "编码分辨率",
+        "Original resolution": "原始分辨率（不缩放）",
+        "Original resolution sends the host's native pixels; lower widths trade sharpness for less bandwidth.":
+            "原始分辨率按被控端桌面原始像素传输；选择更低宽度可减少带宽，但文字会更模糊。",
         "Clarity first: JPEG is recommended on LANs (RGB 92, sharpest text). Smoothness first: H.264 is hardware-decoded by the iPad and saves bandwidth, but the host bitrate is fixed at 2500kbps and fast dragging appears blurry.":
             "清晰优先：局域网推荐 JPEG（RGB 92，文字最清晰）；流畅优先：H.264 由 iPad 硬件解码、更省带宽，但对端码率固定 2500kbps，快速拖动时会发虚。",
         "Recent connections (tap to connect)": "最近连接（点按一键连接）",

@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- 主环渐变：青绿 → 天青 → 科技蓝 -->
+    <linearGradient id="ringGradient" x1="16%" y1="10%" x2="86%" y2="90%">
+      <stop offset="0%" stop-color="#16D6C2"/>
+      <stop offset="52%" stop-color="#20B8F2"/>
+      <stop offset="100%" stop-color="#426FF7"/>
+    </linearGradient>
+
+    <!-- 节点/中心深海军蓝微渐变 -->
+    <linearGradient id="navyGradient" x1="30%" y1="0%" x2="70%" y2="100%">
+      <stop offset="0%" stop-color="#123254"/>
+      <stop offset="100%" stop-color="#081B2E"/>
+    </linearGradient>
+
+    <!-- 薄荷内核 -->
+    <linearGradient id="mintCore" x1="20%" y1="10%" x2="80%" y2="90%">
+      <stop offset="0%" stop-color="#7FFCE6"/>
+      <stop offset="100%" stop-color="#45E9CE"/>
+    </linearGradient>
+
+    <!-- 天蓝内核 -->
+    <linearGradient id="blueCore" x1="20%" y1="10%" x2="80%" y2="90%">
+      <stop offset="0%" stop-color="#7DB6FF"/>
+      <stop offset="100%" stop-color="#4F8BFF"/>
+    </linearGradient>
+
+    <!-- 冰白背景 -->
+    <linearGradient id="bgGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="62%" stop-color="#F6FCFF"/>
+      <stop offset="100%" stop-color="#EAF7FF"/>
+    </linearGradient>
+
+    <!-- 中心轻微氛围光（不改变商标轮廓） -->
+    <radialGradient id="ambientGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#BFF7F0" stop-opacity="0.38"/>
+      <stop offset="68%" stop-color="#BFF7F0" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#BFF7F0" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 三节点切口：与黑白商标版完全一致 -->
+    <mask id="monoCut">
+      <rect width="1024" height="1024" fill="white"/>
+      <circle cx="512" cy="167" r="82" fill="black"/>
+      <circle cx="811" cy="685" r="82" fill="black"/>
+      <circle cx="213" cy="685" r="82" fill="black"/>
+    </mask>
+
+    <!-- 可选柔和投影（小尺寸/自适应前景建议关闭） -->
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14"
+                    flood-color="#0B2239" flood-opacity="0.14"/>
+    </filter>
+  </defs>
+
+  <!-- 1. 背景层：全出血不透明底板；iOS 保持直角由系统裁切；桌面导出可加 rx="224" -->
+  <g id="icon-bg">
+    <rect width="1024" height="1024" fill="url(#bgGradient)"/>
+    <circle cx="512" cy="512" r="390" fill="url(#ambientGlow)"/>
+  </g>
+
+  <!-- 2. 图标主体 -->
+  <g id="icon-mark" filter="url(#softShadow)">
+
+    <!-- 2.1 外环三段弧（遮罩切开形成负形隔离） -->
+    <path d="M 512 167
+             C 620 167, 700 250, 733 385
+             C 755 475, 835 560, 811 685
+             C 790 795, 675 840, 512 762
+             C 349 840, 234 795, 213 685
+             C 189 560, 269 475, 291 385
+             C 324 250, 404 167, 512 167 Z"
+          fill="none"
+          stroke="url(#ringGradient)"
+          stroke-width="108"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          mask="url(#monoCut)"/>
+
+    <!-- 2.2 三个 Mesh 关节节点 -->
+    <!-- 顶部 -->
+    <circle cx="512" cy="167" r="54" fill="url(#navyGradient)"/>
+    <circle cx="512" cy="167" r="26" fill="url(#mintCore)"/>
+
+    <!-- 右下 -->
+    <circle cx="811" cy="685" r="54" fill="url(#navyGradient)"/>
+    <circle cx="811" cy="685" r="26" fill="url(#blueCore)"/>
+
+    <!-- 左下 -->
+    <circle cx="213" cy="685" r="54" fill="url(#navyGradient)"/>
+    <circle cx="213" cy="685" r="26" fill="url(#mintCore)"/>
+
+    <!-- 2.3 中心锚点 -->
+    <circle cx="512" cy="512" r="112" fill="url(#navyGradient)"/>
+    <circle cx="512" cy="512" r="44" fill="url(#mintCore)"/>
+  </g>
+</svg>

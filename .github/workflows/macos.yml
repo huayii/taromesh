@@ -88,7 +88,9 @@ jobs:
           app_dir="client-gui/src-tauri/target/release/bundle/macos"
           rm -rf "$app_dir/TaroMesh.app" /tmp/taromesh-template.zip /tmp/taromesh-template
           mkdir -p "$app_dir"
-          curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/taromesh-macos-$ver-x86_64.zip" -o /tmp/taromesh-template.zip
+          # 模板取 release.yml 刚发布的 Apple Silicon 包（同一版本一定有），
+          # 只复用 App 骨架/前端资源；可执行文件与 NE 均由本 job 重新编译。
+          curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/taromesh-macos-$ver.zip" -o /tmp/taromesh-template.zip
           ditto -x -k /tmp/taromesh-template.zip /tmp/taromesh-template
           app="$(find /tmp/taromesh-template -maxdepth 2 -name 'TaroMesh.app' -print -quit)"
           [ -n "$app" ] || { echo "TaroMesh.app template missing"; exit 1; }
@@ -159,8 +161,9 @@ jobs:
           fi
           curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/update-artifacts.json" -o "$out/update-artifacts.json"
           python3 - "$out" "$ver" "${{ inputs.tag }}" "${{ github.repository }}" <<'PY'
-          import hashlib, json, os, sys
+          import hashlib, json, os, sys, tomllib
           out, ver, tag, repo = sys.argv[1:5]
+          code = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["metadata"]["taromesh"]["version_code"]
           asset = f"taromesh-macos-x86_64-{ver}.zip"
           path = os.path.join(out, asset)
           h = hashlib.sha256(open(path, "rb").read()).hexdigest()
@@ -171,7 +174,7 @@ jobs:
               "arch": "x86_64",
               "channel": "stable",
               "version": ver,
-              "version_code": 2,
+              "version_code": code,
               "url_type": "external",
               "file_name": asset,
               "url": f"https://github.com/{repo}/releases/download/{tag}/{asset}",

@@ -25,11 +25,13 @@ import kotlinx.coroutines.launch
 import java.io.File
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +60,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -342,6 +345,7 @@ private fun ConnectedView(
     val landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     var keyboardOpen by remember { mutableStateOf(false) }
     var showFiles by remember { mutableStateOf(false) }
+    var showResolution by remember { mutableStateOf(false) }
     /** 左键按住（拖拽/框选用）：按下后移动即拖拽，再点一次松开。 */
     var leftHeld by remember { mutableStateOf(false) }
     /** 全屏时不显示系统状态栏/导航栏与应用内顶部工具栏。 */
@@ -366,6 +370,7 @@ private fun ConnectedView(
     // 用户选择的编码档位（auto/jpeg/h264）：与桌面端三档一致，与「实际在传的
     // 编码」codec 区分开——自动档下 codec 由被控端决定。
     val codecPreference by session.codecPreferenceFlow.collectAsState()
+    val resolution by session.resolutionPreference.collectAsState()
     var audioOn by remember { mutableStateOf(session.audioEnabled) }
     val remoteWidth = remoteSize.first
     val remoteHeight = remoteSize.second
@@ -666,6 +671,10 @@ private fun ConnectedView(
                             },
                         )
                     }
+                    // 编码分辨率：0 = 远端原始分辨率（默认不缩放），可手动降档省带宽。
+                    SmallFloatingActionButton(onClick = { showResolution = true }) {
+                        Text(if (resolution == 0) I18n.t("Orig") else resolution.toString())
+                    }
                     SmallFloatingActionButton(onClick = { showFiles = true }) { Text(I18n.t("Files")) }
                     // 左键按住（拖拽/框选）：再点一次松开。
                     SmallFloatingActionButton(
@@ -720,6 +729,52 @@ private fun ConnectedView(
     if (showFiles) {
         FileBrowserDialog(session, onDismiss = { showFiles = false })
     }
+    if (showResolution) {
+        AlertDialog(
+            onDismissRequest = { showResolution = false },
+            title = { Text(I18n.t("Encoding resolution")) },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    listOf(
+                        0 to I18n.t("Original resolution"),
+                        2560 to "2560×1440",
+                        1920 to "1920×1080",
+                        1600 to "1600×900",
+                        1280 to "1280×720",
+                        1024 to "1024×768",
+                        800 to "800×600",
+                    ).forEach { (width, label) ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    session.setResolution(width)
+                                    showResolution = false
+                                }
+                                .padding(vertical = 2.dp),
+                        ) {
+                            RadioButton(
+                                selected = resolution == width,
+                                onClick = {
+                                    session.setResolution(width)
+                                    showResolution = false
+                                },
+                            )
+                            Text(label)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showResolution = false }) { Text(I18n.t("Close")) }
+            },
+        )
+    }
 
 }
 
@@ -748,7 +803,7 @@ private fun BoxScope.RemoteKeyboardPanel(session: RdpSession, onClose: () -> Uni
         modifier = Modifier
             .align(Alignment.BottomCenter)
             .fillMaxWidth()
-            .background(Color(0xF2111827))
+            .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.95f))
             .navigationBarsPadding()
             .imePadding()
             .padding(horizontal = 8.dp, vertical = 6.dp),

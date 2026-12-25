@@ -2,6 +2,10 @@ package com.taromesh.client.core
 
 import android.content.Context
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * App 私有目录布局（两个进程共用同一 UID，路径一致）：
@@ -67,7 +71,76 @@ object AppFiles {
         } else {
             // 已安装设备：把历史版本写死的 [Rdp] enabled=0 修回 1。
             repairLegacyRdpDisabled(config)
+            // 新包可能换了信令域名/端口；旧运行配置的 signal= 不会随升级更新。
+            syncBundledSignal(config, text)
         }
+    }
+
+    /**
+     * 升级迁移：把 assets 里 `[Service] signal=` 同步进已存在的运行配置。
+     * 旧实现只在 config 缺失时写一次，升级后仍连上一版包内的旧信令地址
+     * （Connection refused）。只改 signal=，保留 user_token / node_id /
+     * auto_update_url / 手填的 control_server_url 等用户态。
+     */
+    private fun syncBundledSignal(config: File, bundled: String) {
+        val desired = iniValue(bundled, "service", "signal")?.takeIf { it.isNotEmpty() } ?: return
+        val current = runCatching { config.readText(Charsets.UTF_8) }.getOrNull() ?: return
+        if (iniValue(current, "service", "signal") == desired) return
+        val fixed = rewriteServiceSignal(current, desired)
+        if (fixed != current) runCatching { config.writeText(fixed, Charsets.UTF_8) }
+    }
+
+    /** 读取 INI 指定段里的 key 值（忽略注释与其它段），不存在返回 null。 */
+    fun iniValue(text: String, section: String, key: String): String? {
+        val wanted = "[${section.lowercase()}]"
+        var current = ""
+        for (raw in text.split('\n')) {
+            val line = raw.trimEnd('\r').trim()
+            if (line.startsWith("[") && line.endsWith("]")) {
+                current = line.lowercase()
+                continue
+            }
+            if (current != wanted || line.startsWith("#")) continue
+            val eq = line.indexOf('=')
+            if (eq < 0) continue
+            if (line.substring(0, eq).trim().lowercase() == key.lowercase()) {
+                return line.substring(eq + 1).trim()
+            }
+        }
+        return null
+    }
+
+    /** 只改 `[Service]` 段的 `signal=` 行；缺失时插到段首，保留其余行。 */
+    fun rewriteServiceSignal(text: String, value: String): String {
+        val out = ArrayList<String>()
+        var section = ""
+        var replaced = false
+        var insertAt = -1
+        for (raw in text.split('\n')) {
+            val line = raw.trimEnd('\r')
+            val trimmed = line.trim()
+            if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                section = trimmed.lowercase()
+                out.add(line)
+                if (section == "[service]" && !replaced) insertAt = out.size
+                continue
+            }
+            if (!replaced && section == "[service]" && trimmed.startsWith("signal=") && !trimmed.startsWith("##")) {
+                out.add("signal=$value")
+                replaced = true
+                continue
+            }
+            out.add(line)
+        }
+        if (!replaced) {
+            if (insertAt >= 0) {
+                out.add(insertAt, "signal=$value")
+            } else {
+                out.add("[Service]")
+                out.add("signal=$value")
+            }
+        }
+        return out.joinToString("\n")
     }
 
     /**
@@ -78,31 +151,42 @@ object AppFiles {
      */
     private fun syncCaFromAssets(context: Context, ca: File) {
         runCatching {
-            context.assets.open("certs/dev-ca.crt").use { stream ->
-                if (!ca.exists()) {
-                    ca.outputStream().use { output -> stream.copyTo(output) }
-                    return
-                }
-                if (!streamContentEquals(stream, ca)) {
-                    ca.outputStream().use { output -> stream.copyTo(output) }
-                }
-            }
+            val bytes = context.assets.open("certs/dev-ca.crt").use { it.readBytes() }
+            syncCaBytes(ca, bytes)
         }
     }
 
-    /** 流式比对 assets 流与本地文件内容；长度不同直接判不等。 */
-    private fun streamContentEquals(stream: java.io.InputStream, file: File): Boolean {
-        if (stream.available() <= 0 || file.length() <= 0) return false
-        val bufferA = ByteArray(8 * 1024)
-        val bufferB = ByteArray(8 * 1024)
-        java.io.FileInputStream(file).use { fileInput ->
-            while (true) {
-                val readA = stream.read(bufferA)
-                val readB = fileInput.read(bufferB)
-                if (readA != readB) return false
-                if (readA == -1) return true
-                if (!bufferA.contentEquals(bufferB.copyOf(readA))) return false
+    /**
+     * 原子刷新 CA：先写同目录临时文件再 rename。
+     *
+     * UI 进程和 :taromesh_vpn 进程启动时都会调用 bootstrap；旧实现直接
+     * `ca.outputStream()` 截断后写入，并发时另一方会看到空文件并把空文件
+     * 当结果，导致信令报 "CA 证书为空文件"。
+     */
+    internal fun syncCaBytes(ca: File, bytes: ByteArray) {
+        if (bytes.isEmpty()) return
+        val current = runCatching { ca.readBytes() }.getOrNull()
+        if (current != null && current.contentEquals(bytes)) return
+        val dir = ca.parentFile ?: return
+        if (!dir.exists()) dir.mkdirs()
+        val tmp = File.createTempFile("dev-ca-", ".tmp", dir)
+        try {
+            FileOutputStream(tmp).use { output ->
+                output.write(bytes)
+                output.fd.sync()
             }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    ca.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), ca.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
         }
     }
 

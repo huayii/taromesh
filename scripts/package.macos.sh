@@ -85,7 +85,7 @@ say "检查输入"
 [ -d "$APP_SRC" ] || die "找不到 Tauri App：${APP_SRC}（先跑 build.macos.sh --release）"
 [ -f "$ENTITLEMENTS" ] || die "找不到 App entitlements：$ENTITLEMENTS"
 [ -f "$SRC/client-gui/config.default.ini" ] || die "找不到 config.default.ini"
-for bin in client clientd ipc-probe rdp-probe service-installer taromesh-tray taromesh-input; do
+for bin in client clientd ipc-probe rdp-probe service-installer taromesh-tray taromesh-input taromesh-updater; do
   [ -x "$SRC/target/release/$bin" ] || die "缺少 release 二进制：$SRC/target/release/$bin"
 done
 [ -f "$SRC/target/release/libclient.a" ] || die "缺少 libclient.a（先 cargo build -p client --lib --release）"
@@ -107,10 +107,39 @@ if [ -z "$NE_PROFILE" ] || [ -z "$APP_PROFILE" ]; then
   SIGN_IDENTITY="-"
 fi
 
+# 启动时 taskgated 会校验「签名里的 entitlements ⊆ 内嵌 profile」。旧版
+# TaroMeshClientProfile 没有 system-extension.install，即使 codesign/spctl/
+# 公证全通过，安装后仍会被 amfid 以“No matching profile found”直接 SIGKILL。
+check_profile_entitlements() {
+  local label="$1" profile="$2"
+  shift 2
+  local decoded
+  decoded="$(mktemp)"
+  if ! security cms -D -i "$profile" > "$decoded" 2>/dev/null; then
+    rm -f "$decoded"
+    die "$label 的 provisioning profile 无法解码：$profile"
+  fi
+  for key in "$@"; do
+    # 键名本身含点（com.apple.…），plutil 的 keypath 会按点拆分，改用 PlistBuddy 的冒号路径。
+    if ! /usr/libexec/PlistBuddy -c "Print :Entitlements:$key" "$decoded" >/dev/null 2>&1; then
+      rm -f "$decoded"
+      die "$label profile 缺少权限 $key：$profile（请使用 2026-12-23 之后重新生成的 Developer ID profile，例如 TaroMeshClientDevID20261223 / TaroMeshNEDevID20261223）"
+    fi
+  done
+  rm -f "$decoded"
+}
+if [ "$ALLOW_ADHOC" != "1" ]; then
+  check_profile_entitlements "NE" "$NE_PROFILE" \
+    com.apple.developer.networking.networkextension com.apple.security.application-groups
+  check_profile_entitlements "App" "$APP_PROFILE" \
+    com.apple.developer.system-extension.install com.apple.developer.networking.networkextension com.apple.security.application-groups
+fi
+
 # CA：优先显式指定，其次源码里的 dist（gitignore，开发机上生成），最后复用
 # 已安装 App 里的证书。
 if [ -z "${TAROMESH_CA_FILE:-}" ]; then
   for candidate in \
+    "$SRC/certs/dev-ca.crt" \
     "$SRC/dist/web-server/certs/dev-ca.crt" \
     "$HOME/Applications/TaroMesh.app/Contents/MacOS/service/certs/dev-ca.crt"; do
     if [ -f "$candidate" ]; then TAROMESH_CA_FILE="$candidate"; break; fi
@@ -142,7 +171,34 @@ fi
 # profile 中的 packet-tunnel-provider-systemextension 不匹配，系统会拒绝加载。
 NE="$(find "$NE_APP/Contents/Library/SystemExtensions" -maxdepth 1 -name '*.systemextension' -print -quit 2>/dev/null || true)"
 [ -n "$NE" ] && [ -d "$NE" ] || die "NE 构建产物不存在：$NE_APP/Contents/Library/SystemExtensions/*.systemextension（App Extension .appex 不能用于分发）"
+[ "$(basename "$NE")" = "com.taromesh.client.ne.systemextension" ] \
+  || die "System Extension 文件名必须是 com.taromesh.client.ne.systemextension（当前：$(basename "$NE")）"
 NE_DEST="$STAGE/Contents/Library/SystemExtensions"
+
+say "校验 NE 链接的是静态 libclient.a"
+# Cargo 同时产出 libclient.a 与 libclient.dylib；`-lclient` 会优先选 dylib，
+# 把构建机的绝对路径写进 TaroMeshNE，目标机启动扩展时直接 dyld 失败。
+NE_EXEC="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$NE/Contents/Info.plist")"
+NE_BIN="$NE/Contents/MacOS/$NE_EXEC"
+[ -x "$NE_BIN" ] || die "NE 可执行文件不存在：$NE_BIN"
+if otool -L "$NE_BIN" | grep -q "libclient.dylib"; then
+  die "System Extension 动态链接了 libclient.dylib：$(otool -L "$NE_BIN" | grep libclient)"
+fi
+
+# NetworkExtension 要求 NEMachServiceName 以 App Group（group.com.taromesh）
+# 为前缀；用 Team ID 会通过初步查找，但在 validating_by_category 被拒（error 9）。
+if [ -n "$TEAM_ID" ]; then
+  python3 - "$NE/Contents/Info.plist" <<'PY'
+import plistlib, sys
+path = sys.argv[1]
+with open(path, "rb") as f:
+    data = plistlib.load(f)
+ne = data.setdefault("NetworkExtension", {})
+ne["NEMachServiceName"] = "group.com.taromesh.com.taromesh.client.ne"
+with open(path, "wb") as f:
+    plistlib.dump(data, f)
+PY
+fi
 
 say "签名 TaroMeshNE"
 if [ "$SIGN_IDENTITY" = "-" ]; then
@@ -204,6 +260,8 @@ for bin in client clientd ipc-probe rdp-probe service-installer taromesh-tray ta
   cp "$SRC/target/release/$bin" "$SERVICE_DIR/$bin"
   chmod +x "$SERVICE_DIR/$bin"
 done
+cp "$SRC/target/release/taromesh-updater" "$RES_DIR/taromesh-updater"
+chmod +x "$RES_DIR/taromesh-updater"
 cp "$CA_FILE" "$SERVICE_DIR/certs/dev-ca.crt"
 
 # 菜单栏托盘：GUI 的 spawn_tray() 从
@@ -253,6 +311,14 @@ for bin in "$SERVICE_DIR"/*; do
     codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$bin"
   fi
 done
+# 更新器和 client-gui 同级（gui_dir()/taromesh-updater），随宿主 App 一起签名。
+if [ -f "$RES_DIR/taromesh-updater" ]; then
+  if [ "$SIGN_IDENTITY" = "-" ]; then
+    codesign --force --timestamp=none --sign - "$RES_DIR/taromesh-updater"
+  else
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$RES_DIR/taromesh-updater"
+  fi
+fi
 # NE 辅助 dylib（GUI 通过 dlopen 加载，必须先于宿主 App 签名）。
 if [ -f "$STAGE/Contents/Frameworks/libTaroMeshNEHelper.dylib" ]; then
   if [ "$SIGN_IDENTITY" = "-" ]; then
@@ -297,8 +363,24 @@ say "生成公证压缩包"
 ZIP="$DIST/TaroMesh-$(date +%Y%m%d-%H%M%S).zip"
 ditto -c -k --keepParent "$STAGE" "$ZIP"
 
-# dmg 绿色安装包（默认生成；TAROMESH_DMG=0 跳过）。公证流程仍用 zip，
-# dmg 在 stapler 装订后生成，把已公证的 .app 收进去。
+NOTARIZED=0
+if [ -n "$NOTARY_PROFILE" ] && [ "$SIGN_IDENTITY" != "-" ]; then
+  say "提交 App 公证（notarytool）"
+  xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+  say "装订 App 公证票据"
+  xcrun stapler staple "$STAGE"
+  xcrun stapler validate "$STAGE"
+  # 提交时 ZIP 内的 App 还没有票据：装订后重新打包，交付的 ZIP 才能离线验证。
+  ditto -c -k --keepParent "$STAGE" "$ZIP"
+  NOTARIZED=1
+else
+  say "跳过 App 公证"
+  printf '  手动公证：\n    xcrun notarytool store-credentials taromesh-notary --apple-id <AppleID> --team-id %s --password <app-specific-password>\n    TAROMESH_NOTARY_PROFILE=taromesh-notary bash scripts/package.macos.sh\n' "$TEAM_ID"
+fi
+
+# dmg 绿色安装包（默认生成；TAROMESH_DMG=0 跳过）。必须在 App 装订票据之后
+# 生成，才能把已公证、可离线验证的 .app 收进去；有公证凭据时 DMG 本身也提交
+# 公证并装订票据。
 if [ "${TAROMESH_DMG:-1}" = "1" ]; then
   say "生成 dmg 安装镜像"
   DMG="$DIST/TaroMesh-$(date +%Y%m%d-%H%M%S).dmg"
@@ -310,17 +392,18 @@ if [ "${TAROMESH_DMG:-1}" = "1" ]; then
     -ov -format UDZO "$DMG"
   rm -rf "$DMG_STAGING"
   say "  dmg: $DMG"
+  if [ "$NOTARIZED" = "1" ]; then
+    say "提交 DMG 公证（notarytool）"
+    xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+    say "装订 DMG 公证票据"
+    xcrun stapler staple "$DMG"
+    xcrun stapler validate "$DMG"
+  fi
 fi
 
-if [ -n "$NOTARY_PROFILE" ] && [ "$SIGN_IDENTITY" != "-" ]; then
-  say "提交公证（notarytool）"
-  xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
-  say "装订公证票据"
-  xcrun stapler staple "$STAGE"
-  xcrun stapler validate "$STAGE"
-else
-  say "跳过公证"
-  printf '  手动公证：\n    xcrun notarytool store-credentials taromesh-notary --apple-id <AppleID> --team-id %s --password <app-specific-password>\n    TAROMESH_NOTARY_PROFILE=taromesh-notary bash scripts/package.macos.sh\n' "$TEAM_ID"
+if [ "$NOTARIZED" = "1" ]; then
+  say "校验公证结果"
+  spctl -a -vv --type execute "$STAGE"
 fi
 
 say "完成"

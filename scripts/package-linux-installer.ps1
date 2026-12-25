@@ -79,7 +79,7 @@ if ($WebServer) {
     $stageName = "taromesh-desktop-$Version-linux-$Arch"
     $installerName = "desktop-install.sh"
     $uninstallerName = "desktop-uninstall.sh"
-    $requiredBins = @("client", "client-gui", "service-installer", "taromesh-tray")
+    $requiredBins = @("client", "client-gui", "service-installer", "taromesh-tray", "taromesh-updater")
 } else {
     $pkgKind = "server"
     $stageName = "taromesh-server-$Version-linux-$Arch"

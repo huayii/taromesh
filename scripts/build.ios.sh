@@ -2,12 +2,13 @@
 # TaroMesh iOS 一键构建（开发机 Windows/Linux 通过 SSH 驱动 Mac）。
 #
 #   bash scripts/build.ios.sh                # 同步 + Release 模拟器构建 + 回传
-#   bash scripts/build.ios.sh --device       # 真机构建（需要 iOS 签名 profile）
+#   bash scripts/build.ios.sh --device       # 真机构建（自动签名）
+#   bash scripts/build.ios.sh --device --install  # 真机构建 + 安装启动到已连接设备
 #   bash scripts/build.ios.sh --debug        # Debug 构建
 #   bash scripts/build.ios.sh --check-only   # 只检查远端工具链
 #   bash scripts/build.ios.sh --skip-sync    # 复用远端源码（只重跑构建）
 #   bash scripts/build.ios.sh --no-artifacts # 不回传 .app
-#   bash scripts/build.ios.sh --install      # 构建后自动装到已启动的模拟器并截图
+#   bash scripts/build.ios.sh --install      # 构建后自动装到模拟器（或 --device 时装到真机）
 #
 # 说明：
 #   * iOS 的 Rust 静态库（libclient.a）由 scripts/build-ios-lib.sh 生成；
@@ -22,6 +23,13 @@
 #   TAROMESH_IOS_DIR                              远端工作目录，默认 taromesh-macos
 #   TAROMESH_SIGNAL_URL                           写进 config.ini 的信令地址
 #   TAROMESH_CA_FILE                              dev-ca.crt 来源（默认 <repo>/certs）
+#   TAROMESH_TEAM_ID                              Apple Developer Team ID（--device 必填）
+#   TAROMESH_KEYCHAIN_PASSWORD                    Mac 登录密码，用于 ssh 下解锁钥匙串
+#   TAROMESH_IOS_DEVICE                           真机 UDID（--device --install 必填）
+#   TAROMESH_IOS_SIGN_IDENTITY                    可选：签名证书 SHA-1。设置后改为无签名编译 +
+#                                                 用本机 profile 手动 codesign（同名多张开发
+#                                                 证书时自动签名会挑错证书，必须指定）
+#   TAROMESH_IOS_APP_PROFILE / TAROMESH_IOS_NE_PROFILE  手动签名时宿主/NE 的 profile（路径或 UUID）
 set -euo pipefail
 
 HOST="${TAROMESH_MACOS_HOST:-apple@198.18.18.49}"
@@ -72,10 +80,37 @@ for arg in "$@"; do
     --check-only) CHECK_ONLY=1 ;;
     --no-artifacts) NO_ARTIFACTS=1 ;;
     --install) INSTALL=1 ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
     *) echo "未知参数：$arg" >&2; exit 2 ;;
   esac
 done
+
+TEAM_ID="${TAROMESH_TEAM_ID:-${TAROMESH_DEFAULT_TEAM_ID:-}}"
+KEYCHAIN_PW="${TAROMESH_KEYCHAIN_PASSWORD:-}"
+DEVICE_ID="${TAROMESH_IOS_DEVICE:-}"
+SIGN_IDENTITY="${TAROMESH_IOS_SIGN_IDENTITY:-}"
+APP_PROFILE="${TAROMESH_IOS_APP_PROFILE:-}"
+NE_PROFILE="${TAROMESH_IOS_NE_PROFILE:-}"
+if [ "$SDK" = "iphoneos" ]; then
+  if [ -z "$TEAM_ID" ]; then
+    echo "真机构建需要设置 TAROMESH_TEAM_ID" >&2
+    exit 2
+  fi
+  # 默认走 Xcode 自动签名（不加 -allowProvisioningUpdates，避免 SSH 下账号凭据
+  # 失效时连登录一起失败）。指定了 SIGN_IDENTITY 时改为无签名编译 + 手动签名。
+  SIGN_ARGS=("DEVELOPMENT_TEAM=$TEAM_ID")
+  if [ -n "$SIGN_IDENTITY" ]; then
+    if [ -z "$APP_PROFILE" ] || [ -z "$NE_PROFILE" ]; then
+      echo "手动签名需要设置 TAROMESH_IOS_APP_PROFILE 与 TAROMESH_IOS_NE_PROFILE" >&2
+      exit 2
+    fi
+    SIGN_ARGS=("CODE_SIGNING_ALLOWED=NO" "CODE_SIGNING_REQUIRED=NO")
+  fi
+  if [ "$INSTALL" -eq 1 ] && [ -z "$DEVICE_ID" ]; then
+    echo "真机安装需要设置 TAROMESH_IOS_DEVICE=<UDID>（xcrun devicectl list devices）" >&2
+    exit 2
+  fi
+fi
 
 START=$(date +%s)
 STEP="准备"
@@ -166,14 +201,21 @@ if [ "$ARCH" = "arm64" ]; then
 else
   SIM_ARCH="x86_64"
 fi
-BUILD_ARCH="$ARCH"
-[ "$SDK" = "iphonesimulator" ] && BUILD_ARCH="$SIM_ARCH"
-CURRENT_ARCH="$ARCH"
-[ "$SDK" = "iphonesimulator" ] && CURRENT_ARCH="$SIM_ARCH"
+# 真机一律 arm64（Intel Mac 上宿主 uname -m 是 x86_64，不能拿来做设备架构）。
+if [ "$SDK" = "iphoneos" ]; then
+  BUILD_ARCH="arm64"
+else
+  BUILD_ARCH="$SIM_ARCH"
+fi
+CURRENT_ARCH="$BUILD_ARCH"
 
 rssh "export PATH=\"\$HOME/.cargo/bin:$NODE_BIN:/opt/homebrew/bin:\$PATH\"
   set -e
   cd \"\$HOME/$REMOTE_DIR\"
+  if [ -n '$KEYCHAIN_PW' ]; then
+    security unlock-keychain -p '$KEYCHAIN_PW' \"\$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 || true
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k '$KEYCHAIN_PW' \"\$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 || true
+  fi
   export TAROMESH_SIGNAL_URL='${TAROMESH_SIGNAL_URL:-wss://ws.taromesh.com/ws}'
   bash scripts/prepare-ios-resources.sh
   (cd ios/xcode-ios && xcodegen generate)
@@ -191,6 +233,42 @@ rssh "export PATH=\"\$HOME/.cargo/bin:$NODE_BIN:/opt/homebrew/bin:\$PATH\"
     build
   ls -d \"\$HOME/taromesh-ios-build/Build/Products/$PROFILE-$SDK\"/*.app
 " 2>&1 | tee "$LOG_DIR/build.log"
+
+# Xcode 托管的 Development profile 不允许手动签名（IsXcodeManaged），且同名多张
+# 开发证书时自动签名会选到 profile 之外的那张。指定 SIGN_IDENTITY 时自己签：
+# 宿主/NE 各自嵌入对应的 profile，entitlements 直接用 profile 里的授权集合。
+if [ "$SDK" = "iphoneos" ] && [ -n "$SIGN_IDENTITY" ]; then
+  section "签名（证书 $SIGN_IDENTITY）"
+  STEP="iOS 签名"
+  rssh "set -e
+    export PATH=\"/usr/local/bin:/usr/bin:/bin:\$PATH\"
+    if [ -n '$KEYCHAIN_PW' ]; then
+      security unlock-keychain -p '$KEYCHAIN_PW' \"\$HOME/Library/Keychains/login.keychain-db\" >/dev/null 2>&1 || true
+    fi
+    APP=\"\$HOME/taromesh-ios-build/Build/Products/$PROFILE-$SDK/TaroMeshIOS.app\"
+    NE_APPEX=\"\$APP/PlugIns/TaroMeshNE.appex\"
+    find_profile() {
+      for c in \"\$1\" \"\$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/\$1.mobileprovision\" \"\$HOME/Library/MobileDevice/Provisioning Profiles/\$1.mobileprovision\"; do
+        if [ -f \"\$c\" ]; then printf '%s\n' \"\$c\"; return 0; fi
+      done
+      echo \"找不到 profile：\$1\" >&2; return 1
+    }
+    APP_PROFILE_PATH=\"\$(find_profile '$APP_PROFILE')\"
+    NE_PROFILE_PATH=\"\$(find_profile '$NE_PROFILE')\"
+    ENT_DIR=\"\$HOME/taromesh-ios-sign\"
+    rm -rf \"\$ENT_DIR\" && mkdir -p \"\$ENT_DIR\"
+    security cms -D -i \"\$APP_PROFILE_PATH\" > \"\$ENT_DIR/app.plist\"
+    plutil -extract Entitlements xml1 -o \"\$ENT_DIR/app.entitlements\" \"\$ENT_DIR/app.plist\"
+    security cms -D -i \"\$NE_PROFILE_PATH\" > \"\$ENT_DIR/ne.plist\"
+    plutil -extract Entitlements xml1 -o \"\$ENT_DIR/ne.entitlements\" \"\$ENT_DIR/ne.plist\"
+    cp \"\$APP_PROFILE_PATH\" \"\$APP/embedded.mobileprovision\"
+    cp \"\$NE_PROFILE_PATH\" \"\$NE_APPEX/embedded.mobileprovision\"
+    codesign --force --sign '$SIGN_IDENTITY' --entitlements \"\$ENT_DIR/ne.entitlements\" --timestamp=none \"\$NE_APPEX\"
+    codesign --force --sign '$SIGN_IDENTITY' --entitlements \"\$ENT_DIR/app.entitlements\" --timestamp=none \"\$APP\"
+    codesign --verify --deep --strict --verbose=2 \"\$APP\"
+    echo \"签名完成：\$APP\"
+  " 2>&1 | tee "$LOG_DIR/sign.log"
+fi
 
 if [ "$NO_ARTIFACTS" -eq 0 ]; then
   section "[4/4] 回传产物到 artifacts/ios/ 与 dist/ios/"
@@ -210,8 +288,19 @@ else
 fi
 
 if [ "$INSTALL" -eq 1 ]; then
-  if [ "$SDK" != "iphonesimulator" ]; then
-    say "    --install 只支持模拟器构建（真机请在 Xcode 里 Run）"
+  if [ "$SDK" = "iphoneos" ]; then
+    section "安装到真机并启动（--install）"
+    STEP="真机安装"
+    rssh "set -e
+      export PATH=\"/usr/local/bin:\$PATH\"
+      APP=\"\$HOME/taromesh-ios-build/Build/Products/$PROFILE-$SDK/TaroMeshIOS.app\"
+      xcrun devicectl device install app --device '$DEVICE_ID' \"\$APP\"
+      if xcrun devicectl device process launch --device '$DEVICE_ID' --terminate-existing com.taromesh.client; then
+        echo '已启动 com.taromesh.client'
+      else
+        echo '已安装；设备锁屏时请解锁后在主屏幕打开 TaroMesh'
+      fi
+    " 2>&1 | tee "$LOG_DIR/install.log"
   else
     section "安装到模拟器并启动（--install）"
     STEP="模拟器安装"
@@ -235,3 +324,6 @@ END=$(date +%s)
 say ""
 say "完成：$HOST（$PROFILE / $SDK），耗时 $((END - START))s"
 say "  日志：$LOG_DIR/build.log"
+if [ "$INSTALL" -eq 1 ] && [ "$SDK" = "iphoneos" ]; then
+  say "  安装日志：$LOG_DIR/install.log"
+fi

@@ -6,6 +6,28 @@ import os.log
 @MainActor
 final class RdpSession: ObservableObject {
     private static let log = OSLog(subsystem: "com.taromesh.client", category: "rdp")
+    private nonisolated static let diagLock = NSLock()
+
+    /// 调试诊断：仅当设置 TAROMESH_RDP_DIAG=1 时追加到 App Documents/rdp-diag.log
+    /// （devicectl 可从 appDataContainer 拉取）。用于排查 iOS 软键盘/输入法问题。
+    nonisolated static func diag(_ message: String) {
+        guard ProcessInfo.processInfo.environment["TAROMESH_RDP_DIAG"] == "1",
+              let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let url = docs.appendingPathComponent("rdp-diag.log")
+        let line = "\(Date().timeIntervalSince1970) \(message)\n"
+        let data = Data(line.utf8)
+        diagLock.lock()
+        defer { diagLock.unlock() }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
 
     enum State: Equatable {
         case idle
@@ -28,6 +50,10 @@ final class RdpSession: ObservableObject {
     /// 编码档位："auto"（默认，交给被控端按链路选）/ "jpeg" / "h264"。
     /// 与桌面端三档（自动 / JPEG / H.264）保持一致。
     @Published var codecPreference = "auto"
+    /// 远端编码宽度上限：0 = 原始分辨率（默认不缩放）。
+    @Published var resolutionPreference = 0 {
+        didSet { if videoProfileReady { sendVideoProfile() } }
+    }
     /// 远端音频（被控端麦克风，单向）。默认开启，无音频源时自动静默。
     @Published var audioEnabled = true {
         didSet { audio.isEnabled = audioEnabled }
@@ -56,6 +82,9 @@ final class RdpSession: ObservableObject {
     private var framesReceived = 0
     private var currentCodec: UInt8 = 0
     private var loggedFirstFrame = false
+    private var videoProfileReady = false
+    private var hostQuality = 70
+    private var hostFps = 12
 
     init() {
         let settings = AppSettings.shared
@@ -166,6 +195,7 @@ final class RdpSession: ObservableObject {
         pingTimer = nil
         let id = sessionId
         sessionId = nil
+        videoProfileReady = false
         state = .idle
         frame = nil
         hud = ""
@@ -254,6 +284,12 @@ final class RdpSession: ObservableObject {
                let height = object["height"] as? NSNumber {
                 remoteSize = CGSize(width: width.doubleValue, height: height.doubleValue)
             }
+            if let quality = object["quality"] as? NSNumber, quality.intValue > 0 {
+                hostQuality = quality.intValue
+            }
+            if let fps = object["fps"] as? NSNumber, fps.intValue > 0 {
+                hostFps = fps.intValue
+            }
             // 与桌面端一致：先 set_codec 锁住编码（避免 quality>=90 时
             let canH264 = codecs.contains("h264") || serverCodec == "h264"
             // 三档语义：auto 把选择权交回被控端；手动锁定则如实下发，
@@ -266,6 +302,10 @@ final class RdpSession: ObservableObject {
             }
             // 与桌面端一致：先 set_codec 锁住编码。
             sendControl(["type": "set_codec", "codec": codec])
+            // 被控端配置默认 max_width=1920；手机端之前从不发 profile，
+            // 2560×1440 桌面会先被缩到 1920 再编码。默认请求原始分辨率。
+            videoProfileReady = true
+            sendVideoProfile()
         case "control":
             handleControl(object["event"] as? [String: Any])
         case "error":
@@ -275,6 +315,18 @@ final class RdpSession: ObservableObject {
         default:
             break
         }
+    }
+
+    private func sendVideoProfile() {
+        let width = min(max(resolutionPreference, 0), 7680)
+        let quality = min(max(hostQuality, 1), 100)
+        let fps = min(max(hostFps, 1), 60)
+        sendControl([
+            "type": "set_video_profile",
+            "max_width": width,
+            "quality": quality,
+            "fps": fps,
+        ])
     }
 
     private func handleControl(_ event: [String: Any]?) {
@@ -387,8 +439,22 @@ final class RdpSession: ObservableObject {
     func sendRaw(_ message: [String: Any]) {
         guard let socket,
               let data = try? JSONSerialization.data(withJSONObject: message),
-              let text = String(data: data, encoding: .utf8) else { return }
-        socket.send(.string(text)) { _ in }
+              let text = String(data: data, encoding: .utf8) else {
+            Self.diag("sendRaw dropped: socket/encode unavailable")
+            return
+        }
+        let kind = (message["type"] as? String) ?? "?"
+        if kind == "control",
+           let event = message["event"] as? [String: Any],
+           let eventType = event["type"] as? String,
+           eventType == "text" || eventType == "key" {
+            Self.diag("send \(eventType) \(text.prefix(160))")
+        }
+        socket.send(.string(text)) { error in
+            if let error {
+                Self.diag("send error kind=\(kind): \(error.localizedDescription)")
+            }
+        }
     }
 
     private func sendControl(_ event: [String: Any]) {

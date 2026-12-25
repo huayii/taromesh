@@ -740,7 +740,7 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
         </div>
       ) : null}
       <p className="mt-3 text-center text-[10px] text-ink-300">
-        {brandName} v0.1.4
+        {brandName} v0.1.5
       </p>
     </aside>
   );

@@ -9,7 +9,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=taromesh
-PKG_VERSION:=0.1.4
+PKG_VERSION:=0.1.5
 PKG_RELEASE:=1
 
 # 本地源，不走下载（不设 PKG_SOURCE）；Build/Prepare 自行把 src/ 拷进构建目录。
@@ -117,6 +117,7 @@ define Package/taromesh/install
 	# LuCI 菜单图标（由 scripts/gen-icons.py 从品牌矢量生成）。
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/icons
 	$(INSTALL_DATA) $(CURDIR)/files/taromesh.png $(1)/www/luci-static/resources/icons/taromesh.png
+	$(INSTALL_DATA) $(CURDIR)/files/taromesh.xpm $(1)/www/luci-static/resources/icons/taromesh.xpm
 	# 自签 signal 服务器的 CA（`[Service] signal_ca_file`，相对 /etc/taromesh）。
 	# 当前内置的是开发环境 CA（certs/dev-ca.crt），生产替换成自己的。
 	$(INSTALL_DIR) $(1)/etc/taromesh/certs

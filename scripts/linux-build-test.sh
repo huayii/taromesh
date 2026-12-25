@@ -22,7 +22,7 @@ fi
 failed=0
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   echo
-  echo "== [1/5] cargo build --release --workspace"
+  echo "== [1/6] cargo build --release --workspace"
   if ! cargo build --release --workspace; then
     echo "== release 构建失败" >&2
     exit 1
@@ -31,7 +31,7 @@ fi
 
 if [[ "${SKIP_TESTS:-0}" != "1" ]]; then
   echo
-  echo "== [2/5] cargo test --workspace --no-fail-fast"
+  echo "== [2/6] cargo test --workspace --no-fail-fast"
   # RDP 的 display 测试需要 X11；远程构建机通常没有 DISPLAY。
   if [[ -n "${DISPLAY:-}" ]]; then
     if ! cargo test --workspace --no-fail-fast -- --test-threads="${TEST_THREADS:-4}"; then
@@ -48,7 +48,7 @@ if [[ "${SKIP_TESTS:-0}" != "1" ]]; then
   fi
 
   echo
-  echo "== [3/5] cargo test -p client --features server"
+  echo "== [3/6] cargo test -p client --features server"
   # HTTP/HTTPS 泛域名、TURN 与 443 SNI 分流的单测只在 server feature 下编译。
   if ! cargo test -p client --features server -- --test-threads="${TEST_THREADS:-4}"; then
     failed=1
@@ -57,16 +57,25 @@ fi
 
 if [[ "${SKIP_TESTS:-0}" != "1" || "${SKIP_BUILD:-0}" != "1" ]]; then
   echo
-  echo "== [4/5] cargo build --release -p client --bin rdp-probe"
+  echo "== [4/6] cargo build --release -p client --bin rdp-probe"
   if ! cargo build --release -p client --bin rdp-probe; then
     echo "== rdp-probe 构建失败" >&2
     exit 1
   fi
 
   echo
-  echo "== [5/5] cargo build --release -p client --features server --bin clientd"
+  echo "== [5/6] cargo build --release -p client --features server --bin clientd"
   if ! cargo build --release -p client --features server --bin clientd; then
     echo "clientd 构建失败" >&2
+    exit 1
+  fi
+
+  # 桌面自动更新器必须带 update feature；`--workspace` 虽会产出同名二进制，
+  # 但默认没开 update，check 会直接报“Auto-update is not enabled”。
+  echo
+  echo "== [6/6] cargo build --release -p client --features update --bin taromesh-updater"
+  if ! cargo build --release -p client --features update --bin taromesh-updater; then
+    echo "== taromesh-updater 构建失败" >&2
     exit 1
   fi
 fi

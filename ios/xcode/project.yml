@@ -101,10 +101,14 @@ targets:
       path: TaroMeshNE/Info.plist
       properties:
         CFBundleDisplayName: TaroMeshNE
+        CFBundleShortVersionString: "1.0.1"
+        CFBundleVersion: "2"
         CFBundlePackageType: SYSX
         NSSystemExtensionUsageDescription: TaroMesh uses its network extension to provide the mesh VPN and intranet tunnel.
         NetworkExtension:
-          NEMachServiceName: $(TeamIdentifierPrefix)com.taromesh.client.ne
+          # NetworkExtension 要求 NEMachServiceName 以 App Group 为前缀
+          # （不是 TeamIdentifierPrefix），否则激活时报 error 9。
+          NEMachServiceName: group.com.taromesh.com.taromesh.client.ne
           NEProviderClasses:
             com.apple.networkextension.packet-tunnel: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
     entitlements:
@@ -150,12 +154,16 @@ targets:
         # 不要显式设 MACH_O_TYPE：macOS 的 app-extension 产品类型默认
         # 生成可执行文件 + NSExtensionMain 入口（扩展宿主会 posix_spawn
         # 这个二进制）；设成 mh_bundle 会报 Exec format error。
-        PRODUCT_NAME: TaroMeshNE
+        # sysextd 只按 `<CFBundleIdentifier>.systemextension` 查找扩展；
+        # 产物叫 TaroMeshNE.systemextension 会报 “Extension not found in App bundle”。
+        PRODUCT_NAME: com.taromesh.client.ne
         PRODUCT_MODULE_NAME: TaroMeshNE
+        MARKETING_VERSION: 1.0.1
+        CURRENT_PROJECT_VERSION: 2
         SWIFT_OBJC_BRIDGING_HEADER: ../TaroMeshNE/TaroMesh-Bridging-Header.h
         OTHER_LDFLAGS: >-
           $(inherited)
-          -L$(SRCROOT)/../../target/release -lclient
+          $(SRCROOT)/../../target/release/libclient.a
           -framework Security -framework CoreFoundation -framework SystemConfiguration
           -framework CoreGraphics -framework CoreVideo -framework CoreMedia -framework QuartzCore
           -framework AppKit -framework ApplicationServices -framework IOKit -framework AudioToolbox

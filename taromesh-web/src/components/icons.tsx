@@ -65,58 +65,60 @@ export function Icon({
 }
 
 /**
- * 品牌标识：与桌面端/移动端共用同一份矢量（assets/branding/taromesh-icon.svg，
- * 由 scripts/gen-icons.py 复制成 /icons/taromesh-icon.svg）。
- *
- * 直接内联 SVG：桌面端界面不再退化成首字母占位，站点头部/页脚/登录页/控制台
- * 与安装包图标完全一致，也不需要额外网络请求。
+ * 品牌标识：与桌面端/移动端共用同一份矢量（assets/branding/taromesh-icon-small.svg）。
+ * 内联 SVG：路径、节点坐标与渐变色和母版保持一致；用连续外环 + 节点隔离描边，
+ * 在深色页头/页脚上深蓝节点也清晰可见，无需额外网络请求。
  */
 export function Logo({ className }: { className?: string }) {
   return (
     <span className={"inline-grid place-items-center " + (className ?? "h-9 w-9")}>
       <svg
-        viewBox="0 0 512 512"
+        viewBox="0 0 1024 1024"
         fill="none"
         className="h-full w-full"
         role="img"
         aria-label="TaroMesh"
       >
         <defs>
-          <linearGradient id="taromesh-logo-grad" x1="75" y1="70" x2="430" y2="440" gradientUnits="userSpaceOnUse">
-            <stop stopColor="#65E6C5" />
-            <stop offset="0.52" stopColor="#4DBED2" />
-            <stop offset="1" stopColor="#639BFF" />
+          <linearGradient id="taromesh-logo-ring" x1="16%" y1="10%" x2="86%" y2="90%">
+            <stop offset="0%" stopColor="#16D6C2" />
+            <stop offset="52%" stopColor="#20B8F2" />
+            <stop offset="100%" stopColor="#426FF7" />
           </linearGradient>
-          <linearGradient id="taromesh-logo-core" x1="200" y1="190" x2="320" y2="330" gradientUnits="userSpaceOnUse">
-            <stop stopColor="#173B55" />
-            <stop offset="1" stopColor="#142943" />
+          <linearGradient id="taromesh-logo-navy" x1="30%" y1="0%" x2="70%" y2="100%">
+            <stop offset="0%" stopColor="#123254" />
+            <stop offset="100%" stopColor="#081B2E" />
+          </linearGradient>
+          <linearGradient id="taromesh-logo-mint" x1="20%" y1="10%" x2="80%" y2="90%">
+            <stop offset="0%" stopColor="#7FFCE6" />
+            <stop offset="100%" stopColor="#45E9CE" />
+          </linearGradient>
+          <linearGradient id="taromesh-logo-blue" x1="20%" y1="10%" x2="80%" y2="90%">
+            <stop offset="0%" stopColor="#7DB6FF" />
+            <stop offset="100%" stopColor="#4F8BFF" />
           </linearGradient>
         </defs>
         <path
-          d="M255 66 C302 91 344 119 365 160 C385 199 369 229 333 250 C371 264 407 294 413 335 C420 382 379 419 331 416 C297 414 275 389 256 357 C237 389 215 414 181 416 C133 419 92 382 99 335 C105 294 141 264 179 250 C143 229 127 199 147 160 C168 119 210 91 255 66Z"
-          stroke="url(#taromesh-logo-grad)"
-          strokeWidth="27"
+          d="M 512 167 C 620 167, 700 250, 733 385 C 755 475, 835 560, 811 685 C 790 795, 675 840, 512 762 C 349 840, 234 795, 213 685 C 189 560, 269 475, 291 385 C 324 250, 404 167, 512 167 Z"
+          stroke="url(#taromesh-logo-ring)"
+          strokeWidth="120"
           strokeLinecap="round"
           strokeLinejoin="round"
         />
-        <path
-          d="M255 91 C255 145 255 184 255 220 M190 253 C214 238 234 229 255 220 C277 229 298 238 322 253 M255 292 C255 319 255 340 255 361"
-          stroke="url(#taromesh-logo-grad)"
-          strokeWidth="22"
-          strokeLinecap="round"
-        />
-        <path
-          d="M255 176 C282 176 305 198 305 225 C305 252 282 274 255 274 C228 274 207 252 207 225 C207 198 228 176 255 176Z"
-          fill="url(#taromesh-logo-core)"
-          stroke="#d7fff5"
-          strokeWidth="9"
-        />
-        <circle cx="255" cy="225" r="13" fill="#a5ffe6" />
-        <circle cx="255" cy="76" r="17" fill="#65E6C5" stroke="#14283b" strokeWidth="8" />
-        <circle cx="405" cy="338" r="17" fill="#639BFF" stroke="#14283b" strokeWidth="8" />
-        <circle cx="105" cy="338" r="17" fill="#4DBED2" stroke="#14283b" strokeWidth="8" />
-        <path d="M255 357 L255 411" stroke="url(#taromesh-logo-grad)" strokeWidth="22" strokeLinecap="round" />
-        <circle cx="255" cy="422" r="17" fill="#639BFF" stroke="#14283b" strokeWidth="8" />
+        <circle cx="512" cy="167" r="54" fill="url(#taromesh-logo-navy)" />
+        <circle cx="512" cy="167" r="30" fill="url(#taromesh-logo-mint)" />
+        <circle cx="811" cy="685" r="54" fill="url(#taromesh-logo-navy)" />
+        <circle cx="811" cy="685" r="30" fill="url(#taromesh-logo-blue)" />
+        <circle cx="213" cy="685" r="54" fill="url(#taromesh-logo-navy)" />
+        <circle cx="213" cy="685" r="30" fill="url(#taromesh-logo-mint)" />
+        <circle cx="512" cy="512" r="112" fill="url(#taromesh-logo-navy)" />
+        <circle cx="512" cy="512" r="48" fill="url(#taromesh-logo-mint)" />
+        <g fill="none" stroke="#E6FFF8" strokeLinecap="round">
+          <circle cx="512" cy="167" r="60" strokeWidth="6" opacity="0.72" />
+          <circle cx="811" cy="685" r="60" strokeWidth="6" opacity="0.72" />
+          <circle cx="213" cy="685" r="60" strokeWidth="6" opacity="0.72" />
+          <circle cx="512" cy="512" r="119" strokeWidth="8" opacity="0.55" />
+        </g>
       </svg>
     </span>
   );
