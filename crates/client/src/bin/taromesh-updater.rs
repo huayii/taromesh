@@ -271,10 +271,14 @@ fn apply(opts: &Options) -> Result<(), String> {
             &[("path", &stage.display().to_string())],
         ));
     }
-    let config_path = opts.config.clone().or_else(|| {
-        let candidate = root.join(appconfig::CONFIG_FILE_NAME);
-        candidate.exists().then_some(candidate)
-    });
+    let config_path = opts
+        .config
+        .clone()
+        .or_else(|| {
+            let candidate = root.join(appconfig::CONFIG_FILE_NAME);
+            candidate.exists().then_some(candidate)
+        })
+        .or_else(|| appconfig::system_config_path().filter(|path| path.exists()));
     let keep = keep_update_files(config_path.as_deref());
     let spec = build_spec(root, config_path.as_deref());
     let state = service::state(&spec).unwrap_or(service::ServiceState::Unknown);
@@ -304,6 +308,7 @@ fn apply(opts: &Options) -> Result<(), String> {
         clean_stage(stage, root, keep);
         return Err(error);
     }
+    remove_shadowing_template_config(root, stage, config_path.as_deref());
 
     // 4. 原子交换（stage 必须是 root 的同卷兄弟目录）。
     let parent = root
@@ -461,6 +466,22 @@ fn build_spec(root: &Path, config_path: Option<&Path>) -> service::ServiceSpec {
         }
     }
     spec
+}
+
+/// 安装版（配置在 ProgramData / /etc）升级时，新包根目录的模板 `config.ini`
+/// 会被 GUI 的 `appconfig::discover` 优先发现，遮蔽用户的系统配置，看起来像配置丢失。
+/// 删除 stage 里的模板，让 GUI / 服务继续使用原来的系统配置。
+fn remove_shadowing_template_config(root: &Path, stage: &Path, config_path: Option<&Path>) {
+    let Some(config) = config_path else {
+        return;
+    };
+    if config.starts_with(root) {
+        return;
+    }
+    let staged = stage.join(appconfig::CONFIG_FILE_NAME);
+    if staged.is_file() {
+        let _ = std::fs::remove_file(&staged);
+    }
 }
 
 /// 把旧目录里的用户态文件并入 stage（覆盖模板），确保升级后配置/账号不丢。
@@ -711,4 +732,50 @@ fn unix_now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_base(name: &str) -> PathBuf {
+        let base =
+            std::env::temp_dir().join(format!("taromesh-updater-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        base
+    }
+
+    #[test]
+    fn install_layout_drops_stage_template_config() {
+        let base = temp_base("install");
+        let root = base.join("opt");
+        let stage = base.join("stage");
+        let system = base.join("etc").join("config.ini");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(&system, "user").unwrap();
+        std::fs::write(stage.join("config.ini"), "template").unwrap();
+        remove_shadowing_template_config(&root, &stage, Some(&system));
+        assert!(!stage.join("config.ini").exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn green_layout_keeps_stage_config() {
+        let base = temp_base("green");
+        let root = base.join("green");
+        let stage = base.join("stage");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&stage).unwrap();
+        std::fs::write(stage.join("config.ini"), "user").unwrap();
+        let user_cfg = root.join("config.ini");
+        remove_shadowing_template_config(&root, &stage, Some(&user_cfg));
+        assert_eq!(
+            std::fs::read_to_string(stage.join("config.ini")).unwrap(),
+            "user"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
 }
