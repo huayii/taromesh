@@ -355,6 +355,15 @@ async fn start_tcp_entry(
                     warn!(%error, service_id = %service_id, "发布到本机：目标侧桥接结束");
                     break;
                 }
+                // 本地服务可能以远高于客户端的速度写入：每帧后把暂存全部交到
+                // 有界的下游通道再读下一帧，形成端到端背压，避免 16MB 硬上限
+                // 触发 ProxyOverflow 截断大文件下载。
+                while target_for_loop.pending_overflow_bytes() > 0 {
+                    target_for_loop.drain_overflow().await;
+                    if target_for_loop.pending_overflow_bytes() > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                }
             }
         });
         let local_bridge = listener_bridge.clone();
@@ -363,6 +372,12 @@ async fn start_tcp_entry(
                 if let Err(error) = local_bridge.handle_frame(routed.frame).await {
                     warn!(%error, "发布到本机：本地侧桥接结束");
                     break;
+                }
+                while local_bridge.overflow_bytes() > 0 {
+                    local_bridge.drain_overflow().await;
+                    if local_bridge.overflow_bytes() > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
                 }
             }
         });

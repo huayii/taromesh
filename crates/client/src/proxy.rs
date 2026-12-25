@@ -1120,6 +1120,16 @@ impl TcpProxyListener {
         Arc::clone(&self.shutdown)
     }
 
+    /// 暂存区尚未交给下游的字节数：桥接循环据此向本地服务施加背压。
+    pub fn pending_overflow_bytes(&self) -> usize {
+        self.bridge.overflow_bytes()
+    }
+
+    /// 把暂存数据非阻塞推进下游。
+    pub async fn drain_overflow(&self) {
+        self.bridge.drain_overflow().await;
+    }
+
     /// 动态入口：绑定（可能为随机端口）后回填会话声明的目标端口。
     pub fn set_target_port(&mut self, port: u16) {
         self.target_port = port;
@@ -1555,6 +1565,16 @@ impl TcpProxyTarget {
     /// 节点流量规则管理器；供动态发布入口把转发流量纳入同一套规则。
     pub fn traffic_manager(&self) -> Option<Arc<TrafficManager>> {
         self.traffic.clone()
+    }
+
+    /// 暂存区尚未交给下游的字节数：桥接循环据此向本地服务施加背压。
+    pub fn pending_overflow_bytes(&self) -> usize {
+        self.bridge.overflow_bytes()
+    }
+
+    /// 把暂存数据非阻塞推进下游。
+    pub async fn drain_overflow(&self) {
+        self.bridge.drain_overflow().await;
     }
 
     /// 在已验证来源的会话建立前记下来源。规则要匹配实际目标地址，
