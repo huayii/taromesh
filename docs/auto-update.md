@@ -156,7 +156,10 @@ OpenWrt）由 `scripts/sync-version.mjs` 同步，CI 用 `--check` 拦截漂移�
 - **OpenWrt**：使用 `opkg install` 替换文件，不存在目录交换/绿色 zip 更新器，
   卸载由 opkg 管理；不受此问题影响。
 - **macOS**：DMG 安装的 `/Applications/TaroMesh.app` 不在目录交换目标内，
-  没有随包卸载器被删除；运行目录仍由 updater 的临时布局处理。
+  没有随包卸载器被删除；但 0.1.5 及更早版本的自动更新把完整 `TaroMesh.app`
+  交换进了运行目录，导致 `/Applications/TaroMesh.app` 仍是旧版本。修复版
+  updater 会用 `--app` 目标（GUI 当前所在 .app）安装新应用包并保留旧包回滚点，
+  同时刷新运行目录中的更新器/服务资源，再用 `open -na` 重启新 App。
 
 Windows 安装布局下，自动更新由**管理员权限的常驻托盘** `taromesh-tray.exe`
 执行：GUI 经本地 IPC 发送 `apply_update`，托盘以管理员身份依次调用
@@ -178,6 +181,13 @@ GUI 进程，避免 Windows 回退流程因 `client-gui.exe` 锁住安装目录�
 更新器在 20 秒等待结束后完成目录交换）。升级到修复版后，后续自动更新不再需要
 手动关闭窗口。Linux 0.1.4 的更新由旧更新器完成目录交换并启动新版 GUI，新版
 GUI 会自动关闭旧窗口。
+
+macOS 0.1.4 自带的旧 updater 同样不认识 `.app` 安装：为完成首次升级，bjserver
+ 的 macOS x86_64 0.1.6 更新 zip 是带根目录 `client-gui` 过渡启动器的版本。旧
+ updater 交换运行目录后会执行该启动器，把同步落地的 `TaroMesh.app` 安装回原
+ App 位置并 `open -na` 启动；新版 App 首次运行会从自身包内补齐新的运行资源。
+已在 Mac 测试机实测旧 0.1.4 更新器下载并应用到 0.1.6，`/Applications/TaroMesh.app`
+版本变为 0.1.6 并启动新进程；新版 updater 的 App 包安装/回滚/资源刷新有单元测试。
 
 注意：stage 必须与 root **同卷**，否则 rename 跨卷会失败。GUI 优先使用
 `<root>.update`（绿色目录同级）；安装到 `Program Files` / `/opt` 时普通用户

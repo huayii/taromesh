@@ -788,6 +788,24 @@ async fn update_apply() -> Result<String, String> {
 }
 
 /// 提权运行 `taromesh-updater apply`（Windows UAC / Linux pkexec / macOS osascript）。
+#[cfg(target_os = "macos")]
+fn current_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let macos = exe.parent()?;
+    if macos.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents = macos.parent()?;
+    if contents.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app = contents.parent()?;
+    if app.extension()?.to_str()? != "app" {
+        return None;
+    }
+    Some(app.to_path_buf())
+}
+
 fn run_updater_elevated(
     updater: &Path,
     root: &Path,
@@ -806,6 +824,11 @@ fn run_updater_elevated(
         if let Some(config) = config {
             args.push("--config".to_owned());
             args.push(config.to_string_lossy().into_owned());
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(app) = current_app_bundle() {
+            args.push("--app".to_owned());
+            args.push(app.to_string_lossy().into_owned());
         }
         args
     };

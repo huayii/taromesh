@@ -56,13 +56,14 @@ fn main() -> ExitCode {
     }
 }
 
-const USAGE: &str = "Usage:\n  taromesh-updater check    [--config <path>] [--channel <c>] [--output json]\n  taromesh-updater download  --config <path> --stage <dir> [--channel <c>]\n  taromesh-updater apply     --root <dir> --stage <dir> [--config <path>] [--relaunch-gui]\n  taromesh-updater rollback  --root <dir>\n  taromesh-updater version";
+const USAGE: &str = "Usage:\n  taromesh-updater check    [--config <path>] [--channel <c>] [--output json]\n  taromesh-updater download  --config <path> --stage <dir> [--channel <c>]\n  taromesh-updater apply     --root <dir> --stage <dir> [--config <path>] [--app <bundle>] [--relaunch-gui]\n  taromesh-updater rollback  --root <dir>\n  taromesh-updater version";
 
 #[derive(Debug, Default)]
 struct Options {
     config: Option<PathBuf>,
     stage: Option<PathBuf>,
     root: Option<PathBuf>,
+    app: Option<PathBuf>,
     channel: Option<String>,
     output_json: bool,
     relaunch_gui: bool,
@@ -77,6 +78,7 @@ impl Options {
                 "--config" => opts.config = Some(PathBuf::from(next(&mut iter, arg)?)),
                 "--stage" => opts.stage = Some(PathBuf::from(next(&mut iter, arg)?)),
                 "--root" => opts.root = Some(PathBuf::from(next(&mut iter, arg)?)),
+                "--app" => opts.app = Some(PathBuf::from(next(&mut iter, arg)?)),
                 "--channel" => opts.channel = Some(next(&mut iter, arg)?),
                 "--output" => {
                     let value = next(&mut iter, arg)?;
@@ -307,13 +309,40 @@ fn apply(opts: &Options) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(800));
     }
 
+    #[cfg(target_os = "macos")]
+    let mac_app = if stage.join("TaroMesh.app").is_dir() {
+        let install = install_macos_app_bundle(stage, opts.app.as_deref())?;
+        if let Err(error) = extract_macos_runtime_resources(&install.target, stage) {
+            rollback_macos_app(&install);
+            clean_stage(stage, root, keep);
+            return Err(error);
+        }
+        Some(install)
+    } else {
+        None
+    };
+
     // 3. 把旧目录里的用户态（配置/库/证书）并入 stage。
     if let Err(error) = preserve_user_state(root, stage) {
+        #[cfg(target_os = "macos")]
+        if let Some(install) = &mac_app {
+            rollback_macos_app(install);
+        }
         clean_stage(stage, root, keep);
         return Err(error);
     }
-    remove_shadowing_template_config(root, stage, config_path.as_deref());
+    #[cfg(target_os = "macos")]
+    let mac_app_update = mac_app.is_some();
+    #[cfg(not(target_os = "macos"))]
+    let mac_app_update = false;
+    if !mac_app_update {
+        remove_shadowing_template_config(root, stage, config_path.as_deref());
+    }
     if let Err(error) = prepare_installed_update(root, stage, config_path.as_deref()) {
+        #[cfg(target_os = "macos")]
+        if let Some(install) = &mac_app {
+            rollback_macos_app(install);
+        }
         clean_stage(stage, root, keep);
         return Err(error);
     }
@@ -329,6 +358,10 @@ fn apply(opts: &Options) -> Result<(), String> {
     let ts = unix_now();
     let backup = parent.join(format!("{name}.update-backup-{ts}"));
     if let Err(error) = std::fs::rename(root, &backup) {
+        #[cfg(target_os = "macos")]
+        if let Some(install) = &mac_app {
+            rollback_macos_app(install);
+        }
         clean_stage(stage, root, keep);
         return Err(tf(
             "Failed to back up the old directory (is a program still using it?): {error}",
@@ -338,6 +371,10 @@ fn apply(opts: &Options) -> Result<(), String> {
     if let Err(error) = std::fs::rename(stage, root) {
         // 换回旧目录，保持可用；stage 原样保留由调用方（或此处的默认清理）处理。
         let _ = std::fs::rename(&backup, root);
+        #[cfg(target_os = "macos")]
+        if let Some(install) = &mac_app {
+            rollback_macos_app(install);
+        }
         clean_stage(stage, root, keep);
         return Err(tf(
             "Failed to switch to the new version: {error}",
@@ -365,6 +402,10 @@ fn apply(opts: &Options) -> Result<(), String> {
             if !keep {
                 let _ = std::fs::remove_dir_all(&failed);
             }
+            #[cfg(target_os = "macos")]
+            if let Some(install) = &mac_app {
+                rollback_macos_app(install);
+            }
             let _ = service::restart(&spec);
             return Err(tf(
                 "The new version failed to start; rolled back to the old version: {error}",
@@ -380,9 +421,20 @@ fn apply(opts: &Options) -> Result<(), String> {
     if !keep {
         let _ = std::fs::remove_dir_all(&backup);
         let _ = std::fs::remove_file(root.join(".taromesh-update-backup"));
+        #[cfg(target_os = "macos")]
+        if let Some(install) = &mac_app {
+            let _ = std::fs::remove_dir_all(&install.backup);
+        }
     }
 
     if opts.relaunch_gui {
+        #[cfg(target_os = "macos")]
+        if let Some(install) = &mac_app {
+            relaunch_macos_app(&install.target);
+        } else {
+            relaunch_gui(root, config_path.as_deref());
+        }
+        #[cfg(not(target_os = "macos"))]
         relaunch_gui(root, config_path.as_deref());
     }
     println!(
@@ -824,6 +876,127 @@ fn relaunch_gui(root: &Path, config: Option<&Path>) {
     }
 }
 
+/// macOS 更新包是完整 `.app` 时安装的记录：目标 /Applications/TaroMesh.app 与旧包备份。
+#[cfg(target_os = "macos")]
+struct MacAppInstall {
+    target: PathBuf,
+    backup: PathBuf,
+    had_old: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_app_bundle(
+    stage: &Path,
+    requested: Option<&Path>,
+) -> Result<MacAppInstall, String> {
+    let staged = stage.join("TaroMesh.app");
+    let target = requested
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            let system = PathBuf::from("/Applications/TaroMesh.app");
+            if system.is_dir() {
+                return Some(system);
+            }
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home)
+                    .join("Applications")
+                    .join("TaroMesh.app")
+            })
+        })
+        .unwrap_or_else(|| PathBuf::from("/Applications/TaroMesh.app"));
+    let parent = target
+        .parent()
+        .ok_or_else(|| tr("App bundle has no parent directory").to_owned())?;
+    std::fs::create_dir_all(parent).map_err(|error| {
+        tf(
+            "Failed to create Applications directory: {error}",
+            &[("error", &error.to_string())],
+        )
+    })?;
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "TaroMesh.app".to_owned());
+    let backup = parent.join(format!("{file_name}.update-backup-{}", unix_now()));
+    let had_old = target.exists();
+    if had_old {
+        std::fs::rename(&target, &backup).map_err(|error| {
+            tf(
+                "Failed to back up the installed app bundle (is it running?): {error}",
+                &[("error", &error.to_string())],
+            )
+        })?;
+    }
+    if let Err(error) = std::fs::rename(&staged, &target) {
+        if had_old {
+            let _ = std::fs::rename(&backup, &target);
+        }
+        return Err(tf(
+            "Failed to install the new app bundle: {error}",
+            &[("error", &error.to_string())],
+        ));
+    }
+    Ok(MacAppInstall {
+        target,
+        backup,
+        had_old,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn rollback_macos_app(install: &MacAppInstall) {
+    let _ = std::fs::remove_dir_all(&install.target);
+    if install.had_old {
+        let _ = std::fs::rename(&install.backup, &install.target);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_runtime_resources(target: &Path, stage: &Path) -> Result<(), String> {
+    let resources = target.join("Contents/Resources/taromesh");
+    if !resources.is_dir() {
+        return Err(tf(
+            "New app bundle is missing runtime resources: {path}",
+            &[("path", &resources.display().to_string())],
+        ));
+    }
+    let launcher = stage.join("client-gui");
+    if launcher.is_file() {
+        let _ = std::fs::remove_file(&launcher);
+    }
+    copy_dir_overwrite(&resources, stage).map_err(|error| {
+        tf(
+            "Failed to refresh macOS runtime resources: {error}",
+            &[("error", &error.to_string())],
+        )
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn copy_dir_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let path = entry.path();
+        let dest = to.join(entry.file_name());
+        if path.is_dir() {
+            copy_dir_overwrite(&path, &dest)?;
+        } else {
+            let _ = std::fs::remove_file(&dest);
+            std::fs::copy(&path, &dest)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn relaunch_macos_app(app: &Path) {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .args(["-na"])
+        .arg(app)
+        .status();
+}
+
 /// 删除更早的回滚/失败目录，保留当前备份。
 fn cleanup_old_backups(parent: &Path, name: &str, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(parent) else {
@@ -948,6 +1121,54 @@ mod tests {
             "#!/bin/sh\n"
         );
         assert!(stage.join("install.ini").is_file());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_app_bundle_is_replaced_rolled_back_and_resources_extracted() {
+        let base = temp_base("macos-app");
+        let root = base.join("runtime");
+        let stage = base.join("stage");
+        let target = base.join("Applications/TaroMesh.app");
+        std::fs::create_dir_all(stage.join("TaroMesh.app/Contents/Resources/taromesh/service"))
+            .unwrap();
+        std::fs::create_dir_all(target.join("Contents")).unwrap();
+        std::fs::write(target.join("Contents/version"), "old").unwrap();
+        std::fs::write(stage.join("TaroMesh.app/Contents/version"), "new").unwrap();
+        std::fs::write(
+            stage.join("TaroMesh.app/Contents/Resources/taromesh/taromesh-updater"),
+            "new-updater",
+        )
+        .unwrap();
+        let install = install_macos_app_bundle(&stage, Some(&target)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(target.join("Contents/version")).unwrap(),
+            "new"
+        );
+        assert!(install.backup.is_dir());
+        rollback_macos_app(&install);
+        assert_eq!(
+            std::fs::read_to_string(target.join("Contents/version")).unwrap(),
+            "old"
+        );
+        // 第二次安装并提取运行资源（同时清掉旧过渡启动器）。
+        std::fs::create_dir_all(stage.join("TaroMesh.app/Contents/Resources/taromesh/service"))
+            .unwrap();
+        std::fs::write(
+            stage.join("TaroMesh.app/Contents/Resources/taromesh/taromesh-updater"),
+            "new-updater",
+        )
+        .unwrap();
+        std::fs::write(stage.join("client-gui"), "#!/bin/sh").unwrap();
+        let install = install_macos_app_bundle(&stage, Some(&target)).unwrap();
+        extract_macos_runtime_resources(&install.target, &stage).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(stage.join("taromesh-updater")).unwrap(),
+            "new-updater"
+        );
+        assert!(!stage.join("client-gui").exists());
+        let _ = root;
         let _ = std::fs::remove_dir_all(base);
     }
 }
