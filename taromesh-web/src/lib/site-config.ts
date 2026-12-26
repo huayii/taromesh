@@ -99,7 +99,7 @@ export const STEPS = [
 ];
 
 /** 当前官网展示的发布版本（与 GitHub Release 的制品文件名保持一致）。 */
-export const RELEASE_VERSION = "0.1.5";
+export const RELEASE_VERSION = "0.1.6";
 
 /** 某个 Release 制品的直链（跟随 latest release）。 */
 export function githubDownloadUrl(repo: string, asset: string): string {

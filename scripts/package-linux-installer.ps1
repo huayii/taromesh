@@ -265,6 +265,9 @@ TaroMesh Linux 服务器节点绿色包（$Version / $Arch，musl 静态，无 R
             $source = Join-Path $stage "bin\$name"
             if (Test-Path $source) { Copy-Item $source (Join-Path $zipSource $name) -Force }
         }
+        # 安装版更新后补回 /opt/taromesh/uninstall.sh 的模板（旧更新器替换
+        # 目录时只保留 zip 里的文件，不会保留安装脚本）。
+        Copy-LfScript (Join-Path $stage "uninstall.sh") (Join-Path $zipSource "service\TaroMeshUninstall.sh.template")
         Copy-Item (Join-Path $stage "share\config.ini.example") (Join-Path $zipSource "config.ini") -Force
         Copy-Item (Join-Path $stage "README.txt") (Join-Path $zipSource "README.txt") -Force
         if (Test-Path (Join-Path $stage "certs")) {

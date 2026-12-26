@@ -230,14 +230,7 @@ fn main() -> ExitCode {
             spec.args.push(path.to_string_lossy().into_owned());
         }
     }
-    if !instance.is_empty() {
-        spec.name = format!("{}-{}", service::SERVICE_NAME, instance);
-        if let Some(config) = config.as_ref() {
-            if !config.service.service_name.trim().is_empty() {
-                spec.name = config.service.service_name.trim().to_owned();
-            }
-        }
-    }
+    spec.name = client::service_name::for_config(config_path.as_deref());
     let result = match action {
         "install" | "restart" => {
             if force && action == "install" {

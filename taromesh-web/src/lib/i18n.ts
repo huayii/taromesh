@@ -183,7 +183,7 @@ const zh = {
       "下载 TaroMesh 客户端与服务端：Windows / Linux / OpenWrt / Android / iOS 客户端，以及 Linux amd64 / arm64 的 Web Server 与服务端节点。",
     eyebrow: "下载",
     heading: "选择你的平台",
-    desc: "客户端覆盖 Windows、Linux、OpenWrt、Android 与 iOS，共享同一个账号与设备互联体系；服务端仅提供 Linux（amd64 / arm64）静态版本。当前版本 0.1.5。",
+    desc: "客户端覆盖 Windows、Linux、OpenWrt、Android 与 iOS，共享同一个账号与设备互联体系；服务端仅提供 Linux（amd64 / arm64）静态版本。当前版本 0.1.6。",
     versionLabel: "版本",
     downloadsLabel: "下载",
     notes: [
@@ -212,7 +212,7 @@ const zh = {
       macos: "macOS 13+ 客户端同样在 GitHub Releases 发布，请到发布页选择对应架构的 .dmg / .zip。",
     },
     platformNote: {
-      android: "优先下载 release 包；如果某个版本只发布了 debug 构建，请在同一发布页选择 taromesh-android-debug-universal-0.1.5.apk。",
+      android: "优先下载 release 包；如果某个版本只发布了 debug 构建，请在同一发布页选择 taromesh-android-debug-universal-0.1.6.apk。",
       ios: "iPhone / iPad 目前只能作为控制端，不支持被控。",
     },
     installDocs: "安装说明",
@@ -526,7 +526,7 @@ const zh = {
     next: "下一篇",
     home: "首页",
     docs: "文档",
-    updated: "适用版本 0.1.5",
+    updated: "适用版本 0.1.6",
     quickTitle: "快速开始",
     quickDesc: "第一次使用 TaroMesh？按下面的顺序，几分钟即可完成第一次安全连接。",
     quickSteps: [
@@ -690,7 +690,7 @@ const en: typeof zh = {
       "Download TaroMesh clients and server builds: Windows / Linux / OpenWrt / Android / iOS clients, plus Linux amd64 / arm64 Web Server and server node packages.",
     eyebrow: "Download",
     heading: "Choose your platform",
-    desc: "Clients cover Windows, Linux, OpenWrt, Android and iOS and share one account and device interconnection. Servers are Linux-only (amd64 / arm64) static builds. Current version 0.1.5.",
+    desc: "Clients cover Windows, Linux, OpenWrt, Android and iOS and share one account and device interconnection. Servers are Linux-only (amd64 / arm64) static builds. Current version 0.1.6.",
     versionLabel: "Version",
     downloadsLabel: "Downloads",
     notes: [
@@ -719,7 +719,7 @@ const en: typeof zh = {
       macos: "The macOS 13+ client is also published on GitHub Releases — pick the matching .dmg / .zip there.",
     },
     platformNote: {
-      android: "Prefer the release APK; if a version only publishes a debug build, choose taromesh-android-debug-universal-0.1.5.apk on the same release page.",
+      android: "Prefer the release APK; if a version only publishes a debug build, choose taromesh-android-debug-universal-0.1.6.apk on the same release page.",
       ios: "iPhone / iPad currently act as controllers only; host mode is not supported.",
     },
     installDocs: "Install guide",
@@ -1033,7 +1033,7 @@ const en: typeof zh = {
     next: "Next",
     home: "Home",
     docs: "Docs",
-    updated: "For version 0.1.5",
+    updated: "For version 0.1.6",
     quickTitle: "Quick start",
     quickDesc: "New to TaroMesh? Follow these steps to make your first secure connection in minutes.",
     quickSteps: [

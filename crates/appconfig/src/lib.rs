@@ -896,8 +896,27 @@ pub fn instance_id(config_path: &Path) -> String {
 /// 系统安装目录只在**程序目录及其上一级都没有配置**时兜底，因此绿色包
 /// （配置跟程序放一起）永远优先，不会被机器上另一份安装“抢走”配置。
 pub fn discover(explicit: Option<&str>, dir: &Path) -> Option<PathBuf> {
+    let system = system_config_path();
+    let installed = installed_program_dir();
+    discover_with(explicit, dir, system.as_deref(), installed.as_deref())
+}
+
+fn discover_with(
+    explicit: Option<&str>,
+    dir: &Path,
+    system_config: Option<&Path>,
+    installed_dir: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(path) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
         return Some(PathBuf::from(path));
+    }
+    let system = system_config.filter(|path| path.exists());
+    // 安装版根目录里若被旧更新器留下模板 config.ini，绝不能让它遮蔽
+    // ProgramData / /etc 下的真实配置（否则服务实例名也会随之改变）。
+    if installed_dir.is_some_and(|installed| same_path(installed, dir)) {
+        if let Some(system) = system {
+            return Some(system.to_path_buf());
+        }
     }
     let direct = dir.join(CONFIG_FILE_NAME);
     if direct.exists() {
@@ -909,7 +928,19 @@ pub fn discover(explicit: Option<&str>, dir: &Path) -> Option<PathBuf> {
             return Some(up);
         }
     }
-    system_config_path().filter(|path| path.exists())
+    system.map(Path::to_path_buf)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |path: &Path| {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 /// 安装程序布局下配置文件的固定位置（不是安装目录里的可写副本）：
@@ -949,7 +980,7 @@ pub fn system_data_dir() -> Option<PathBuf> {
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
         let root = program_data.join("TaroMesh");
-        return manifest_data_dir(&root.join("install.ini")).or_else(|| {
+        return manifest_value(&root.join("install.ini"), "data_dir").or_else(|| {
             if root.is_dir() {
                 Some(root)
             } else {
@@ -960,7 +991,7 @@ pub fn system_data_dir() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
         let root = PathBuf::from("/var/lib/taromesh");
-        return manifest_data_dir(&root.join("install.ini")).or_else(|| {
+        return manifest_value(&root.join("install.ini"), "data_dir").or_else(|| {
             if root.is_dir() {
                 Some(root)
             } else {
@@ -972,16 +1003,43 @@ pub fn system_data_dir() -> Option<PathBuf> {
     None
 }
 
-/// 从安装清单文件里取 `[Install] data_dir`。
-fn manifest_data_dir(path: &Path) -> Option<PathBuf> {
+fn system_manifest_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let program_data = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        return Some(program_data.join("TaroMesh").join("install.ini"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return Some(PathBuf::from("/var/lib/taromesh/install.ini"));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// 安装清单里记录的安装目录（只有安装程序布局才有）。
+pub fn installed_program_dir() -> Option<PathBuf> {
+    manifest_value(&system_manifest_path()?, "install_dir")
+}
+
+fn manifest_value(path: &Path, key: &str) -> Option<PathBuf> {
     let text = std::fs::read_to_string(path).ok()?;
     let sections = ini::parse(&text).ok()?;
     sections
         .get("Install")
-        .and_then(|section| section.get("data_dir"))
+        .and_then(|section| section.get(key))
         .map(|value| value.trim())
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+/// 从安装清单文件里取 `[Install] data_dir`（保留给既有测试/调用）。
+#[cfg(test)]
+fn manifest_data_dir(path: &Path) -> Option<PathBuf> {
+    manifest_value(path, "data_dir")
 }
 
 /// 读一个字符串项（空值视为未设置 → 用缺省）。
@@ -1859,6 +1917,37 @@ batch_size=50
 
     /// 安装程序把配置放在系统目录；`discover` 必须优先显式路径/绿色包本地
     /// 配置，只有两者都不存在时才回退到系统安装目录。
+    #[test]
+    fn installed_dir_prefers_system_config_over_template_shadow() {
+        let base = std::env::temp_dir().join(format!(
+            "taromesh-discover-installed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = base.join("ProgramFiles").join("TaroMesh");
+        let system = base.join("ProgramData").join("config.ini");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(root.join(CONFIG_FILE_NAME), "template").unwrap();
+        std::fs::write(&system, "user").unwrap();
+        assert_eq!(
+            discover_with(None, &root, Some(&system), Some(&root)),
+            Some(system.clone())
+        );
+        // 绿色包即便本机另有安装，也继续使用自己目录里的配置。
+        let green = base.join("green");
+        std::fs::create_dir_all(&green).unwrap();
+        std::fs::write(green.join(CONFIG_FILE_NAME), "green").unwrap();
+        assert_eq!(
+            discover_with(None, &green, Some(&system), Some(&root)),
+            Some(green.join(CONFIG_FILE_NAME))
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn discover_prefers_explicit_and_local_config_over_system_path() {
         let dir = std::env::temp_dir().join(format!(

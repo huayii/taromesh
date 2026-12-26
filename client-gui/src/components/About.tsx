@@ -7,7 +7,7 @@ import { openExternalUrl } from "../platform.ts";
 import { downloadClientUrl, resolveWebsiteUrl } from "../update.ts";
 
 /** 与侧边栏/安装包保持一致的版本号。 */
-export const APP_VERSION = "0.1.5";
+export const APP_VERSION = "0.1.6";
 
 /**
  * 关于页：软件名称、logo、邮箱、电话与一段自定义文案。

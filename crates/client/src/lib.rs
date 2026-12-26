@@ -15,6 +15,7 @@ pub mod device_info;
 pub mod engine;
 pub mod frames;
 pub mod friendly_error;
+pub mod install_layout;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub mod ios_ffi;
 pub mod ipc_service;
@@ -39,6 +40,7 @@ pub mod server;
 pub mod service_manager;
 #[cfg(windows)]
 pub mod service_mode;
+pub mod service_name;
 pub mod session;
 pub mod signal;
 pub mod startup_error;

@@ -349,6 +349,10 @@ Section "TaroMesh" SecMain
 
   ; ---- 卸载器与快捷方式 ----
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ; 留一份安装期生成的卸载器原件：更新器替换程序目录后可据此恢复，
+  ; 且它带的是本次实际 $INSTDIR（不是编译默认值）。
+  CopyFiles /SILENT "$INSTDIR\uninstall.exe" "$INSTDIR\service"
+  Rename "$INSTDIR\service\uninstall.exe" "$INSTDIR\service\TaroMeshUninstall.exe.template"
   CreateDirectory "$SMPROGRAMS\TaroMesh"
   CreateShortcut "$SMPROGRAMS\TaroMesh\TaroMesh.lnk" "$INSTDIR\client-gui.exe" "" "$INSTDIR\client-gui.exe" 0
   CreateShortcut "$SMPROGRAMS\TaroMesh\$(TAROMESH_UNINSTALL_SHORTCUT).lnk" "$INSTDIR\uninstall.exe"
@@ -390,6 +394,13 @@ SectionEnd
 ; ---------------------------------------------------------------- 卸载
 
 Function un.onInit
+  ; 卸载器模板以安装器默认目录编译；安装到自定义目录时由安装器在运行期
+  ; 写入实际 $INSTDIR。更新后从 service 模板补回的卸载器也靠这里读取真实
+  ; 安装目录，避免把 Program Files 默认值当成用户选择的路径。
+  ReadRegStr $0 HKLM "${APP_KEY}" "InstallDir"
+  ${If} $0 != ""
+    StrCpy $INSTDIR $0
+  ${EndIf}
   ${GetParameters} $R0
   ${GetOptions} $R0 "/LANG=" $R1
   ${IfNot} ${Errors}
@@ -411,7 +422,25 @@ Section "Uninstall"
   ; 先停服务、删服务注册与防火墙规则；配置路径必须和安装时一致（服务名
   ; 由配置路径派生）。service-installer 不在时仍继续删程序文件。
   ${If} ${FileExists} "$INSTDIR\service\service-installer.exe"
-    nsExec::ExecToLog '"$INSTDIR\service\service-installer.exe" uninstall "$INSTDIR\service" --config "${CONFIG_FILE}"'
+    ; 更新器或系统繁忙时卸载可能瞬时失败：重试几次，别继续删程序目录
+    ; 留下一个没人能再用卸载器清掉的服务注册。
+    StrCpy $3 0
+    ${Do}
+      nsExec::ExecToStack '"$INSTDIR\service\service-installer.exe" uninstall "$INSTDIR\service" --config "${CONFIG_FILE}"'
+      Pop $0
+      Pop $1
+      ${If} $0 == "0"
+        ${ExitDo}
+      ${EndIf}
+      Sleep 1000
+      IntOp $3 $3 + 1
+      ${If} $3 >= 3
+        ${ExitDo}
+      ${EndIf}
+    ${Loop}
+    ${If} $0 != "0"
+      DetailPrint "卸载后台服务失败（退出码 $0）：$1"
+    ${EndIf}
   ${EndIf}
 
   ; client.exe 名称太通用，不能按映像名全局结束（可能误杀别的软件）；

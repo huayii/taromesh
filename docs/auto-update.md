@@ -126,6 +126,11 @@ OpenWrt）由 `scripts/sync-version.mjs` 同步，CI 用 `--check` 拦截漂移�
 
 1. 停服务（仅当确实在跑）→ 等待 GUI 退出 → 结束托盘；
 2. 把旧目录的用户态（`config.ini`、`*.db*`、`certs/`、`rdp-shared/`）并入 stage；
+   安装程序布局（Windows `Program Files` / Linux `/opt/taromesh`）还会保留
+   安装器拥有的卸载器与安装布局（Linux 的 `bin/`、`service/` 符号链接、
+   `uninstall.sh`、`install.ini`），不会用绿色 zip 的扁平布局覆盖安装版；
+   安装版目录里残留的模板 `config.ini` 会被移走/忽略，GUI 始终优先使用
+   `ProgramData\TaroMesh\config.ini` 或 `/etc/taromesh/config.ini`；
 3. 原子交换：`root → root.update-backup-<ts>`，`stage → root`；
 4. 重启服务；失败则自动换回旧版本并写 `service-update-failed.json`；
 5. 成功后默认**删除**回滚备份与 `root/.taromesh-update-backup`（下载暂存目录
@@ -134,6 +139,24 @@ OpenWrt）由 `scripts/sync-version.mjs` 同步，CI 用 `--check` 拦截漂移�
    的失败目录同样默认删除。
 6. 下载或提权失败时，GUI/更新器会清掉未完成的暂存目录（`keep_update_files=1`
    除外）。
+
+服务名在 `service-installer` / 托盘 / 更新器 / 守护进程之间共用同一套规则
+（配置路径派生实例哈希，`[Service] name` 可覆盖）。自动更新不会改配置路径，
+因此服务名保持不变；卸载时还会按同一 service 目录清理历史重复注册，并强制
+结束卡住的守护进程后再删除服务。旧版更新器首次升级到修复版时会丢失 Windows
+`uninstall.exe` 或 Linux `uninstall.sh`，修复版 zip 内带 `service/TaroMeshUninstall.*.template`，
+由新托盘/更新器在启动后自动补回（Windows 同时移走遮挡系统配置的模板文件）。
+
+平台检查：
+
+- **Windows**：安装版 zip 更新曾删除 `uninstall.exe`，且模板 `config.ini` 会让
+  GUI 误用安装目录实例名；已修复并保留卸载器。
+- **Linux 桌面版**：同一目录交换逻辑曾删除 `/opt/taromesh/uninstall.sh` 并破坏
+  `bin/` + 符号链接的安装布局；已修复并保留布局与卸载器。
+- **OpenWrt**：使用 `opkg install` 替换文件，不存在目录交换/绿色 zip 更新器，
+  卸载由 opkg 管理；不受此问题影响。
+- **macOS**：DMG 安装的 `/Applications/TaroMesh.app` 不在目录交换目标内，
+  没有随包卸载器被删除；运行目录仍由 updater 的临时布局处理。
 
 Windows 安装布局下，自动更新由**管理员权限的常驻托盘** `taromesh-tray.exe`
 执行：GUI 经本地 IPC 发送 `apply_update`，托盘以管理员身份依次调用

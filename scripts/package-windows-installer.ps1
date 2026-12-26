@@ -273,6 +273,31 @@ try {
     if (-not (Test-Path $OutputFile)) {
         throw "makensis 完成但未生成 $OutputFile"
     }
+    # 从**未签名**安装器提取 NSIS 卸载器模板放进绿色 zip：安装版旧更新器在
+    # 目录交换时会丢掉旧的 uninstall.exe，新托盘/更新器可用该模板补回。
+    # 必须在 Authenticode 签名前提取：SignTool 写入证书表后 7-Zip 会把该条目
+    # 识别成原始 uninstall.exe.nsis，拿不到可执行卸载器。
+    $sevenZip = @(
+        (Get-Command "7z.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+        (Get-Command "7za.exe" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+        (Join-Path $env:ProgramFiles "7-Zip\7z.exe"),
+        (Join-Path ${env:ProgramFiles(x86)} "7-Zip\7z.exe"),
+        (Join-Path $env:LOCALAPPDATA "scoop\shims\7z.exe")
+    ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if (-not $sevenZip) {
+        throw "缺少 7z.exe：生成卸载器模板需要 7-Zip（GitHub Actions runner 默认自带）。"
+    }
+    $uninstTmp = Join-Path ([System.IO.Path]::GetTempPath()) ("taromesh-uninst-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $uninstTmp -Force | Out-Null
+    try {
+        & $sevenZip e $OutputFile "-o$uninstTmp" "uninstall.exe" -y | Out-Null
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $uninstTmp "uninstall.exe"))) {
+            throw "从安装器提取 uninstall.exe 模板失败（7z 退出码 $LASTEXITCODE）"
+        }
+        Copy-Item (Join-Path $uninstTmp "uninstall.exe") (Join-Path $stage "service\TaroMeshUninstall.exe.template") -Force
+    } finally {
+        Remove-Item $uninstTmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
     Invoke-AuthenticodeSign $OutputFile
     # 绿色包与安装器使用同一份 staged 布局（service/ 子目录、wintun.dll、
     # 配置模板与 CA），这样 updater apply 可直接对绿色目录原子替换，

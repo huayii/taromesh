@@ -229,7 +229,23 @@ fn same_binary(a: &Path, b: &Path) -> bool {
 /// 判定一个"别处注册的服务"是否是**同一份守护进程**的重复注册：
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn is_stale_duplicate(name: &str, binary: &Path, spec: &ServiceSpec) -> bool {
-    name != spec.name && is_family_name(name) && same_binary(binary, &spec.executable)
+    name != spec.name
+        && is_family_name(name)
+        && (same_binary(binary, &spec.executable) || same_parent_dir(binary, &spec.executable))
+}
+
+/// 同一服务目录下的同家族注册也视为历史重复项：安装/卸载目录被更新器
+/// 替换后，路径规范化偶尔可能失败，但可执行文件都来自同一 service 目录。
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn same_parent_dir(a: &Path, b: &Path) -> bool {
+    let norm = |path: &Path| -> String {
+        let parent = path.parent().unwrap_or(path);
+        std::fs::canonicalize(parent)
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    norm(a) == norm(b)
 }
 
 /// 从启动命令行里取出可执行文件路径（SCM 的 binaryPathName、systemd 的
@@ -692,6 +708,7 @@ mod imp {
     }
 
     pub(super) fn uninstall_impl(spec: &ServiceSpec) -> Result<()> {
+        use std::os::windows::process::CommandExt;
         // 先删防火墙规则：即使服务已经被手工删掉，规则也要清理干净。
         remove_firewall_rules(spec)?;
         let manager = manager_admin()?;
@@ -701,19 +718,68 @@ mod imp {
             return Ok(());
         };
         // 运行中的服务要先停：删除运行中的服务会失败。
+        let mut last_pid: Option<u32> = None;
+        let mut stopped = true;
         if let Ok(status) = service.query_status() {
+            last_pid = status.process_id.or(last_pid);
             if status.current_state != WinState::Stopped {
                 let _ = service.stop();
+                stopped = false;
                 // 等它真的停下来（最多 5 秒）。
                 for _ in 0..50 {
                     match service.query_status() {
+                        Ok(status) => {
+                            if let Some(pid) = status.process_id {
+                                last_pid = Some(pid);
+                            }
+                            if status.current_state == WinState::Stopped {
+                                stopped = true;
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        Err(_) => {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // 卸载时不能像普通 stop 那样 5 秒就放弃：强杀卡住的守护进程，
+        // 否则旧卸载器删掉程序目录后服务仍留在 SCM 里。
+        if !stopped {
+            if let Some(pid) = last_pid {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/PID", &pid.to_string()])
+                    .creation_flags(0x0800_0000)
+                    .output();
+                for _ in 0..50 {
+                    match service.query_status() {
                         Ok(status) if status.current_state == WinState::Stopped => break,
+                        Err(_) => break,
                         _ => std::thread::sleep(std::time::Duration::from_millis(100)),
                     }
                 }
             }
         }
-        service.delete()?;
+        // SCM 删除注册项可能瞬时返回 ERROR_SERVICE_MARKED_FOR_DELETE，重试。
+        let mut last_error = None;
+        for _ in 0..30 {
+            match service.delete() {
+                Ok(()) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            anyhow::bail!("删除 Windows 服务失败（{}）: {error}", spec.name);
+        }
         tracing::info!(name = %spec.name, "Windows 服务已卸载");
         Ok(())
     }

@@ -309,6 +309,10 @@ fn apply(opts: &Options) -> Result<(), String> {
         return Err(error);
     }
     remove_shadowing_template_config(root, stage, config_path.as_deref());
+    if let Err(error) = prepare_installed_update(root, stage, config_path.as_deref()) {
+        clean_stage(stage, root, keep);
+        return Err(error);
+    }
 
     // 4. 原子交换（stage 必须是 root 的同卷兄弟目录）。
     let parent = root
@@ -336,6 +340,8 @@ fn apply(opts: &Options) -> Result<(), String> {
             &[("error", &error.to_string())],
         ));
     }
+    // 安装版：把旧更新器可能删掉的卸载器从新版模板补回，并移走模板配置。
+    client::install_layout::repair_installed_layout(root, config_path.as_deref());
     // 记下回滚点，供 rollback 使用。
     let _ = std::fs::write(
         root.join(".taromesh-update-backup"),
@@ -456,15 +462,7 @@ fn rollback(opts: &Options) -> Result<(), String> {
 fn build_spec(root: &Path, config_path: Option<&Path>) -> service::ServiceSpec {
     let service_dir = root.join("service");
     let mut spec = service::ServiceSpec::from_dir(&service_dir, None);
-    let instance = config_path.map(appconfig::instance_id).unwrap_or_default();
-    if !instance.is_empty() {
-        spec.name = format!("{}-{}", service::SERVICE_NAME, instance);
-    }
-    if let Some(config) = config_path.and_then(|path| appconfig::Config::load(path).ok()) {
-        if !config.service.service_name.trim().is_empty() {
-            spec.name = config.service.service_name.trim().to_owned();
-        }
-    }
+    spec.name = client::service_name::for_config(config_path);
     spec
 }
 
@@ -482,6 +480,90 @@ fn remove_shadowing_template_config(root: &Path, stage: &Path, config_path: Opti
     if staged.is_file() {
         let _ = std::fs::remove_file(&staged);
     }
+}
+
+/// 安装程序布局（Program Files / opt）的更新前整理：
+///
+/// - Windows：保留安装程序生成的 `uninstall.exe`，避免目录交换后卸载入口消失；
+/// - Linux 桌面版：把绿色 zip 的扁平布局改回安装布局（bin/ + service/ 符号
+///   链接 + 卸载脚本/安装清单），保留卸载入口和既有目录约定。
+fn prepare_installed_update(
+    root: &Path,
+    stage: &Path,
+    config_path: Option<&Path>,
+) -> Result<(), String> {
+    let installed = config_path.is_some_and(|path| !path.starts_with(root))
+        || appconfig::installed_program_dir().is_some_and(|dir| same_dir(&dir, root))
+        || root.join("uninstall.exe").is_file()
+        || root.join("uninstall.sh").is_file();
+    if !installed {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        copy_file_if_exists(&root.join("uninstall.exe"), &stage.join("uninstall.exe"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        adapt_linux_installed_stage(root, stage)?;
+    }
+    let _ = (stage, config_path);
+    Ok(())
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |path: &Path| {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('/', "\\")
+            .to_ascii_lowercase()
+    };
+    norm(a) == norm(b)
+}
+
+#[cfg(target_os = "linux")]
+fn adapt_linux_installed_stage(root: &Path, stage: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let bin = stage.join("bin");
+    std::fs::create_dir_all(&bin).map_err(|e| format!("create bin dir: {e}"))?;
+    let service = stage.join("service");
+    let mut linked = Vec::new();
+    for name in ["client", "service-installer", "taromesh-tray"] {
+        let from = service.join(name);
+        if from.is_file() {
+            let to = bin.join(name);
+            std::fs::rename(&from, &to).map_err(|e| format!("move {name}: {e}"))?;
+            linked.push(name);
+        }
+    }
+    if stage.join("ipc-probe").is_file() {
+        std::fs::rename(stage.join("ipc-probe"), bin.join("ipc-probe"))
+            .map_err(|e| format!("move ipc-probe: {e}"))?;
+    }
+    let updater = stage.join("taromesh-updater");
+    if updater.is_file() {
+        std::fs::rename(&updater, bin.join("taromesh-updater"))
+            .map_err(|e| format!("move taromesh-updater: {e}"))?;
+        symlink("bin/taromesh-updater", &updater).map_err(|e| format!("link updater: {e}"))?;
+    }
+    for name in linked {
+        let link = service.join(name);
+        symlink(Path::new("..").join("bin").join(name), &link)
+            .map_err(|e| format!("link service/{name}: {e}"))?;
+    }
+    for name in ["uninstall.sh", "install.ini"] {
+        let from = root.join(name);
+        if from.is_file() {
+            let to = stage.join(name);
+            std::fs::copy(&from, &to).map_err(|e| format!("preserve {name}: {e}"))?;
+            if name == "uninstall.sh" {
+                let _ = std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 把旧目录里的用户态文件并入 stage（覆盖模板），确保升级后配置/账号不丢。
@@ -776,6 +858,59 @@ mod tests {
             std::fs::read_to_string(stage.join("config.ini")).unwrap(),
             "user"
         );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installed_update_preserves_uninstaller() {
+        let base = temp_base("installed-uninstaller");
+        let root = base.join("TaroMesh");
+        let stage = base.join("stage");
+        let system = base.join("ProgramData").join("config.ini");
+        std::fs::create_dir_all(root.join("service")).unwrap();
+        std::fs::create_dir_all(stage.join("service")).unwrap();
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(&root.join("uninstall.exe"), "nsis-uninstaller").unwrap();
+        std::fs::write(&system, "user").unwrap();
+        prepare_installed_update(&root, &stage, Some(&system)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(stage.join("uninstall.exe")).unwrap(),
+            "nsis-uninstaller"
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installed_linux_update_keeps_layout_and_uninstaller() {
+        let base = temp_base("installed-linux");
+        let root = base.join("opt").join("taromesh");
+        let stage = base.join("stage");
+        let system = base.join("etc").join("config.ini");
+        std::fs::create_dir_all(root.join("service")).unwrap();
+        for name in ["client", "service-installer", "taromesh-tray"] {
+            std::fs::create_dir_all(stage.join("service")).unwrap();
+            std::fs::write(stage.join("service").join(name), format!("new-{name}")).unwrap();
+        }
+        std::fs::create_dir_all(system.parent().unwrap()).unwrap();
+        std::fs::write(&system, "user").unwrap();
+        std::fs::write(root.join("uninstall.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(root.join("install.ini"), "[Install]\n").unwrap();
+        std::fs::write(stage.join("taromesh-updater"), "updater").unwrap();
+        std::fs::write(stage.join("client-gui"), "gui").unwrap();
+        prepare_installed_update(&root, &stage, Some(&system)).unwrap();
+        assert!(stage.join("service").join("client").is_symlink());
+        assert!(stage.join("taromesh-updater").is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(stage.join("bin").join("client")).unwrap(),
+            "new-client"
+        );
+        assert_eq!(
+            std::fs::read_to_string(stage.join("uninstall.sh")).unwrap(),
+            "#!/bin/sh\n"
+        );
+        assert!(stage.join("install.ini").is_file());
         let _ = std::fs::remove_dir_all(base);
     }
 }

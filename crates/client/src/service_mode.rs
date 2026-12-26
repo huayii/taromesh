@@ -102,18 +102,8 @@ fn candidates() -> Vec<String> {
 /// 配置路径 → 候选服务名（与 service-installer 同规则；纯函数便于单测）。
 fn names_for_config(config: Option<&std::path::Path>) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    if let Some(path) = config {
-        let instance = appconfig::instance_id(path);
-        if !instance.is_empty() {
-            let mut name = format!("{SERVICE_NAME}-{instance}");
-            if let Ok(config) = appconfig::Config::load(path) {
-                let custom = config.service.service_name.trim();
-                if !custom.is_empty() {
-                    name = custom.to_owned();
-                }
-            }
-            names.push(name);
-        }
+    if config.is_some() {
+        names.push(crate::service_name::for_config(config));
     }
     if !names.iter().any(|name| name == SERVICE_NAME) {
         names.push(SERVICE_NAME.to_owned());

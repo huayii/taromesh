@@ -100,18 +100,7 @@ mod win {
     /// 与服务安装器一致的实例名推导：`taromesh-daemon-<config 路径哈希>`。
     fn service_spec(dir: &Path, config: &Option<PathBuf>) -> ServiceSpec {
         let mut spec = ServiceSpec::from_dir(dir, None);
-        if let Some(path) = config {
-            let instance = appconfig::instance_id(path);
-            if !instance.is_empty() {
-                spec.name = format!("{}-{}", service::SERVICE_NAME, instance);
-                if let Ok(loaded) = appconfig::Config::load(path) {
-                    let custom = loaded.service.service_name.trim();
-                    if !custom.is_empty() {
-                        spec.name = custom.to_owned();
-                    }
-                }
-            }
-        }
+        spec.name = client::service_name::for_config(config.as_deref());
         spec
     }
 
@@ -713,6 +702,7 @@ mod win {
     pub fn run() {
         let (dir, config) = parse_args();
         crate::configure_tray_log(&config);
+        client::install_layout::repair_installed_layout(&dir, config.as_deref());
         let spec = Arc::new(service_spec(&dir, &config));
 
         // 单实例：安装器每次重启服务都会拉起托盘。安装器先 `taskkill` 旧
@@ -1630,18 +1620,7 @@ mod unix_common {
 
     pub fn service_spec(dir: &Path, config: &Option<PathBuf>) -> ServiceSpec {
         let mut spec = ServiceSpec::from_dir(dir, None);
-        if let Some(path) = config {
-            let instance = appconfig::instance_id(path);
-            if !instance.is_empty() {
-                spec.name = format!("{}-{}", service::SERVICE_NAME, instance);
-                if let Ok(loaded) = appconfig::Config::load(path) {
-                    let custom = loaded.service.service_name.trim();
-                    if !custom.is_empty() {
-                        spec.name = custom.to_owned();
-                    }
-                }
-            }
-        }
+        spec.name = client::service_name::for_config(config.as_deref());
         spec
     }
 
@@ -2026,6 +2005,7 @@ mod linux {
         }
         let (dir, config) = unix_common::parse_args();
         crate::configure_tray_log(&config);
+        client::install_layout::repair_installed_layout(&dir, config.as_deref());
         let spec = Arc::new(unix_common::service_spec(&dir, &config));
         let instance =
             appconfig::instance_id(&config.clone().unwrap_or_else(|| dir.join("config.ini")));
