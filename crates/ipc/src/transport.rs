@@ -242,6 +242,28 @@ mod pipe_security {
     }
 }
 
+/// 创建命名管道实例（含显式 DACL）。`first_pipe_instance` 只在首次绑定置位；
+/// 接受连接后补充的下一实例必须复用同一份安全描述符，否则普通用户 GUI 的
+/// 第二次 IPC 请求会被拒绝访问。
+#[cfg(windows)]
+fn create_pipe_instance(
+    name: &str,
+    first: bool,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let mut options = ServerOptions::new();
+    if first {
+        options.first_pipe_instance(true);
+    }
+    match pipe_security::PipeSecurity::new() {
+        Some(security) => {
+            let attributes = security.attributes();
+            unsafe { options.create_with_security_attributes_raw(name, attributes) }
+        }
+        None => options.create(name),
+    }
+}
+
 /// 一条已建立的 IPC 连接（读写两侧统一成字节流）。
 #[derive(Debug)]
 pub enum IpcStream {
@@ -342,20 +364,7 @@ impl IpcListener {
         match endpoint.kind {
             #[cfg(windows)]
             TransportKind::NamedPipe => {
-                use tokio::net::windows::named_pipe::ServerOptions;
-                let mut options = ServerOptions::new();
-                options.first_pipe_instance(true);
-                // 显式 DACL：服务以 LocalSystem 跑时，默认 DACL 只让普通
-                let server = match pipe_security::PipeSecurity::new() {
-                    Some(security) => {
-                        let attributes = security.attributes();
-                        unsafe {
-                            options
-                                .create_with_security_attributes_raw(&endpoint.target, attributes)?
-                        }
-                    }
-                    None => options.create(&endpoint.target)?,
-                };
+                let server = create_pipe_instance(&endpoint.target, true)?;
                 Ok(IpcListener::NamedPipe {
                     name: endpoint.target.clone(),
                     server: Some(server),
@@ -417,14 +426,15 @@ impl IpcListener {
         match self {
             #[cfg(windows)]
             IpcListener::NamedPipe { name, server } => {
-                use tokio::net::windows::named_pipe::ServerOptions;
                 let current = server
                     .take()
                     .ok_or_else(|| io::Error::other("命名管道实例已被取走"))?;
                 // 等待客户端连接（阻塞在此，直到有客户端连上）。
                 current.connect().await?;
                 // 为下一个客户端准备新的实例：命名管道是"一次一个实例"的，
-                *server = Some(ServerOptions::new().create(name)?);
+                // 必须沿用同一份显式 DACL，否则第二个客户端（普通用户 GUI）
+                // 会被默认 DACL 拒绝访问。
+                *server = Some(create_pipe_instance(name, false)?);
                 Ok(IpcStream::NamedPipeServer(current))
             }
             #[cfg(unix)]

@@ -124,7 +124,7 @@ OpenWrt）由 `scripts/sync-version.mjs` 同步，CI 用 `--check` 拦截漂移�
 
 `taromesh-updater apply --root <绿色目录> --stage <暂存目录>`：
 
-1. 停服务（仅当确实在跑）→ 等待 GUI 退出 → 结束托盘；
+1. 停服务（仅当确实在跑）→ 结束托盘 → 主动关闭旧 GUI 并等待退出；
 2. 把旧目录的用户态（`config.ini`、`*.db*`、`certs/`、`rdp-shared/`）并入 stage；
    安装程序布局（Windows `Program Files` / Linux `/opt/taromesh`）还会保留
    安装器拥有的卸载器与安装布局（Linux 的 `bin/`、`service/` 符号链接、
@@ -163,6 +163,21 @@ Windows 安装布局下，自动更新由**管理员权限的常驻托盘** `tar
 `taromesh-updater.exe download` 与 `taromesh-updater.exe apply --relaunch-gui`，
 成功后重启服务、GUI 与托盘本身，不再触发 UAC。仅在托盘不可用或为旧版
 （不支持 `apply_update`）时，GUI 才回退到下面的普通用户下载/可写目录暂存流程。
+
+Windows 命名管道监听器曾在接受第一个客户端后，用默认安全描述符创建下一个
+管道实例，导致普通用户 GUI 只有第一次 IPC（如启动时 `show_tray`）成功，后续
+`apply_update` 被拒绝访问并走回退流程；现在每个管道实例都复用同一份显式 DACL。
+更新器 `apply`/`rollback` 也不再被动等待 GUI 退出，而是在目录交换前主动结束旧
+GUI 进程，避免 Windows 回退流程因 `client-gui.exe` 锁住安装目录而 rename 失败，
+以及 Linux/macOS 更新完成后旧窗口仍显示旧版本。Linux 新版 GUI 启动时还会
+结束同安装路径的旧版本残留进程（兼容 `update-backup`/`(deleted)` 路径）。
+
+**旧版 0.1.4 的一次性限制**：Windows 已安装的 0.1.4 自带上述旧 IPC 与旧更新器
+缺陷，旧二进制无法被新 zip 远程修复；从 Windows 0.1.4 升级请手动运行一次新
+`TaroMesh-Setup-0.1.6-x64.exe`（或点击更新并在 UAC 提权后立即关闭旧界面，让旧
+更新器在 20 秒等待结束后完成目录交换）。升级到修复版后，后续自动更新不再需要
+手动关闭窗口。Linux 0.1.4 的更新由旧更新器完成目录交换并启动新版 GUI，新版
+GUI 会自动关闭旧窗口。
 
 注意：stage 必须与 root **同卷**，否则 rename 跨卷会失败。GUI 优先使用
 `<root>.update`（绿色目录同级）；安装到 `Program Files` / `/opt` 时普通用户

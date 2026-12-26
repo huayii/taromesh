@@ -576,9 +576,7 @@ async fn service_status() -> Result<String, String> {
 ///
 /// 返回的目录必须已存在且当前用户可写；updater 下载步骤不再需要提权。
 fn prepare_update_stage(root: &Path, runtime: &Path) -> Result<PathBuf, String> {
-    let parent = root
-        .parent()
-        .ok_or_else(|| "绿色目录无父目录".to_owned())?;
+    let parent = root.parent().ok_or_else(|| "绿色目录无父目录".to_owned())?;
     let name = root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1397,10 +1395,7 @@ mod win_icon {
             for width in 1..=513u32 {
                 let bytes = mask_row_bytes(width);
                 assert_eq!(bytes % 2, 0, "width={width} 未按 WORD 对齐");
-                assert!(
-                    bytes * 8 >= width as usize,
-                    "width={width} 掩码位数不足"
-                );
+                assert!(bytes * 8 >= width as usize, "width={width} 掩码位数不足");
                 assert!(
                     bytes * 8 < width as usize + 16,
                     "width={width} 掩码行过多浪费"
@@ -1673,6 +1668,82 @@ fn show_main_window(app: &tauri::AppHandle) {
     });
 }
 
+/// Linux 自动更新后，旧 GUI 可能仍在等待 pkexec 更新器返回（0.1.4 老版本），
+/// 新更新器又没有机会先结束它。这里在启动新一版 GUI 时结束同路径的旧进程：
+/// 旧进程的 /proc/<pid>/exe 会带 " (deleted)"，路径仍与当前可执行文件一致。
+#[cfg(target_os = "linux")]
+fn is_same_gui_process(exe: &[u8], argv0: Option<&[u8]>, target: Option<&[u8]>) -> bool {
+    if argv0 == Some(exe) {
+        return true;
+    }
+    target
+        .and_then(|bytes| bytes.strip_suffix(b" (deleted)").or(Some(bytes)))
+        .is_some_and(|bytes| bytes == exe)
+}
+
+#[cfg(target_os = "linux")]
+fn close_stale_gui_for_updated_binary() {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_bytes = exe.as_os_str().as_bytes();
+    let myself = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == myself {
+            continue;
+        }
+        // 旧进程的 exe 路径经过目录 rename/删除后可能变成 update-backup/...
+        // (deleted)，但 argv[0] 仍是原安装路径；两种都识别。
+        let argv0 = std::fs::read(entry.path().join("cmdline"))
+            .ok()
+            .and_then(|bytes| bytes.split(|byte| *byte == 0).next().map(<[u8]>::to_vec));
+        let target = std::fs::read_link(entry.path().join("exe"))
+            .ok()
+            .map(|path| path.as_os_str().as_bytes().to_vec());
+        if is_same_gui_process(exe_bytes, argv0.as_deref(), target.as_deref()) {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod stale_gui_tests {
+    use super::is_same_gui_process;
+
+    #[test]
+    fn matches_original_argv0_after_install_dir_was_replaced() {
+        let exe = b"/opt/taromesh/client-gui";
+        assert!(is_same_gui_process(
+            exe,
+            Some(exe),
+            Some(b"/opt/taromesh.update-backup-123/client-gui (deleted)")
+        ));
+        assert!(is_same_gui_process(
+            exe,
+            None,
+            Some(b"/opt/taromesh/client-gui (deleted)")
+        ));
+        assert!(!is_same_gui_process(
+            exe,
+            Some(b"/tmp/other/client-gui"),
+            Some(b"/tmp/other/client-gui")
+        ));
+    }
+}
+
 /// 启动 GUI。
 pub fn run() {
     // 卸载辅助（CLI，不启动界面）：
@@ -1708,6 +1779,8 @@ pub fn run() {
             std::env::set_var(ipc::transport::SOCKET_ENV, socket);
         }
     }
+    #[cfg(target_os = "linux")]
+    close_stale_gui_for_updated_binary();
     init_tracing();
     #[cfg(target_os = "macos")]
     tracing::info!(ne_mode = ne_mode(), "GUI 启动模式");
@@ -1958,8 +2031,7 @@ fn gui_dir() -> PathBuf {
                 .and_then(|p| p.parent()) // TaroMesh.app
                 .and_then(|p| p.parent()); // 绿色包根
             if let Some(root) = green_root {
-                if root.join(appconfig::CONFIG_FILE_NAME).is_file()
-                    && root.join("service").is_dir()
+                if root.join(appconfig::CONFIG_FILE_NAME).is_file() && root.join("service").is_dir()
                 {
                     return root.to_path_buf();
                 }

@@ -291,13 +291,17 @@ fn apply(opts: &Options) -> Result<(), String> {
     }
     // 2. 结束托盘（它也在 service/ 下，锁 exe）。GUI 应先自行退出——但退出
     kill_tray();
+    // 旧 GUI 可能阻塞在等待本更新器返回（Linux pkexec / macOS osascript），
+    // Windows 回退路径的 GUI 也会锁住安装目录。必须主动结束它，不能只等：
+    // 等待只会超时后 rename 失败（Windows）或留下旧窗口（Linux/macOS）。
+    terminate_gui(root);
     wait_for_process_exit(
         if cfg!(windows) {
             "client-gui.exe"
         } else {
             "client-gui"
         },
-        Duration::from_secs(20),
+        Duration::from_secs(5),
     );
     if cfg!(windows) {
         std::thread::sleep(Duration::from_millis(800));
@@ -418,6 +422,15 @@ fn rollback(opts: &Options) -> Result<(), String> {
         let _ = service::stop(&spec);
     }
     kill_tray();
+    terminate_gui(root);
+    wait_for_process_exit(
+        if cfg!(windows) {
+            "client-gui.exe"
+        } else {
+            "client-gui"
+        },
+        Duration::from_secs(5),
+    );
 
     let parent = root
         .parent()
@@ -751,6 +764,30 @@ fn kill_tray() {
     {
         let _ = std::process::Command::new("pkill")
             .args(["-f", "taromesh-tray"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// 结束旧 GUI 进程，让目录交换不被运行中的可执行文件锁住。
+fn terminate_gui(root: &Path) {
+    use std::process::Stdio;
+    #[cfg(windows)]
+    {
+        let _ = root;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/IM", "client-gui.exe", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        // 只结束同名 GUI；更新器自身是 taromesh-updater。
+        let _ = root;
+        let _ = std::process::Command::new("pkill")
+            .args(["-x", "client-gui"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
