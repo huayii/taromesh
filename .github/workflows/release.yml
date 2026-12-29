@@ -268,6 +268,7 @@ jobs:
           if [ -n "$MACOS_CERT_P12" ]; then
             echo "$MACOS_CERT_P12" | base64 -d > "$HOME/cert.p12"
             security create-keychain -p "$MACOS_KEYCHAIN_PASSWORD" build.keychain || true
+            security set-keychain-settings -lut 21600 build.keychain
             security default-keychain -s build.keychain || true
             security unlock-keychain -p "$MACOS_KEYCHAIN_PASSWORD" build.keychain
             security import "$HOME/cert.p12" -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign

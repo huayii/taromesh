@@ -14,7 +14,7 @@ permissions:
 jobs:
   macos:
     runs-on: macos-15-intel
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,6 +65,9 @@ jobs:
             echo "$MACOS_CERT_P12" | base64 -d > "$HOME/cert.p12"
             KEYCHAIN_PASSWORD="taromesh-ci-$GITHUB_RUN_ID"
             security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain || true
+            # 默认 keychain 5 分钟无操作会自动锁定，随后 codesign 会卡在
+            # 等待钥匙串授权（无 GUI 时一直挂到 job 超时）。
+            security set-keychain-settings -lut 21600 build.keychain
             security default-keychain -s build.keychain || true
             security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
             security import "$HOME/cert.p12" -k build.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
@@ -128,14 +131,17 @@ jobs:
           export TAROMESH_NE_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshNE.provisionprofile"
           export TAROMESH_APP_PROFILE_FILE="$HOME/taromesh-profiles/TaroMeshClient.provisionprofile"
           if [ -n "$TAROMESH_SIGN_IDENTITY" ]; then
+            KEYCHAIN_PASSWORD="taromesh-ci-$GITHUB_RUN_ID"
+            security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" build.keychain >/dev/null
             if [ -n "$NOTARY_APP_PASSWORD" ]; then
               if xcrun notarytool store-credentials taromesh-notary --apple-id "$NOTARY_APPLE_ID" --team-id "$TAROMESH_TEAM_ID" --password "$NOTARY_APP_PASSWORD" --keychain build.keychain 2>/dev/null; then
                 export TAROMESH_NOTARY_PROFILE=taromesh-notary
               fi
             fi
             bash scripts/package.macos.sh
-            cp dist-macos/TaroMesh-*.dmg "$out/taromesh-macos-x86_64-$ver.dmg"
-            cp dist-macos/TaroMesh-*.zip "$out/taromesh-macos-x86_64-$ver.zip"
+            cp dist-macos/TaroMesh-*.dmg "$out/taromesh-macos-$ver-x86_64.dmg"
+            cp dist-macos/TaroMesh-*.zip "$out/taromesh-macos-$ver-x86_64.zip"
           else
             echo "no Developer ID identity; fallback unsigned app without NE"
             app="$(find client-gui/src-tauri/target/release/bundle/macos -maxdepth 1 -name '*.app' -print -quit 2>/dev/null || true)"
@@ -157,14 +163,14 @@ jobs:
           t = re.sub(r"(?m)^signal_ca_file=.*$", "signal_ca_file=certs/dev-ca.crt", t)
           open(p, "w", encoding="utf-8").write(t)
           PY
-            ditto -c -k --keepParent "$app" "$out/taromesh-macos-x86_64-$ver.zip"
+            ditto -c -k --keepParent "$app" "$out/taromesh-macos-$ver-x86_64.zip"
           fi
           curl -fL "https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}/update-artifacts.json" -o "$out/update-artifacts.json"
           python3 - "$out" "$ver" "${{ inputs.tag }}" "${{ github.repository }}" <<'PY'
           import hashlib, json, os, sys, tomllib
           out, ver, tag, repo = sys.argv[1:5]
           code = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["metadata"]["taromesh"]["version_code"]
-          asset = f"taromesh-macos-x86_64-{ver}.zip"
+          asset = f"taromesh-macos-{ver}-x86_64.zip"
           path = os.path.join(out, asset)
           h = hashlib.sha256(open(path, "rb").read()).hexdigest()
           m = json.load(open(os.path.join(out, "update-artifacts.json"), encoding="utf-8"))
