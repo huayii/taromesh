@@ -1,7 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { deleteJson, postJson, putJson } from '../api'
 import type { Numish, User } from '../types'
 import { lang, t } from '../i18n'
+import { wildcardMatch } from '../filter'
+import Pagination from '../components/Pagination'
 
 interface Props {
   visible: boolean
@@ -9,11 +11,40 @@ interface Props {
   canWrite: boolean
   users: User[]
   poll: () => Promise<void>
+  onBatchDelete?: (accounts: string[]) => Promise<void>
+  onSetDisabled?: (accounts: string[], disabled: boolean) => Promise<void>
 }
 
-const ROLE_OPTIONS = ['System', 'Free', 'VIP', 'Admin']
+const ROLE_OPTIONS = ['System', 'Free', 'VIP', 'Enterprise', 'Admin']
 
-export default function UsersSection({ visible, canWrite, users, poll }: Props) {
+interface UserFilters {
+  account: string
+  email: string
+  phone: string
+  role: string
+  status: string
+  peer_id: string
+  keyword: string
+}
+
+const EMPTY_FILTERS: UserFilters = {
+  account: '',
+  email: '',
+  phone: '',
+  role: '',
+  status: '',
+  peer_id: '',
+  keyword: '',
+}
+
+export default function UsersSection({
+  visible,
+  canWrite,
+  users,
+  poll,
+  onBatchDelete,
+  onSetDisabled,
+}: Props) {
   // 新增/编辑用户：同一份表单复用；token 只在创建时回显一次。
   const [userFormMode, setUserFormMode] = useState<'add' | 'edit'>('add')
   const [userForm, setUserForm] = useState({
@@ -29,6 +60,17 @@ export default function UsersSection({ visible, canWrite, users, poll }: Props) 
   })
   const [lastCreatedToken, setLastCreatedToken] = useState('')
   const [formError, setFormError] = useState('')
+  const [filters, setFilters] = useState<UserFilters>(EMPTY_FILTERS)
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
+  const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [busy, setBusy] = useState(false)
+
+  function patchFilter(patch: Partial<UserFilters>) {
+    setFilters(prev => ({ ...prev, ...patch }))
+    setPage(1)
+    setSelected(new Set())
+  }
 
   function patchUserForm(patch: Partial<typeof userForm>) {
     setUserForm(prev => ({ ...prev, ...patch }))
@@ -117,6 +159,115 @@ export default function UsersSection({ visible, canWrite, users, poll }: Props) 
     }
   }
 
+  async function toggleDisabled(user: User) {
+    if (!canWrite || !onSetDisabled || busy) return
+    const next = !user.disabled
+    if (
+      next &&
+      !window.confirm(t('Disable user {account}? Online peers will be notified to restart immediately.', { account: user.account }))
+    )
+      return
+    setBusy(true)
+    try {
+      await onSetDisabled([user.account], next)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function batchDelete() {
+    if (!canWrite || !onBatchDelete || busy) return
+    const accounts = selectedOnPage
+    if (accounts.length === 0) return
+    if (
+      !window.confirm(
+        t('Delete {count} selected users? Their peer bindings will be removed too.', { count: accounts.length }),
+      )
+    )
+      return
+    setBusy(true)
+    try {
+      await onBatchDelete(accounts)
+      setSelected(new Set())
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function batchSetDisabled(disabled: boolean) {
+    if (!canWrite || !onSetDisabled || busy) return
+    const accounts = selectedOnPage
+    if (accounts.length === 0) return
+    if (
+      disabled &&
+      !window.confirm(
+        t('Disable {count} selected users? Their online peers will be notified to restart immediately.', {
+          count: accounts.length,
+        }),
+      )
+    )
+      return
+    setBusy(true)
+    try {
+      await onSetDisabled(accounts, disabled)
+      setSelected(new Set())
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const filtered = useMemo(() => {
+    const keyword = filters.keyword
+    return users.filter(user => {
+      const status = user.disabled ? 'disabled' : 'enabled'
+      const statusAlias = user.disabled ? 'disabled 已禁用' : 'enabled 已启用'
+      const peersJoined = (user.peers || []).map(peer => peer.peer_id).join(' ')
+      if (!wildcardMatch(user.account, filters.account)) return false
+      if (!wildcardMatch(user.email, filters.email)) return false
+      if (!wildcardMatch(user.phone, filters.phone)) return false
+      if (!wildcardMatch(user.role, filters.role)) return false
+      if (filters.status && filters.status !== status) return false
+      if (filters.peer_id.trim()) {
+        const matched = (user.peers || []).some(peer => wildcardMatch(peer.peer_id, filters.peer_id))
+        if (!matched) return false
+      }
+      if (keyword.trim()) {
+        const haystack = [user.account, user.email || '', user.phone || '', user.role, statusAlias, peersJoined].join(' ')
+        if (!wildcardMatch(haystack, keyword)) return false
+      }
+      return true
+    })
+  }, [users, filters])
+
+  const pages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const currentPage = Math.min(page, pages)
+  const pageUsers = filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize)
+  const pageAccounts = pageUsers.map(user => user.account)
+  const selectedOnPage = pageAccounts.filter(account => selected.has(account))
+  const allChecked = pageAccounts.length > 0 && selectedOnPage.length === pageAccounts.length
+
+  useEffect(() => {
+    if (page > pages) setPage(pages)
+  }, [page, pages])
+
+  function toggle(account: string) {
+    setSelected(prev => {
+      const next = new Set(prev)
+      if (next.has(account)) next.delete(account)
+      else next.add(account)
+      return next
+    })
+  }
+
+  function toggleAll() {
+    setSelected(prev => {
+      const next = new Set(prev)
+      if (allChecked) pageAccounts.forEach(account => next.delete(account))
+      else pageAccounts.forEach(account => next.add(account))
+      return next
+    })
+  }
+
   return (
     <section
       className="bg-zinc-900 border border-zinc-800 rounded-xl p-4"
@@ -178,7 +329,7 @@ export default function UsersSection({ visible, canWrite, users, poll }: Props) 
           >
             {ROLE_OPTIONS.map(role => (
               <option key={role} value={role}>
-                {role}
+                {t(role)}
               </option>
             ))}
           </select>
@@ -246,10 +397,85 @@ export default function UsersSection({ visible, canWrite, users, poll }: Props) 
         )}
       </form>
 
+      <div className="mb-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+        <FilterInput label={t('Account')} value={filters.account} onChange={v => patchFilter({ account: v })} />
+        <FilterInput label={t('Email')} value={filters.email} onChange={v => patchFilter({ email: v })} />
+        <FilterInput label={t('Phone')} value={filters.phone} onChange={v => patchFilter({ phone: v })} />
+        <FilterInput label={t('Role')} value={filters.role} onChange={v => patchFilter({ role: v })} />
+        <label className="flex flex-col gap-1 text-xs text-zinc-400">
+          {t('Status')}
+          <select
+            value={filters.status}
+            onChange={e => patchFilter({ status: e.target.value })}
+            className="rounded-md bg-zinc-800 border border-zinc-700 p-2 text-sm text-zinc-200"
+          >
+            <option value="">{t('All')}</option>
+            <option value="enabled">{t('Enabled')}</option>
+            <option value="disabled">{t('Disabled')}</option>
+          </select>
+        </label>
+        <FilterInput label={t('Linked Peers')} value={filters.peer_id} onChange={v => patchFilter({ peer_id: v })} />
+        <div className="sm:col-span-2">
+          <FilterInput
+            label={t('Search all fields (supports * wildcard)')}
+            value={filters.keyword}
+            onChange={v => patchFilter({ keyword: v })}
+            placeholder={t('e.g. vip* or *@example.com')}
+          />
+        </div>
+        <div className="sm:col-span-2 lg:col-span-4 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setFilters(EMPTY_FILTERS)
+              setPage(1)
+              setSelected(new Set())
+            }}
+            className="rounded-md border border-zinc-700 px-3 py-1 text-xs text-zinc-300 hover:bg-zinc-800"
+          >
+            {t('Clear filters')}
+          </button>
+          {canWrite ? (
+            <>
+              <button
+                type="button"
+                onClick={() => void batchDelete()}
+                disabled={!canWrite || selectedOnPage.length === 0 || busy}
+                className="rounded-md bg-rose-700/80 px-3 py-1 text-xs hover:bg-rose-600 disabled:opacity-40"
+              >
+                {t('Delete selected')} ({selectedOnPage.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => void batchSetDisabled(true)}
+                disabled={!canWrite || selectedOnPage.length === 0 || busy}
+                title={!canWrite ? t('Admin permission required') : undefined}
+                className="rounded-md bg-amber-700/80 px-3 py-1 text-xs hover:bg-amber-600 disabled:opacity-40"
+              >
+                {t('Disable selected')} ({selectedOnPage.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => void batchSetDisabled(false)}
+                disabled={!canWrite || selectedOnPage.length === 0 || busy}
+                className="rounded-md border border-zinc-700 px-3 py-1 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+              >
+                {t('Enable selected')} ({selectedOnPage.length})
+              </button>
+            </>
+          ) : null}
+        </div>
+      </div>
+
       <div className="overflow-x-auto">
         <table className="w-full text-left border-collapse">
           <thead className="text-zinc-400 text-sm border-b border-zinc-800">
             <tr>
+              {canWrite ? (
+                <th className="py-2 pr-2 w-8">
+                  <input type="checkbox" checked={allChecked} onChange={toggleAll} aria-label={t('Select all')} />
+                </th>
+              ) : null}
               <th className="py-2 pr-4">{t('Account')}</th>
               <th className="py-2 pr-4">{t('Email')}</th>
               <th className="py-2 pr-4">{t('Phone')}</th>
@@ -257,22 +483,42 @@ export default function UsersSection({ visible, canWrite, users, poll }: Props) 
               <th className="py-2 pr-4">{t('VIP level')}</th>
               <th className="py-2 pr-4">{t('VIP validity')}</th>
               <th className="py-2 pr-4">{t('Linked Peers')}</th>
+              <th className="py-2 pr-4">{t('Status')}</th>
               <th className="py-2 pr-4">{t('Actions')}</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-800">
-            {users.map(user => (
+            {pageUsers.map(user => (
               <tr key={user.account}>
+                {canWrite ? (
+                  <td className="py-3 pr-2">
+                    <input
+                      type="checkbox"
+                      checked={selected.has(user.account)}
+                      onChange={() => toggle(user.account)}
+                      aria-label={t('Select {id}', { id: user.account })}
+                    />
+                  </td>
+                ) : null}
                 <td className="py-3 pr-4">{user.account}</td>
                 <td className="py-3 pr-4">{user.email || '—'}</td>
                 <td className="py-3 pr-4">{user.phone || '—'}</td>
                 <td className="py-3 pr-4">
-                  <span className={`rounded-full px-2 py-1 text-xs ${roleClass(user.role)}`}>{user.role}</span>
+                  <span className={`rounded-full px-2 py-1 text-xs ${roleClass(user.role)}`}>{t(user.role)}</span>
                 </td>
                 <td className="py-3 pr-4">{user.vip_level}</td>
                 <td className="py-3 pr-4 text-zinc-400">{formatVip(user)}</td>
                 <td className="py-3 pr-4 text-zinc-400">{formatPeers(user.peers)}</td>
                 <td className="py-3 pr-4">
+                  <span
+                    className={`rounded-full px-2 py-1 text-xs ${
+                      user.disabled ? 'bg-rose-950 text-rose-300' : 'bg-emerald-950 text-emerald-300'
+                    }`}
+                  >
+                    {user.disabled ? t('Disabled') : t('Enabled')}
+                  </span>
+                </td>
+                <td className="py-3 pr-4 whitespace-nowrap">
                   <button
                     onClick={() => editUser(user)}
                     disabled={!canWrite}
@@ -280,6 +526,14 @@ export default function UsersSection({ visible, canWrite, users, poll }: Props) 
                     className="mr-2 rounded-md bg-zinc-700/80 px-2 py-1 text-xs hover:bg-zinc-600 disabled:opacity-40 disabled:hover:bg-zinc-700/80"
                   >
                     {t('Edit')}
+                  </button>
+                  <button
+                    onClick={() => void toggleDisabled(user)}
+                    disabled={!canWrite || busy || !onSetDisabled}
+                    title={canWrite ? undefined : t('Admin permission required')}
+                    className="mr-2 rounded-md bg-amber-700/80 px-2 py-1 text-xs hover:bg-amber-600 disabled:opacity-40 disabled:hover:bg-amber-700/80"
+                  >
+                    {user.disabled ? t('Enable') : t('Disable')}
                   </button>
                   <button
                     onClick={() => void deleteUser(user)}
@@ -292,9 +546,9 @@ export default function UsersSection({ visible, canWrite, users, poll }: Props) 
                 </td>
               </tr>
             ))}
-            {users.length === 0 && (
+            {pageUsers.length === 0 && (
               <tr>
-                <td colSpan={8} className="py-6 text-center text-zinc-500">
+                <td colSpan={canWrite ? 10 : 9} className="py-6 text-center text-zinc-500">
                   {t(
                     'No users yet (create one with the form above; peers with a token bind automatically on registration)',
                   )}
@@ -304,7 +558,46 @@ export default function UsersSection({ visible, canWrite, users, poll }: Props) 
           </tbody>
         </table>
       </div>
+      <Pagination
+        page={currentPage}
+        pageSize={pageSize}
+        total={filtered.length}
+        onPage={p => {
+          setPage(p)
+          setSelected(new Set())
+        }}
+        onPageSize={size => {
+          setPageSize(size)
+          setPage(1)
+          setSelected(new Set())
+        }}
+      />
     </section>
+  )
+}
+
+function FilterInput({
+  label,
+  value,
+  onChange,
+  placeholder,
+}: {
+  label: string
+  value: string
+  onChange: (value: string) => void
+  placeholder?: string
+}) {
+  return (
+    <label className="flex flex-col gap-1 text-xs text-zinc-400">
+      {label}
+      <input
+        value={value}
+        onChange={e => onChange(e.target.value)}
+        type="text"
+        placeholder={placeholder}
+        className="rounded-md bg-zinc-800 border border-zinc-700 p-2 text-sm text-zinc-200 outline-none"
+      />
+    </label>
   )
 }
 
@@ -332,6 +625,7 @@ function roleClass(role: string) {
     {
       Admin: 'bg-amber-950 text-amber-300',
       VIP: 'bg-emerald-950 text-emerald-300',
+      Enterprise: 'bg-violet-950 text-violet-300',
       System: 'bg-sky-950 text-sky-300',
       Free: 'bg-zinc-800 text-zinc-400',
     }[role] || 'bg-zinc-800 text-zinc-400'

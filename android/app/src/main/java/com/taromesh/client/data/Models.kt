@@ -124,6 +124,7 @@ data class UserInfo(
     val vipDaysLeft: Int = 0,
 ) {
     val isVip: Boolean get() = vipLevel > 0 || role.equals("VIP", ignoreCase = true)
+    val isEnterprise: Boolean get() = role.equals("Enterprise", ignoreCase = true)
 }
 
 /** 速率显示（字节/秒 → 人类可读）。 */

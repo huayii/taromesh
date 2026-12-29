@@ -140,7 +140,7 @@ object I18nZh {
         "No nodes to choose from yet. Tap 'Refresh nodes', or add a peer ID manually on the previous page." to
             "还没有可选节点：先点「刷新节点」，或在上一页手动添加 Peer ID。",
         "Target Peer ID (manual entry allowed)" to "目标 Peer ID（可手填）",
-        "Public port (0 = auto-assign)" to "公网端口（0 = 自动分配）",
+        "Entry port (assigned by the server)" to "入口端口（由服务器分配）",
         "Port {port}" to "端口 {port}",
         "Unassigned" to "待分配",
 
@@ -229,6 +229,7 @@ object I18nZh {
         "VIP Lv.{level} · {days} days left" to "VIP Lv.{level} · 剩余 {days} 天",
         "VIP Lv.{level}" to "VIP Lv.{level}",
         "Server node" to "Server 节点",
+        "Enterprise user" to "企业用户",
         "Regular user" to "普通用户",
         "Signing out clears this device's identity: the account is removed and a new anonymous Peer ID is requested; the old 9-digit ID becomes invalid. Signing in again assigns a new node ID." to
             "退出登录会解除本机身份：清空账号并申请新的匿名 Peer ID，旧的 9 位 ID 将失效；重新登录后会分配新的节点 ID。",

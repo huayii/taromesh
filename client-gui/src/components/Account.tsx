@@ -75,8 +75,12 @@ export default function Account(props: {
   }, [props.token, props.account]);
 
   const membershipRole = (membership?.role ?? "").trim().toLowerCase();
+  const isEnterprise = membershipRole === "enterprise";
   const isVip =
-    membershipRole === "vip" || membershipRole === "admin" || membershipRole === "system";
+    membershipRole === "vip" ||
+    membershipRole === "admin" ||
+    membershipRole === "system" ||
+    isEnterprise;
 
   const reloadNodes = async (token: string) => {
     if (!token) {
@@ -262,7 +266,11 @@ export default function Account(props: {
     <div className="space-y-4">
       <Card title={t("Membership")} hint={t("VIP users enjoy unlimited connections and more; after expiry the account automatically becomes Free.")}>
         <div className="flex flex-wrap items-center gap-3">
-          {isVip ? (
+          {isEnterprise ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-100 px-3 py-1 text-sm font-medium text-violet-800">
+              {t("Enterprise user")}
+            </span>
+          ) : isVip ? (
             <span
               className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 px-3 py-1 text-sm font-medium text-amber-800"
               title={t("VIP Level {level}", { level: Math.max(1, membership?.vip_level ?? 1) })}

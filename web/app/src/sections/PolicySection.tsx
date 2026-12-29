@@ -32,7 +32,7 @@ export default function PolicySection({
     onSetPolicies(prev => ({ ...prev, [kind]: { ...prev[kind], ...patch } }))
   }
 
-  function setNumericField(field: 'max_connections' | 'max_publish_ports', raw: string) {
+  function setNumericField(field: 'max_connections' | 'max_publish_ports' | 'max_peers', raw: string) {
     patchPolicy({ [field]: toNumberish(raw) } as Partial<PolicyState>)
   }
 
@@ -105,7 +105,7 @@ export default function PolicySection({
               kind === policyKind ? 'bg-zinc-700 border-zinc-700' : 'bg-transparent border-zinc-700 text-zinc-400'
             }`}
           >
-            {policyKind}
+            {policyLabel(policyKind)}
           </button>
         ))}
       </div>
@@ -138,6 +138,22 @@ export default function PolicySection({
             disabled={!canWrite}
             className="rounded-md bg-zinc-800 border border-zinc-700 p-2 outline-none disabled:opacity-50"
           />
+        </label>
+        <label className="flex flex-col gap-1 text-sm">
+          {t('Bound peers per user (0 = unlimited)')}
+          <input
+            value={kind === 'no_user' ? '0' : String(policy.max_peers)}
+            onChange={e => setNumericField('max_peers', e.target.value)}
+            type="number"
+            min={0}
+            max={100000}
+            disabled={!canWrite || kind === 'no_user'}
+            title={kind === 'no_user' ? t('no_user is fixed at 0 and cannot be modified') : noAdmin}
+            className="rounded-md bg-zinc-800 border border-zinc-700 p-2 outline-none disabled:opacity-50"
+          />
+          {kind === 'no_user' ? (
+            <span className="text-xs text-zinc-500">{t('no_user is fixed at 0 and cannot be modified')}</span>
+          ) : null}
         </label>
         <label className="flex flex-col gap-1 text-sm">
           {t('Rate limit (kbps; blank = unlimited, 0 = blocked)')}
@@ -284,6 +300,19 @@ export default function PolicySection({
       </form>
     </section>
   )
+}
+
+function policyLabel(kind: PolicyKind): string {
+  switch (kind) {
+    case 'no_user':
+      return t('Guest (no_user)')
+    case 'free_user':
+      return t('Free user (free_user)')
+    case 'vip_user':
+      return t('VIP user (vip_user)')
+    case 'enterprise_user':
+      return t('Enterprise user (enterprise_user)')
+  }
 }
 
 /** 与 Vue `v-model.number` 一致：parseFloat 出数字就存数字，否则保留原文。 */

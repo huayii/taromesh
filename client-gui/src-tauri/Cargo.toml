@@ -1,6 +1,6 @@
 [package]
 name = "client-gui"
-version = "0.1.6"
+version = "0.1.9"
 edition = "2021"
 description = "TaroMesh 桌面客户端（GUI）"
 authors = ["taromesh"]
@@ -47,6 +47,9 @@ rdp = { path = "../../crates/rdp" }
 # 避免 Linux 端额外拉 libappindicator/gtk 依赖。
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+desktop-launch = { path = "../../crates/desktop-launch" }
 
 # Network Extension 管理走 Swift 辅助库（ios/xcode/NEHelper，dlopen 调用），
 # 不再直接依赖 objc2；其它平台用 ne.rs 里的 stub。

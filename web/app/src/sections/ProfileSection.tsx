@@ -60,7 +60,8 @@ export default function ProfileSection({ visible }: Props) {
   }
 
   const vipDays = user?.vip_days_left
-  const isVip = (user?.role || '').toLowerCase() === 'vip'
+  const role = (user?.role || '').toLowerCase()
+  const isVip = role === 'vip' || role === 'admin' || role === 'system' || role === 'enterprise'
 
   return (
     <section
@@ -74,7 +75,7 @@ export default function ProfileSection({ visible }: Props) {
         <span className="font-mono">{user?.account || '—'}</span>
         <span className="text-zinc-400">{t('Role')}</span>
         <span className={`rounded-full px-2 py-0.5 text-xs ${isVip ? 'bg-emerald-950 text-emerald-300' : 'bg-zinc-800 text-zinc-300'}`}>
-          {user?.role || '—'}
+          {user?.role ? t(user.role) : '—'}
         </span>
         {isVip && vipDays != null ? (
           <span className="rounded-full bg-amber-950 px-2 py-0.5 text-xs text-amber-300">

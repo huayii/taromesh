@@ -102,7 +102,9 @@ VER="$(current_version)"
 [ -n "$VER" ] || VER="0.0.0"
 ENDPOINT="$BASE/api/v1/update/check?platform=openwrt&arch=$(arch)&channel=stable&current_version=$VER"
 
-TMP_CHECK="/tmp/taromesh-update.check.json"
+# 守护进程的检查接口传入独立临时文件，避免并发请求/定时任务互相覆盖；
+# 命令行单独执行时仍用原来的固定文件。
+TMP_CHECK="${TAROMESH_UPDATE_CHECK_FILE:-/tmp/taromesh-update.check.json}"
 if ! fetch "$ENDPOINT" "$TMP_CHECK"; then
     log "查询更新失败：$ENDPOINT"
     exit 1

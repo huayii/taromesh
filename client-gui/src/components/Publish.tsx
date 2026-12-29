@@ -12,7 +12,13 @@ import type {
 import Served from "./Served";
 import { Card, OnlineDot, Pager, Segmented, StateBadge, usePaged } from "./ui";
 import { t } from "../i18n";
-import { publishProtoOptions, isWebProto, webDefaultPort, type PublishProto } from "../publishProto";
+import {
+  isWebProto,
+  publishEntryPortForUi,
+  publishProtoOptions,
+  webDefaultPort,
+  type PublishProto,
+} from "../publishProto";
 import { targetLatencyState } from "../publishTargets";
 
 interface Latency {
@@ -27,7 +33,6 @@ interface PublishForm {
   localaddr: string;
   localport: string;
   target: string;
-  remoteport: string;
   /** 自定义域名（逗号/换行分隔，仅 HTTP/HTTPS）。 */
   customDomains: string;
 }
@@ -38,7 +43,6 @@ const EMPTY_FORM: PublishForm = {
   localaddr: "127.0.0.1",
   localport: "",
   target: "",
-  remoteport: "0",
   customDomains: "",
 };
 
@@ -95,6 +99,8 @@ export default function Publish(props: {
   const [measuring, setMeasuring] = useState(false);
   const [form, setForm] = useState<PublishForm>(EMPTY_FORM);
   const [editingId, setEditingId] = useState<string | null>(null);
+  /** 仅编辑既有服务时保留原入口端口；新建/Web 一律为 0。 */
+  const [editingRemotePort, setEditingRemotePort] = useState(0);
   const [formError, setFormError] = useState("");
   const [busy, setBusy] = useState(false);
   const [inactiveOpen, setInactiveOpen] = useState(false);
@@ -281,11 +287,13 @@ export default function Publish(props: {
   const resetForm = () => {
     setForm(EMPTY_FORM);
     setEditingId(null);
+    setEditingRemotePort(0);
     setFormError("");
   };
 
   const startEdit = (service: PublishService) => {
     setEditingId(service.id);
+    setEditingRemotePort(service.remoteport);
     setFormError("");
     setForm({
       name: service.name,
@@ -293,7 +301,6 @@ export default function Publish(props: {
       localaddr: service.localaddr,
       localport: String(service.localport),
       target: service.remotepeerid,
-      remoteport: String(service.remoteport),
       customDomains: (service.custom_domains ?? []).join(", "),
     });
   };
@@ -321,10 +328,11 @@ export default function Publish(props: {
       localaddr: form.localaddr.trim() || "127.0.0.1",
       localport,
       remotepeerid: form.target.trim(),
-      // Web 发布由 Server 自动分配回环后端与泛域名，入口端口固定为 0。
-      remoteport: isWebProto(form.proto)
-        ? 0
-        : Math.max(0, Math.min(65535, numberValue(form.remoteport))),
+      // GUI 不允许手改入口端口；编辑旧服务时保留原值，供 API 迁移/重发布。
+      remoteport: publishEntryPortForUi(
+        form.proto,
+        editingId ? editingRemotePort : 0,
+      ),
       // 只有 HTTP/HTTPS 接受自定义域名；后端会再归一化并校验冲突。
       domains: isWebProto(form.proto)
         ? form.customDomains
@@ -619,15 +627,19 @@ export default function Publish(props: {
             <span>
               {isWebProto(form.proto)
                 ? t("Access domain (generated automatically by the server)")
-                : t("Entry port (0 = assigned by the server)")}
+                : t("Entry port (assigned by the server)")}
             </span>
             <input
               className="input font-mono"
               inputMode="numeric"
-              value={isWebProto(form.proto) ? "0" : form.remoteport}
+              value={
+                isWebProto(form.proto)
+                  ? "0"
+                  : String(editingId ? editingRemotePort : 0)
+              }
               placeholder="0"
-              disabled={isWebProto(form.proto)}
-              onChange={(event) => setForm({ ...form, remoteport: event.target.value })}
+              disabled
+              readOnly
             />
           </label>
           {isWebProto(form.proto) ? (

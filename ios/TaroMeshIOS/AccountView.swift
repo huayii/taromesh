@@ -439,6 +439,7 @@ struct AccountView: View {
     private var roleText: String {
         switch account.role.lowercased() {
         case "vip": return "VIP"
+        case "enterprise": return L10n.t("Enterprise user")
         case "admin": return L10n.t("Administrator")
         case "system": return L10n.t("System")
         default: return account.role

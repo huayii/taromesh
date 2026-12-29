@@ -597,6 +597,13 @@ pub async fn verify_identity(
             warn!(status, body = %body, "绑定用户失败");
             // 4xx 是服务端对这份凭据的**明确否定**（不存在 / 已失效 /
             if (400..500).contains(&status) {
+                if crate::friendly_error::is_account_disabled(&body) {
+                    crate::startup_error::record(
+                        "registration",
+                        &crate::friendly_error::account_disabled(),
+                    );
+                    return;
+                }
                 let brief: String = body.trim().chars().take(160).collect();
                 crate::startup_error::record(
                     "registration",
@@ -648,7 +655,15 @@ pub async fn verify_identity(
             }
             Err(error) => warn!(%error, body = %body, "身份验证应答无法解析"),
         },
-        Ok((status, body)) => warn!(status, body = %body, "身份验证未通过"),
+        Ok((status, body)) => {
+            if crate::friendly_error::is_account_disabled(&body) {
+                crate::startup_error::record(
+                    "registration",
+                    &crate::friendly_error::account_disabled(),
+                );
+            }
+            warn!(status, body = %body, "身份验证未通过");
+        }
         Err(error) => warn!(%error, "身份验证请求失败"),
     }
     // 绑定校验完成后再拉一次品牌信息：Web Server 可按部署/用户下发定制的

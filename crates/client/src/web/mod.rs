@@ -124,6 +124,7 @@ pub async fn start(
                 "/api/router/packages",
                 get(api_router_packages).post(api_router_package_change),
             )
+            .route("/api/update/check", get(api_update_check))
             .route("/api/update/apply", post(api_update_apply));
     }
     let app = app
@@ -954,6 +955,87 @@ async fn api_router_diag(Json(body): Json<router::DiagInput>) -> Response {
 #[cfg(feature = "openwrt-web")]
 async fn api_router_packages() -> Response {
     json_result(router::packages_list().await)
+}
+
+/// OpenWrt 更新检查：调用设备上的 `taromesh-update check`，由脚本按本机
+/// 已安装版本和 CPU 架构查询更新入口并返回 JSON 清单。
+///
+/// 浏览器界面使用同源接口：OpenWrt 页面通常经 HTTP 局域网地址访问，
+/// 直连 HTTPS 更新站点会被 CORS 拦截，且浏览器无法可靠提供 opkg 架构。
+#[cfg(feature = "openwrt-web")]
+async fn api_update_check(State(state): State<WebState>) -> Response {
+    // 32 位 MIPS 目标没有 64 位原生原子操作；用 portable-atomic（原生平台零成本）。
+    use portable_atomic::{AtomicU64, Ordering};
+    static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
+    let script = PathBuf::from("/usr/sbin/taromesh-update");
+    if !script.is_file() {
+        return (
+            StatusCode::NOT_FOUND,
+            tr("The update script is not installed on this device"),
+        )
+            .into_response();
+    }
+    let check_file = std::env::temp_dir().join(format!(
+        "taromesh-update-check-{}-{}.json",
+        std::process::id(),
+        CHECK_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut command = tokio::process::Command::new(&script);
+    command
+        .arg("check")
+        .env("TAROMESH_UPDATE_CHECK_FILE", &check_file)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if let Some(path) = state.config_path.as_ref() {
+        command.env("TAROMESH_CONFIG", path);
+    }
+    let output = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        command.output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                tf(
+                    "Failed to start the updater: {error}",
+                    &[("error", &error.to_string())],
+                ),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            return (StatusCode::GATEWAY_TIMEOUT, tr("Update check timed out"))
+                .into_response();
+        }
+    };
+    let body = std::fs::read(&check_file);
+    let _ = std::fs::remove_file(&check_file);
+    if !output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if !stdout.is_empty() {
+            stdout
+        } else if !stderr.is_empty() {
+            stderr
+        } else {
+            format!("taromesh-update exited with {}", output.status)
+        };
+        return (StatusCode::BAD_GATEWAY, detail).into_response();
+    }
+    let Ok(body) = body else {
+        return (StatusCode::BAD_GATEWAY, tr("Update check returned no manifest"))
+            .into_response();
+    };
+    match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(manifest) => Json(manifest).into_response(),
+        Err(error) => {
+            tracing::warn!(%error, "更新检查清单不是有效 JSON");
+            (StatusCode::BAD_GATEWAY, tr("Invalid update check response")).into_response()
+        }
+    }
 }
 
 /// 后台执行 OpenWrt 自动更新脚本（下载/校验/opkg 安装，独立于数据面）。

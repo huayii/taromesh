@@ -38,6 +38,7 @@ import {
 } from "./connection.ts";
 import {
   checkBrowserUpdate,
+  checkDeviceUpdate,
   normalizeUpdateCheck,
   resolveUpdateBaseUrl,
   resolveWebsiteUrl,
@@ -354,10 +355,12 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
             const raw = await invokeTauri<string>("update_check");
             check = normalizeUpdateCheck(JSON.parse(raw), APP_VERSION);
           } else {
-            check = await checkBrowserUpdate(
-              resolveUpdateBaseUrl(config.auto_update_url),
-              APP_VERSION,
-            );
+            check = caps?.router
+              ? await checkDeviceUpdate(APP_VERSION)
+              : await checkBrowserUpdate(
+                  resolveUpdateBaseUrl(config.auto_update_url),
+                  APP_VERSION,
+                );
           }
           if (!check?.update_available) return;
           const version = check.latest_version ?? "";
@@ -740,7 +743,7 @@ function Main(props: { authEnabled: boolean; authUser: string; onLogout: () => v
         </div>
       ) : null}
       <p className="mt-3 text-center text-[10px] text-ink-300">
-        {brandName} v0.1.6
+        {brandName} v0.1.9
       </p>
     </aside>
   );
@@ -979,6 +982,19 @@ function MembershipBadge(props: {
   const base = compact
     ? "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium"
     : "inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium";
+  if (role === "enterprise") {
+    return (
+      <button
+        type="button"
+        onClick={onGoAccount}
+        className={`${base} bg-violet-100 text-violet-800 hover:bg-violet-200`}
+        title={t("Enterprise user")}
+      >
+        <Icon name="users" size={12} />
+        {t("Enterprise user")}
+      </button>
+    );
+  }
   if (role === "vip" || role === "admin" || role === "system") {
     const days = info?.vip_days_left;
     // 0/1 级都显示 1 颗星，2 级 2 颗星，以此类推。

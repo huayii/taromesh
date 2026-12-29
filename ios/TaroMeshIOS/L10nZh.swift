@@ -186,6 +186,7 @@ enum L10nZh {
         "Sign-in information is written to the local config and takes effect after the backend service restarts; the node registers under that account.":
             "登录信息写入本机配置，重启后台服务后生效；节点会注册到该账号下。",
         "Administrator": "管理员",
+        "Enterprise user": "企业用户",
         "System": "系统",
         "Advanced: identity recovery": "高级：身份恢复",
         "Reset local identity (reassign mesh ID)": "重置本机身份（重新分配组网 ID）",

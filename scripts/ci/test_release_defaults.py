@@ -28,6 +28,12 @@ class ReleaseDefaultsTests(unittest.TestCase):
         script = (ROOT / 'scripts/export-open-source.ps1').read_text(encoding='utf-8')
         self.assertNotIn("'wss://ws.taromesh.com/ws'     =", script)
 
+    def test_openwrt_web_update_seq_uses_portable_atomic64(self):
+        # mipsel_24kc 没有原生 64 位原子操作；OpenWrt 构建里必须用 portable_atomic。
+        src = (ROOT / 'crates/client/src/web/mod.rs').read_text(encoding='utf-8')
+        self.assertNotIn('use std::sync::atomic::{AtomicU64, Ordering};', src)
+        self.assertIn('use portable_atomic::{AtomicU64, Ordering};', src)
+
     def test_website_displays_psb_filing(self):
         src = (ROOT / 'taromesh-web/src/lib/site-config.ts').read_text(encoding='utf-8')
         self.assertIn('津公网安备12011202001333号', src)

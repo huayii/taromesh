@@ -193,4 +193,49 @@ export const ZH: Record<string, string> = {
   "Save branding": "保存品牌信息",
   "Marked as \"settings updated\" after saving: offline peers load it on next start; online VIP peers are told to restart immediately.":
     "保存后标记为「设置已更新」：离线 Peer 下次启动时加载；VIP 的在线 Peer 会被立即通知重启。",
+
+  // 列表分页 / 过滤 / 批量操作
+  "Total: {total}": "共 {total} 条",
+  "Rows per page": "每页条数",
+  Previous: "上一页",
+  Next: "下一页",
+  "Page {page} / {pages}": "第 {page} / {pages} 页",
+  All: "全部",
+  "Bound user": "绑定用户",
+  "Node type": "节点类型",
+  "Search all fields (supports * wildcard)": "全字段搜索（支持 * 通配符）",
+  "e.g. edge* or *Windows*": "例如 edge* 或 *Windows*",
+  "e.g. vip* or *@example.com": "例如 vip* 或 *@example.com",
+  "Clear filters": "清空筛选",
+  "Delete selected": "批量删除",
+  "Select all": "全选",
+  "Select {id}": "选择 {id}",
+  "No matching peers": "没有匹配的节点",
+  "Disable": "禁用",
+  "Enable": "启用",
+  "Disable selected": "批量禁用",
+  "Enable selected": "批量启用",
+  "Polling endpoint: /api/v1/peers (supports * wildcard filtering and pagination)":
+    "轮询接口：/api/v1/peers（支持 * 通配符过滤与分页）",
+  "Delete {count} selected peers? Online devices will be notified to clear sign-in information.":
+    "确认删除选中的 {count} 个节点？在线设备会被通知清除登录信息。",
+  "Disable user {account}? Online peers will be notified to restart immediately.":
+    "确认禁用用户 {account}？在线的关联节点会立即收到重启通知。",
+  "Delete {count} selected users? Their peer bindings will be removed too.":
+    "确认删除选中的 {count} 个用户？其 Peer 绑定会一并解除。",
+  "Disable {count} selected users? Their online peers will be notified to restart immediately.":
+    "确认禁用选中的 {count} 个用户？其在线节点会立即收到重启通知。",
+  "Bound peers per user (0 = unlimited)": "绑定用户数（0 = 不限）",
+  "no_user is fixed at 0 and cannot be modified": "no_user 固定为 0，不能修改",
+  // 用户角色 / 套餐类型
+  System: "系统",
+  Free: "Free 用户",
+  VIP: "VIP",
+  Enterprise: "企业用户",
+  Admin: "管理员",
+  "Enterprise user": "企业用户",
+  "Guest (no_user)": "游客 (no_user)",
+  "Free user (free_user)": "Free 用户 (free_user)",
+  "VIP user (vip_user)": "VIP 用户 (vip_user)",
+  "Enterprise user (enterprise_user)": "企业用户 (enterprise_user)",
 };

@@ -46,9 +46,10 @@ $excludePrefixes = @(
     "docs/internal/",
     ".opencode/",
     "scripts/e2e/",
-    "scripts/dev/",
+    "scripts/dev/",    
     "artifacts/",
     "dist/",
+    "migration/",
     "target/",
     "node_modules/",
     "certs/",
@@ -68,12 +69,16 @@ $excludeFiles = @(
     "scripts/deploy.openwrt.sh",
     "scripts/build.openwrt-rom.ps1",
     "scripts/relay-peer-ctl.sh",
+    "scripts/build-all.ps1",
     "scripts/migrate-reburn-to-nodedock.ps1",
     "scripts/migrate-reburn-to-nodedock.sh"
 )
 $excludeGlobs = @(
     "scripts/relay-*",
     "scripts/rdp-*-test.*",
+    "scripts/app-filing*",
+    "scripts/release-*",
+    "scripts/gen-*",
     # 本地临时脚本可能含签名/设备信息，不得进入公开树。
     ".tmp-*"
 )

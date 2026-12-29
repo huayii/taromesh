@@ -47,12 +47,40 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            log_update_failure(&action, &opts, &error);
             eprintln!(
                 "{}",
                 tf("Failed: {error}", &[("error", &error.to_string())])
             );
             ExitCode::FAILURE
         }
+    }
+}
+
+/// 更新/回滚失败时把错误追加到配置（或 root）旁边的 update-apply.log，
+/// 便于提权进程没有控制台时排查（尤其是 Windows 托盘后台启动）。
+fn log_update_failure(action: &str, opts: &Options, error: &str) {
+    if action != "apply" && action != "rollback" {
+        return;
+    }
+    let directory = opts
+        .config
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(|| opts.root.as_deref().and_then(Path::parent).map(Path::to_path_buf));
+    let Some(directory) = directory else {
+        return;
+    };
+    let path = directory.join("update-apply.log");
+    let line = format!("[{}] {action} failed: {error}\n", unix_now());
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -252,6 +280,28 @@ fn clean_stage(stage: &Path, root: &Path, keep: bool) {
     let _ = std::fs::remove_dir_all(stage);
 }
 
+/// 目录交换重试：Windows 上刚结束的 GUI/WebView2 进程、杀毒扫描可能短暂持有
+/// 目录句柄，单次 rename 会偶发 `拒绝访问 (os error 5)`。最多重试约 15 秒。
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let attempts = if cfg!(windows) { 60 } else { 1 };
+    let mut last_error = None;
+    for attempt in 0..attempts {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                let retryable = cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33));
+                last_error = Some(error);
+                if !retryable || attempt + 1 == attempts {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
 fn apply(opts: &Options) -> Result<(), String> {
     let root = opts
         .root
@@ -273,6 +323,7 @@ fn apply(opts: &Options) -> Result<(), String> {
             &[("path", &stage.display().to_string())],
         ));
     }
+    ensure_working_dir_outside(root);
     let config_path = opts
         .config
         .clone()
@@ -305,7 +356,12 @@ fn apply(opts: &Options) -> Result<(), String> {
         },
         Duration::from_secs(5),
     );
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        wait_for_process_exit("taromesh-tray.exe", Duration::from_secs(5));
+        // `client.exe --rdp-worker` 可能已脱离服务成为孤儿；按完整路径结束
+        // 安装目录里的所有 client.exe，避免锁住目录导致 rename 拒绝访问。
+        kill_processes_by_path(&root.join("service").join("client.exe"));
         std::thread::sleep(Duration::from_millis(800));
     }
 
@@ -357,7 +413,7 @@ fn apply(opts: &Options) -> Result<(), String> {
         .ok_or_else(|| tr("root has no directory name").to_owned())?;
     let ts = unix_now();
     let backup = parent.join(format!("{name}.update-backup-{ts}"));
-    if let Err(error) = std::fs::rename(root, &backup) {
+    if let Err(error) = rename_with_retry(root, &backup) {
         #[cfg(target_os = "macos")]
         if let Some(install) = &mac_app {
             rollback_macos_app(install);
@@ -368,9 +424,9 @@ fn apply(opts: &Options) -> Result<(), String> {
             &[("error", &error.to_string())],
         ));
     }
-    if let Err(error) = std::fs::rename(stage, root) {
+    if let Err(error) = rename_with_retry(stage, root) {
         // 换回旧目录，保持可用；stage 原样保留由调用方（或此处的默认清理）处理。
-        let _ = std::fs::rename(&backup, root);
+        let _ = rename_with_retry(&backup, root);
         #[cfg(target_os = "macos")]
         if let Some(install) = &mac_app {
             rollback_macos_app(install);
@@ -462,6 +518,7 @@ fn rollback(opts: &Options) -> Result<(), String> {
             &[("path", &backup.display().to_string())],
         ));
     }
+    ensure_working_dir_outside(root);
     let config_path = opts.config.clone().or_else(|| {
         let candidate = root.join(appconfig::CONFIG_FILE_NAME);
         candidate.exists().then_some(candidate)
@@ -483,6 +540,12 @@ fn rollback(opts: &Options) -> Result<(), String> {
         },
         Duration::from_secs(5),
     );
+    #[cfg(windows)]
+    {
+        wait_for_process_exit("taromesh-tray.exe", Duration::from_secs(5));
+        kill_processes_by_path(&root.join("service").join("client.exe"));
+        std::thread::sleep(Duration::from_millis(800));
+    }
 
     let parent = root
         .parent()
@@ -801,6 +864,76 @@ fn process_running(image: &str) -> bool {
     }
 }
 
+/// Windows 上如果进程的当前目录仍在安装目录内，`rename(root, backup)` 会因
+/// 目录被占用而拒绝访问。进入更新前先把工作目录切到临时目录（所有调用方
+/// ——托盘、GUI 回退、手动命令——都经过这里，一处修复全部生效）。
+fn ensure_working_dir_outside(root: &Path) {
+    if std::env::current_dir()
+        .ok()
+        .is_some_and(|cwd| cwd.starts_with(root))
+    {
+        let _ = std::env::set_current_dir(std::env::temp_dir());
+    }
+}
+
+/// 结束所有以指定可执行文件启动的进程（按完整路径匹配）。
+///
+/// Windows 上更新器停止服务后，`client.exe --rdp-worker` 孤儿进程仍可能
+/// 锁住安装目录（历史上就是它导致 0.1.4/0.1.6 自动更新拒绝访问）。
+#[cfg(windows)]
+fn kill_processes_by_path(executable: &Path) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    let target = executable
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_lowercase();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snapshot, &mut entry) == 0 {
+            CloseHandle(snapshot);
+            return;
+        }
+        loop {
+            let process = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                0,
+                entry.th32ProcessID,
+            );
+            if !process.is_null() {
+                let mut buffer = vec![0u16; 32 * 1024];
+                let mut length = buffer.len() as u32;
+                if QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) != 0 {
+                    let path = String::from_utf16_lossy(&buffer[..length as usize])
+                        .trim_start_matches(r"\\?\")
+                        .to_lowercase();
+                    if path == target {
+                        let _ = TerminateProcess(process, 1);
+                    }
+                }
+                CloseHandle(process);
+            }
+            if Process32NextW(snapshot, &mut entry) == 0 {
+                break;
+            }
+        }
+        CloseHandle(snapshot);
+    }
+}
+
 /// 结束托盘进程（它在 service/ 下，会锁住 exe）。
 fn kill_tray() {
     use std::process::Stdio;
@@ -829,7 +962,9 @@ fn terminate_gui(root: &Path) {
     {
         let _ = root;
         let _ = std::process::Command::new("taskkill")
-            .args(["/IM", "client-gui.exe", "/F"])
+            // /T 一并结束 WebView2 子进程：它们可能继承安装目录作为当前目录，
+            // 残留时会锁住目录导致后续 rename(root, backup) 拒绝访问。
+            .args(["/IM", "client-gui.exe", "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -849,13 +984,47 @@ fn terminate_gui(root: &Path) {
 /// 重启 GUI（绿色目录根下的 client-gui）；Windows 同时恢复刚被 updater
 /// 结束的管理员托盘，保证升级后托盘常驻（后续自动更新仍可走管理员通道）。
 fn relaunch_gui(root: &Path, config: Option<&Path>) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = config;
+        let gui = root.join("client-gui");
+        if !gui.exists() {
+            return;
+        }
+        // pkexec 启动的更新器是 root，环境被清空；必须切回桌面用户并带上
+        // 图形会话变量，否则新 GUI 初始化 GTK 时直接失败。旧版 updater 也用
+        // 这条路径，新 GUI 自己还会在启动时再兜底一次。
+        if desktop_launch::current_euid() == 0 {
+            if let Some(uid) = desktop_launch::invoking_user_uid() {
+                if let Err(error) = desktop_launch::launch_as_session_user(&gui, uid) {
+                    eprintln!("{}", tf("Failed to relaunch GUI: {error}", &[("error", error.as_str())]));
+                }
+                return;
+            }
+        }
+        let _ = std::process::Command::new(&gui)
+            .current_dir(std::env::temp_dir())
+            .spawn();
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
     let gui = if cfg!(windows) {
         root.join("client-gui.exe")
     } else {
         root.join("client-gui")
     };
     if gui.exists() {
-        let _ = std::process::Command::new(&gui).spawn();
+        // Windows 更新器以管理员运行；经 explorer 转交桌面 shell，让 GUI
+        // 以普通用户权限打开（直接 spawn 会留下管理员权限的界面）。
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(&gui).spawn();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::process::Command::new(&gui).spawn();
+        }
     }
     #[cfg(windows)]
     {
@@ -867,12 +1036,14 @@ fn relaunch_gui(root: &Path, config: Option<&Path>) {
             if let Some(path) = config {
                 command.arg("--config").arg(path);
             }
+            command.current_dir(std::env::temp_dir());
             let _ = command.spawn();
         }
     }
     #[cfg(not(windows))]
     {
         let _ = config;
+    }
     }
 }
 
@@ -1034,8 +1205,61 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("taromesh-updater-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&base)
+            .unwrap_or_else(|error| panic!("create temp dir {}: {error}", base.display()));
         base
+    }
+
+    /// 回归 0.1.6→0.1.7 Windows 更新失败：更新器继承的当前目录在安装目录
+    /// 内时，rename(root, backup) 会报“拒绝访问”。先切到临时目录后必须可交换。
+    #[cfg(windows)]
+    #[test]
+    fn working_dir_inside_root_is_moved_out_before_swap() {
+        let base = temp_base("cwd-root");
+        let root = base.join("TaroMesh");
+        let stage = base.join("TaroMesh.update");
+        let backup = base.join("TaroMesh.update-backup-test");
+        std::fs::create_dir_all(root.join("service")).unwrap();
+        std::fs::create_dir_all(stage.join("service")).unwrap();
+        std::fs::write(root.join("client-gui.exe"), b"old").unwrap();
+        std::fs::write(stage.join("client-gui.exe"), b"new").unwrap();
+        let old_cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&root).unwrap();
+        ensure_working_dir_outside(&root);
+        let after_cwd = std::env::current_dir().unwrap();
+        let moved_outside = !after_cwd.starts_with(&root);
+        let renamed = std::fs::rename(&root, &backup).is_ok();
+        std::env::set_current_dir(&old_cwd).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(moved_outside, "cwd should not stay inside install root: {after_cwd:?}");
+        assert!(renamed, "root directory should be renameable after leaving cwd");
+    }
+
+    /// 回归：GUI/WebView2 退出瞬间仍短暂持有安装目录时，单次 rename 会失败；
+    /// rename_with_retry 必须等到占用释放后完成交换，而不是直接报拒绝访问。
+    #[cfg(windows)]
+    #[test]
+    fn rename_retries_until_transient_directory_lock_is_released() {
+        let base = temp_base("rename-retry");
+        let root = base.join("TaroMesh");
+        let backup = base.join("TaroMesh.update-backup-test");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("client.exe"), b"x").unwrap();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping", "-n", "3", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .current_dir(&root)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let renamed = rename_with_retry(&root, &backup);
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            renamed.is_ok(),
+            "rename should succeed after transient lock releases: {renamed:?}"
+        );
     }
 
     #[test]

@@ -356,6 +356,7 @@ export const ZH: Record<string, string> = {
     "VIP 用户享有不限连接数等权益；到期后自动转为 Free",
   " · {days} days left": " · 剩余 {days} 天",
   "Free user": "Free 用户",
+  "Enterprise user": "企业用户",
   "Guest": "游客",
   "Expires: {time}": "到期时间：{time}",
   "Upgrade to VIP for unlimited connections, more publishing ports and custom branding.":
@@ -789,7 +790,7 @@ export const ZH: Record<string, string> = {
   "Publishing target (Server node Peer ID)": "发布目标（Server 节点 Peer ID）",
   "Choose an online Server or paste a Peer ID": "选择在线 Server 或粘贴 Peer ID",
   "Access domain (generated automatically by the server)": "访问域名（由服务器自动生成）",
-  "Entry port (0 = assigned by the server)": "入口端口（0 = 由服务器分配）",
+  "Entry port (assigned by the server)": "入口端口（由服务器分配）",
   "HTTP/HTTPS publishing does not need a public port: the server generates a unique ": "HTTP/HTTPS 发布不需要公网端口：服务器会生成唯一的",
   "<5-char code>.<base_domain>": "＜5 位短码＞.＜base_domain＞",
   " domain and reverse-proxies 80/443 to the local service port you fill in. TLS seen by the browser is terminated by the server; whether the local port is plain HTTP (e.g. 8080) or HTTPS (e.g. 8443) is detected automatically on first access.":

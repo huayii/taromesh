@@ -9,6 +9,22 @@
 
 export type PublishProto = "tcp" | "udp" | "http" | "https" | "ws" | "wss";
 
+/**
+ * 发布表单提交的入口端口：GUI 不允许手动修改。
+ * - 新建服务固定 0（由 Server 节点分配）；
+ * - 编辑既有服务时沿用原值（含迁移导入的旧服务）；
+ * - Web 协议固定 0。
+ * API 层仍接受调用方直接传入 remoteport，不受此函数限制。
+ */
+export function publishEntryPortForUi(
+  proto: string,
+  originalRemotePort?: number | null,
+): number {
+  if (isWebProto(proto)) return 0;
+  const port = originalRemotePort ?? 0;
+  return Number.isInteger(port) && port > 0 && port <= 65535 ? port : 0;
+}
+
 /** Web 发布：由 Server 的泛域名入口转发，不占用公网动态端口。 */
 export function isWebProto(proto: string): boolean {
   return proto === "http" || proto === "https" || proto === "ws" || proto === "wss";

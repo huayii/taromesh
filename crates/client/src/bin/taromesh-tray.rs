@@ -1041,6 +1041,7 @@ fn handle_tray_update(
         download.arg("--config").arg(path);
     }
     download.creation_flags(CREATE_NO_WINDOW);
+    download.current_dir(std::env::temp_dir());
     let output = download
         .output()
         .map_err(|error| format!("启动更新器下载失败: {error}"))?;
@@ -1051,7 +1052,14 @@ fn handle_tray_update(
     }
 
     let dir_for_log = dir.to_path_buf();
-    let updater_for_apply = updater.clone();
+    // 优先用刚下载的新更新器执行 apply：新版二进制在 stage→root 交换后
+    // 仍位于新安装目录，旧目录备份不会再被正在运行的自身 exe 锁住。
+    let staged_updater = stage.join("taromesh-updater.exe");
+    let updater_for_apply = if staged_updater.is_file() {
+        staged_updater
+    } else {
+        updater.clone()
+    };
     let root_for_apply = root.clone();
     let stage_for_apply = stage.clone();
     let config_for_apply = config_path.clone();
@@ -1060,7 +1068,7 @@ fn handle_tray_update(
         // 先让 IPC 响应回到 GUI，再关闭旧界面（否则 updater 要等它退出）。
         std::thread::sleep(std::time::Duration::from_millis(700));
         let _ = Command::new("taskkill")
-            .args(["/IM", "client-gui.exe", "/F"])
+            .args(["/IM", "client-gui.exe", "/T", "/F"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1076,6 +1084,7 @@ fn handle_tray_update(
             apply.arg("--config").arg(path);
         }
         apply.creation_flags(CREATE_NO_WINDOW);
+        apply.current_dir(std::env::temp_dir());
         match apply.spawn() {
             Ok(child) => tray_log(
                 &dir_for_log,

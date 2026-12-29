@@ -329,14 +329,19 @@ pub struct UserPolicy {
     pub stuns: Vec<StunServer>,
 }
 
-/// 把用户角色（`System`/`Free`/`VIP`/`Admin`）映射为策略接口的
+/// 把用户角色（`System`/`Free`/`VIP`/`Enterprise`/`Admin`）映射为策略接口的
 pub fn policy_user_type_for_role(role: &str) -> &'static str {
     match role.trim().to_ascii_lowercase().as_str() {
         "free" => "free_user",
         "vip" | "admin" | "system" => "vip_user",
+        "enterprise" => "enterprise_user",
         _ => "no_user",
     }
 }
+
+/// 控制面支持的全部套餐类型（策略设置页、Signal 缓存预热共用）。
+pub const POLICY_USER_TYPES: [&str; 4] =
+    ["no_user", "free_user", "vip_user", "enterprise_user"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayServer {
@@ -645,7 +650,7 @@ pub struct SignalRegisterRequest {
 /// Web Server → Signal 的策略变更事件：携带落盘后的**完整**策略，
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyUpdatedEvent {
-    /// 套餐名：`no_user` / `free_user` / `vip_user`。
+    /// 套餐名：`no_user` / `free_user` / `vip_user` / `enterprise_user`。
     pub user_type: String,
     pub policy: UserPolicy,
 }
@@ -1133,6 +1138,11 @@ mod tests {
         assert_eq!(policy_user_type_for_role(" admin "), "vip_user");
         assert_eq!(policy_user_type_for_role("System"), "vip_user");
         assert_eq!(policy_user_type_for_role("Free"), "free_user");
+        assert_eq!(policy_user_type_for_role("Enterprise"), "enterprise_user");
+        assert_eq!(
+            policy_user_type_for_role(" enterprise "),
+            "enterprise_user"
+        );
         assert_eq!(policy_user_type_for_role("root"), "no_user");
         assert_eq!(policy_user_type_for_role(""), "no_user");
     }

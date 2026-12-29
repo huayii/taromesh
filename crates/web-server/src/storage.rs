@@ -55,11 +55,15 @@ pub const SIGNAL_STATUS_OFFLINE: &str = "Offline";
 pub const ROLE_SYSTEM: &str = "System";
 pub const ROLE_FREE: &str = "Free";
 pub const ROLE_VIP: &str = "VIP";
+pub const ROLE_ENTERPRISE: &str = "Enterprise";
 pub const ROLE_ADMIN: &str = "Admin";
 
 /// 角色是否合法（创建用户时校验，拒绝列表之外的自由发挥值）。
 pub fn is_valid_role(role: &str) -> bool {
-    matches!(role, ROLE_SYSTEM | ROLE_FREE | ROLE_VIP | ROLE_ADMIN)
+    matches!(
+        role,
+        ROLE_SYSTEM | ROLE_FREE | ROLE_VIP | ROLE_ENTERPRISE | ROLE_ADMIN
+    )
 }
 
 /// 计算用户**此刻**生效的角色：VIP 到期后自动按 Free 处理。
@@ -362,6 +366,8 @@ impl Database {
             "ALTER TABLE users ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''",
             // VIP 有效期与「设置已变更」标记（需求 #3 / #7）。
             "ALTER TABLE users ADD COLUMN vip_expires_at INTEGER NOT NULL DEFAULT 0",
+            // 管理员禁用标记（1 = 禁用）。
+            "ALTER TABLE users ADD COLUMN disabled BIGINT NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN settings_updated_at INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(error) = sqlx::query(column).execute(&self.pool).await {
@@ -1026,7 +1032,7 @@ impl Database {
     pub async fn list_users(&self) -> Result<Vec<UserRow>> {
         Ok(sqlx::query_as::<_, UserRow>(
             "SELECT account, email, phone, role, vip_level, created_at, \
-             vip_expires_at, settings_updated_at FROM users ORDER BY account",
+             vip_expires_at, disabled, settings_updated_at FROM users ORDER BY account",
         )
         .fetch_all(&self.pool)
         .await?)
@@ -1035,7 +1041,7 @@ impl Database {
     pub async fn user_by_account(&self, account: &str) -> Result<Option<UserRow>> {
         Ok(sqlx::query_as::<_, UserRow>(
             "SELECT account, email, phone, role, vip_level, created_at, \
-             vip_expires_at, settings_updated_at FROM users WHERE account = $1",
+             vip_expires_at, disabled, settings_updated_at FROM users WHERE account = $1",
         )
         .bind(account)
         .fetch_optional(&self.pool)
@@ -1066,7 +1072,7 @@ impl Database {
     pub async fn user_by_email(&self, email: &str) -> Result<Option<UserRow>> {
         Ok(sqlx::query_as::<_, UserRow>(
             "SELECT account, email, phone, role, vip_level, created_at, \
-             vip_expires_at, settings_updated_at FROM users \
+             vip_expires_at, disabled, settings_updated_at FROM users \
              WHERE lower(email) = lower($1) AND email <> '' LIMIT 1",
         )
         .bind(email.trim())
@@ -1295,7 +1301,7 @@ impl Database {
         }
         Ok(sqlx::query_as::<_, UserRow>(
             "SELECT account, email, phone, role, vip_level, created_at, \
-             vip_expires_at, settings_updated_at FROM users WHERE token = $1",
+             vip_expires_at, disabled, settings_updated_at FROM users WHERE token = $1",
         )
         .bind(token)
         .fetch_optional(&self.pool)
@@ -1355,6 +1361,20 @@ impl Database {
             .execute(&self.pool)
             .await?
             .rows_affected();
+        Ok(affected > 0)
+    }
+
+    /// 设置/清除管理员禁用标记，同时刷新设置更新时间。
+    pub async fn set_user_disabled(&self, account: &str, disabled: bool, now: i64) -> Result<bool> {
+        let affected = sqlx::query(
+            "UPDATE users SET disabled = $1, settings_updated_at = $2 WHERE account = $3",
+        )
+        .bind(i64::from(disabled))
+        .bind(now)
+        .bind(account)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
         Ok(affected > 0)
     }
 
@@ -1629,6 +1649,16 @@ impl Database {
         .bind(peer_id)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// 删除某 Peer 名下登记的全部被动服务（管理员删除节点时清理）。
+    pub async fn delete_peer_services(&self, peer_id: &str) -> Result<u64> {
+        let affected = sqlx::query("DELETE FROM peer_services WHERE peer_id = $1")
+            .bind(peer_id)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected)
     }
 
     /// 按服务 ID 查询注册记录（访客侧路由解析用）。
@@ -2579,6 +2609,15 @@ mod tests {
         assert_eq!(users[0].role, ROLE_VIP);
         assert_eq!(users[0].vip_level, 3);
         assert_eq!(users[0].created_at, 1_700_000_000);
+        assert_eq!(users[0].disabled, 0, "新用户默认启用");
+        assert!(db.set_user_disabled("alice", true, 1_700_000_005).await?);
+        assert_eq!(
+            db.user_by_account("alice").await?.expect("alice").disabled,
+            1
+        );
+        assert!(!db.set_user_disabled("ghost", true, 1_700_000_006).await?);
+        assert!(db.set_user_disabled("alice", false, 1_700_000_007).await?);
+        assert!(db.set_user_disabled("alice", true, 1_700_000_008).await?);
 
         // token 查人：命中 / 未命中 / 空串（空 token 永远查不到，防误绑全空凭据）。
         assert_eq!(

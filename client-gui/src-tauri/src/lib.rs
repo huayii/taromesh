@@ -762,6 +762,7 @@ async fn update_apply() -> Result<String, String> {
     if let Some(config) = config_path() {
         download.arg("--config").arg(config);
     }
+    download.current_dir(std::env::temp_dir());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -777,8 +778,22 @@ async fn update_apply() -> Result<String, String> {
         return Err("下载更新失败（详见服务日志）".to_owned());
     }
 
-    // 2) 提权应用。提权失败（如用户取消 UAC/polkit）时更新器还没接手
-    if let Err(error) = run_updater_elevated(&updater, &root, &stage, config_path().as_deref()) {
+    // 2) 提权应用。优先用 stage 里的新更新器（Windows/Linux 绿色 zip 根目录
+    // 自带），这样交换后运行中的 exe 属于新目录，旧目录备份可正常删除。
+    let staged_updater = stage.join(if cfg!(windows) {
+        "taromesh-updater.exe"
+    } else {
+        "taromesh-updater"
+    });
+    let apply_updater = if staged_updater.is_file() {
+        staged_updater
+    } else {
+        updater.clone()
+    };
+    // 提权失败（如用户取消 UAC/polkit）时更新器还没接手
+    if let Err(error) =
+        run_updater_elevated(&apply_updater, &root, &stage, config_path().as_deref())
+    {
         if !keep_update_files() {
             let _ = std::fs::remove_dir_all(&stage);
         }
@@ -844,6 +859,7 @@ fn run_updater_elevated(
                 .collect()
         };
         let program = wide(&updater.to_string_lossy());
+        let directory = wide(&std::env::temp_dir().to_string_lossy());
         // 路径参数各自加引号。
         let params = args
             .iter()
@@ -864,7 +880,7 @@ fn run_updater_elevated(
                 verb.as_ptr(),
                 program.as_ptr(),
                 params.as_ptr(),
-                std::ptr::null_mut(),
+                directory.as_ptr(),
                 SW_SHOWNORMAL,
             )
         };
@@ -1769,6 +1785,19 @@ mod stale_gui_tests {
 
 /// 启动 GUI。
 pub fn run() {
+    // Linux 兼容旧版 updater：旧 updater 由 pkexec 拉起新 GUI 时是 root 且
+    // 没有 DISPLAY/WAYLAND_DISPLAY（GTK 会直接初始化失败）；新 GUI 在这里
+    // 自动切回调用者桌面用户并带着会话环境重新启动自己。
+    #[cfg(target_os = "linux")]
+    if desktop_launch::should_relaunch_current_exe() {
+        match desktop_launch::relaunch_current_exe() {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("以桌面用户重新启动 GUI 失败: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     // 卸载辅助（CLI，不启动界面）：
     #[cfg(target_os = "macos")]
     {
@@ -2590,6 +2619,7 @@ fn run_installer_elevated(
                 .collect()
         };
         let program = wide(&installer.to_string_lossy());
+        let directory = wide(&std::env::temp_dir().to_string_lossy());
         // 参数里带路径，必须整体加引号。
         let mut arguments = format!("{action} \"{}\"", dir.to_string_lossy());
         for arg in extra {
@@ -2604,7 +2634,7 @@ fn run_installer_elevated(
                 verb.as_ptr(),
                 program.as_ptr(),
                 arguments.as_ptr(),
-                std::ptr::null_mut(),
+                directory.as_ptr(),
                 SW_SHOWNORMAL,
             )
         };

@@ -41,9 +41,36 @@ fn os_name() -> &'static str {
     } else if cfg!(target_os = "android") {
         "Android"
     } else if cfg!(target_os = "linux") {
-        "Linux"
+        linux_os_name()
     } else {
         std::env::consts::OS
+    }
+}
+
+fn linux_os_name() -> &'static str {
+    let has_openwrt_release = std::path::Path::new("/etc/openwrt_release").is_file();
+    let os_release = std::fs::read_to_string("/etc/os-release").ok();
+    classify_linux_os(has_openwrt_release, os_release.as_deref())
+}
+
+/// Linux 上区分 OpenWrt；否则管理端会把它和普通 Linux 设备混在一起。
+fn classify_linux_os(has_openwrt_release: bool, os_release: Option<&str>) -> &'static str {
+    let os_release_is_openwrt = os_release.is_some_and(|text| {
+        text.lines().any(|line| {
+            let Some((key, value)) = line.split_once('=') else {
+                return false;
+            };
+            key.trim() == "ID"
+                && value
+                    .trim()
+                    .trim_matches(|ch| ch == '\"' || ch == '\'')
+                    .eq_ignore_ascii_case("openwrt")
+        })
+    });
+    if has_openwrt_release || os_release_is_openwrt {
+        "OpenWrt"
+    } else {
+        "Linux"
     }
 }
 
@@ -352,5 +379,34 @@ mod tests {
         );
         assert_eq!(normalize_mac("00:00:00:00:00:00"), None);
         assert_eq!(normalize_mac("not-a-mac"), None);
+    }
+
+    #[test]
+    fn openwrt_is_reported_separately_from_plain_linux() {
+        // 文件存在即 OpenWrt（OpenWrt 固件均有 /etc/openwrt_release）。
+        for os_release in [None, Some(""), Some("ID=debian\n")] {
+            assert_eq!(classify_linux_os(true, os_release), "OpenWrt");
+        }
+        // 没有该文件时也能从 os-release 的 ID 识别（兼容不同构建）。
+        for os_release in [
+            "ID=openwrt",
+            "NAME=\"OpenWrt\"\nID=openwrt\n",
+            "ID='OpenWrt'",
+            "ID=\"OPENWRT\"",
+            " # comment\n ID = openwrt \n",
+        ] {
+            assert_eq!(classify_linux_os(false, Some(os_release)), "OpenWrt");
+        }
+        // 其它发行版、以及只在 NAME/DESCRIPTION 里出现 OpenWrt 的文本都不能误判。
+        for os_release in [
+            "",
+            "ID=debian\n",
+            "ID=ubuntu\n",
+            "NAME=OpenWrt\n",
+            "ID=openwrt-like\n",
+        ] {
+            assert_eq!(classify_linux_os(false, Some(os_release)), "Linux");
+        }
+        assert_eq!(classify_linux_os(false, None), "Linux");
     }
 }

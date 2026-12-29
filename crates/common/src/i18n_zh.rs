@@ -86,6 +86,14 @@ pub(crate) fn lookup(message: &str) -> Option<&'static str> {
         // Signal / Web Server HTTP
         "Internal APIs require a valid X-Internal-Token" => "内部接口需要有效的 X-Internal-Token",
         "Invalid username or password" => "用户名或密码错误",
+        "Account is disabled" => "账号已被禁用",
+        "Enterprise user" => "企业用户",
+        "User {account} has reached the bound peer limit ({max}); unbind an idle peer or upgrade the plan" => {
+            "用户 {account} 已达到绑定节点上限（{max}），请解绑闲置节点或升级套餐"
+        }
+        "This account has been disabled by the administrator. Please contact the service provider." => {
+            "该账号已被管理员禁用，请联系服务提供商。"
+        }
         "Not signed in or the session has expired" => "未登录或会话已过期",
         "Administrator privileges required" => "需要管理员权限",
         "peer_id cannot be empty" => "peer_id 不能为空",

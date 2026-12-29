@@ -5,6 +5,7 @@ import { t } from "../i18n";
 import type { AppConfig } from "../types";
 import {
   checkBrowserUpdate,
+  checkDeviceUpdate,
   normalizeUpdateCheck,
   resolveUpdateBaseUrl,
   type UpdateCheck,
@@ -14,7 +15,7 @@ import {
  * 软件更新面板：显示当前版本、检查是否有新版本，并按平台处理「更新」。
  *
  * - 桌面（Tauri）：调用 `taromesh-updater`（check/download/apply）；
- * - 浏览器（OpenWrt 无头 Web 版）：请求更新入口 `/api/v1/update/check`，
+ * - 浏览器（OpenWrt 无头 Web 版）：请求设备同源接口 `/api/update/check`，
  *   有新版时调用守护进程 `/api/update/apply` 在后台执行 `taromesh-update apply`。
  *
  * 更新是旁路操作，不触碰数据面（见 AGENTS.md 传输效率红线）。
@@ -39,7 +40,9 @@ export default function UpdatePanel(props: {
 
   const checkBrowser = async () => {
     const base = resolveUpdateBaseUrl(props.config?.auto_update_url);
-    const parsed = await checkBrowserUpdate(base, props.version);
+    const parsed = props.canApplyBrowserUpdate
+      ? await checkDeviceUpdate(props.version)
+      : await checkBrowserUpdate(base, props.version);
     if (!parsed) {
       setInfo(null);
       setDownloadUrl(null);

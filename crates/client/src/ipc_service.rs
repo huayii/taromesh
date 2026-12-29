@@ -2469,6 +2469,9 @@ async fn login_user(inner: &Arc<Inner>, account: &str, password: &str) -> IpcRes
         .unwrap_or(tr("Login failed"))
         .to_owned();
     if !(200..300).contains(&status) {
+        if crate::friendly_error::is_account_disabled(&message) {
+            return Err(crate::friendly_error::account_disabled());
+        }
         return Err(message);
     }
     let bound = parsed
@@ -3592,6 +3595,20 @@ mod tests {
         }
         assert!(normalize_publish("web", "smtp", "127.0.0.1", 25, "peer-b", 0).is_err());
         assert!(normalize_publish("web", "", "127.0.0.1", 25, "peer-b", 0).is_err());
+    }
+
+    /// 入口端口只是 GUI 不提供编辑；IPC API 仍必须保留调用方显式指定的端口
+    /// （旧设备迁移与「经我发布」修改都依赖它）。
+    #[test]
+    fn normalize_publish_preserves_api_supplied_entry_port() {
+        for proto in ["tcp", "udp"] {
+            for port in [0_u16, 1, 20000, 65535] {
+                let (_, _, _, _, _, remoteport) =
+                    normalize_publish("legacy-service", proto, "127.0.0.1", 8080, "peer-b", port)
+                        .unwrap_or_else(|error| panic!("{proto} 发布应被接受: {error}"));
+                assert_eq!(remoteport, port, "API 指定的入口端口必须原样保留");
+            }
+        }
     }
 
     /// WS/WSS 与 HTTP/HTTPS 一样可以绑定自定义域名；tcp/udp 一律拒绝。

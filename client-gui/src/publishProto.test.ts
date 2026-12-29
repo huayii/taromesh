@@ -10,6 +10,7 @@ import {
   isTlsWebProto,
   isWebProto,
   publishProtoOptions,
+  publishEntryPortForUi,
   webDefaultPort,
 } from "./publishProto.ts";
 
@@ -52,4 +53,22 @@ test("editing an existing ws/wss service keeps its option when the switch is off
   assert.deepEqual(publishProtoOptions(false, "ws"), ["tcp", "udp", "http", "https", "ws"]);
   assert.deepEqual(publishProtoOptions(false, "wss"), ["tcp", "udp", "http", "https", "wss"]);
   assert.deepEqual(publishProtoOptions(false, "http"), ["tcp", "udp", "http", "https"]);
+});
+
+/** GUI 只能让服务器分配入口端口；编辑既有服务必须原样带回（迁移设备设置的端口不能丢）。 */
+test("publish form never changes entry port except preserving an existing one", () => {
+  for (const proto of ["tcp", "udp"]) {
+    assert.equal(publishEntryPortForUi(proto), 0);
+    assert.equal(publishEntryPortForUi(proto, null), 0);
+    assert.equal(publishEntryPortForUi(proto, 0), 0);
+    for (const port of [1, 80, 20000, 65535]) {
+      assert.equal(publishEntryPortForUi(proto, port), port);
+    }
+    for (const invalid of [-1, 65536, 1.5, Number.NaN]) {
+      assert.equal(publishEntryPortForUi(proto, invalid), 0);
+    }
+  }
+  for (const proto of ["http", "https", "ws", "wss"]) {
+    assert.equal(publishEntryPortForUi(proto, 20000), 0);
+  }
 });

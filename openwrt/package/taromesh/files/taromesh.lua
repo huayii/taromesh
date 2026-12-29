@@ -32,13 +32,13 @@ end
 --
 -- 优先级与守护进程一致（crates/client/src/daemon.rs）：
 --   环境变量 TAROMESH_WEB_LISTEN > config.ini 的 [Web] listen > 7081
--- init 脚本会把 TAROMESH_WEB_LISTEN 写在 procd_set_param env 里，且 ROM 固件
--- 注入的是 0.0.0.0:80；如果这里写死 7081，点菜单会跳到没人监听的端口。
+-- 定制固件把 config.ini 的 [Web] listen 设为 0.0.0.0:80（标准 ipk 仍为 7081）；
+-- 旧固件也可能在 init 里注入地址。因此这里先读 env，再回退读 config.ini。
 function web_port()
 	local fs = require "nixio.fs"
 	local port
 
-	-- 1) /etc/init.d/taromesh 里的 TAROMESH_WEB_LISTEN=0.0.0.0:80
+	-- 1) 旧固件可能在 /etc/init.d/taromesh 里写 TAROMESH_WEB_LISTEN（兼容读取）
 	local init = "/etc/init.d/taromesh"
 	if fs.access(init) then
 		local fh = io.open(init, "r")

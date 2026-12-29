@@ -32,6 +32,9 @@ fn contact_hint() -> String {
 
 /// 注册被服务端拒绝时的友好文案。
 pub fn registration_rejected(reason: &str, retriable: bool) -> String {
+    if !retriable && is_account_disabled(reason) {
+        return account_disabled();
+    }
     let contact = contact_hint();
     if retriable {
         tf(
@@ -46,8 +49,24 @@ pub fn registration_rejected(reason: &str, retriable: bool) -> String {
     }
 }
 
+/// 服务端是否返回了"账号已被管理员禁用"（中英文都识别）。
+pub fn is_account_disabled(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("account is disabled")
+        || message.contains("账号已被禁用")
+        || message.contains("用户已被禁用")
+        || message.contains("用户已禁用")
+}
+
+/// 账号被禁用时统一展示给各端客户端的友好文案。
+pub fn account_disabled() -> String {
+    tr("This account has been disabled by the administrator. Please contact the service provider.").to_owned()
+}
+
 /// 经信令中转请求被拒绝时的友好文案（HTTP 非 2xx）。
 pub fn relay_error(status: u16, body: &str) -> String {
+    if is_account_disabled(body) {
+        return account_disabled();
+    }
     let contact = contact_hint();
     // 连接未注册：注册被拒/被顶替后的典型残留状态。
     if status == 403 && body.contains("未注册的连接不能发起中转请求") {
@@ -105,5 +124,21 @@ mod tests {
         );
         let unknown = relay_error(500, "boom");
         assert!(unknown.contains("HTTP 500"), "{unknown}");
+    }
+
+    #[test]
+    fn disabled_account_is_reported_clearly() {
+        let rejected = registration_rejected("Account is disabled", false);
+        assert!(
+            rejected.contains("disabled") || rejected.contains("禁用"),
+            "{rejected}"
+        );
+        let bound = relay_error(403, r#"{"message":"账号已被禁用"}"#);
+        assert!(
+            bound.contains("disabled") || bound.contains("禁用"),
+            "{bound}"
+        );
+        assert!(is_account_disabled("account is disabled"));
+        assert!(!is_account_disabled("invalid token"));
     }
 }

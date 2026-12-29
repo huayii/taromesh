@@ -10,6 +10,7 @@ import {
   DEFAULT_UPDATE_BASE_URL,
   DEFAULT_WEBSITE_URL,
   checkBrowserUpdate,
+  checkDeviceUpdate,
   downloadClientUrl,
   isMandatoryUpdate,
   normalizeUpdateCheck,
@@ -82,6 +83,7 @@ function mockResponse(status: number, body: unknown): Response {
     ok: status >= 200 && status < 300,
     status,
     json: async () => body,
+    text: async () => (typeof body === "string" ? body : JSON.stringify(body)),
   } as Response;
 }
 
@@ -163,4 +165,39 @@ test("browser update check continues to the next platform when the first has no 
   assert.equal(calls.length, 2);
   assert.equal(check?.latest_version, "0.3.0");
   assert.equal(check?.mandatory, true);
+});
+
+test("device update check uses the same-origin backend with the installed architecture", async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(url), init });
+    return mockResponse(200, {
+      update_available: true,
+      latest_version: "0.2.0",
+      min_version: "0.1.6",
+      url: "https://github.com/huayii/taromesh/releases/download/v0.2.0/openwrt.ipk",
+    });
+  }) as unknown as typeof fetch;
+  const check = await checkDeviceUpdate("0.1.5", { fetchImpl });
+  assert.deepEqual(calls.map((call) => call.url), ["/api/update/check"]);
+  assert.equal(check?.latest_version, "0.2.0");
+  assert.equal(check?.mandatory, true);
+});
+
+test("device update check maps latest and backend errors to the existing failure messages", async () => {
+  const latestFetch = (async () =>
+    mockResponse(200, { update_available: false })) as unknown as typeof fetch;
+  assert.equal(await checkDeviceUpdate("0.1.5", { fetchImpl: latestFetch }), null);
+
+  const offlineFetch = (async () => {
+    throw new Error("Failed to fetch");
+  }) as unknown as typeof fetch;
+  await assert.rejects(() => checkDeviceUpdate("0.1.5", { fetchImpl: offlineFetch }), /Failed to fetch/);
+
+  const errorFetch = (async () =>
+    mockResponse(502, "upstream unavailable")) as unknown as typeof fetch;
+  await assert.rejects(
+    () => checkDeviceUpdate("0.1.5", { fetchImpl: errorFetch }),
+    /upstream unavailable/,
+  );
 });

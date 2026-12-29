@@ -172,3 +172,46 @@ export async function checkBrowserUpdate(
     }),
   );
 }
+
+function updateCheckFailure(error: string): Error {
+  return new Error(
+    t("Failed: {error}", {
+      error: t("Failed to check for updates: {error}", { error }),
+    }),
+  );
+}
+
+/**
+ * 设备端同源更新检查（OpenWrt）：由守护进程按本机安装的版本和 CPU 架构查询，
+ * 浏览器不再跨域直连更新站点（会被 CORS 拦截，且浏览器无法可靠提供 `arch`）。
+ */
+export async function checkDeviceUpdate(
+  currentVersion: string,
+  options?: { fetchImpl?: typeof fetch },
+): Promise<UpdateCheck | null> {
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  let response: Response;
+  try {
+    response = await fetchImpl("/api/update/check");
+  } catch (error) {
+    throw updateCheckFailure(
+      t("Update check request failed: {error}", { error: errorMessage(error) }),
+    );
+  }
+  if (!response.ok) {
+    const detail = (await response.text().catch(() => "")).trim();
+    throw updateCheckFailure(
+      detail || t("Update check returned HTTP {code}", { code: response.status }),
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = await response.json();
+  } catch (error) {
+    throw updateCheckFailure(
+      t("Failed to parse the update manifest: {error}", { error: errorMessage(error) }),
+    );
+  }
+  const check = normalizeUpdateCheck(parsed, currentVersion);
+  return check.update_available ? check : null;
+}

@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import com.taromesh.client.core.I18n
 import com.taromesh.client.data.PublishService
 import com.taromesh.client.data.ServerInfo
+import com.taromesh.client.data.publishEntryPortForUi
 
 /**
  * 内网穿透页：把手机本机（或手机所在局域网）的 TCP/UDP/HTTP 端口发布到
@@ -258,7 +259,7 @@ private fun PublishEditorDialog(
     var localAddr by remember { mutableStateOf(initial?.localAddr?.ifEmpty { "127.0.0.1" } ?: "127.0.0.1") }
     var localPort by remember { mutableStateOf(initial?.localPort?.toString().orEmpty()) }
     var remotePeer by remember { mutableStateOf(initial?.remotePeerId.orEmpty()) }
-    var remotePort by remember { mutableStateOf(initial?.remotePort?.toString().orEmpty()) }
+    val entryPort = publishEntryPortForUi(proto, initial?.remotePort)
     // WS/WSS 默认隐藏：与桌面端一致，[Publish] show_advanced_protocols=1 才放出。
     // 编辑既有 WS/WSS 服务时即使开关关闭也要保留它自己那一项。
     val protos = buildList {
@@ -352,11 +353,11 @@ private fun PublishEditorDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
-                    value = remotePort,
-                    onValueChange = { remotePort = it.filter(Char::isDigit).take(5) },
-                    label = { Text(I18n.t("Public port (0 = auto-assign)")) },
+                    value = entryPort.toString(),
+                    onValueChange = {},
+                    readOnly = true,
+                    label = { Text(I18n.t("Entry port (assigned by the server)")) },
                     singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -371,7 +372,7 @@ private fun PublishEditorDialog(
                         localAddr.trim(),
                         localPort.toIntOrNull() ?: 0,
                         remotePeer.trim(),
-                        remotePort.toIntOrNull() ?: 0,
+                        entryPort,
                     )
                 },
                 enabled = !busy && name.isNotBlank() && localPort.toIntOrNull() != null &&

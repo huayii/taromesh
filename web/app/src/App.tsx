@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { errorMessage, fetchJson, getMyProfile, onSessionExpired, postJson } from './api'
+import { errorMessage, fetchJson, getMyProfile, onSessionExpired, postJson, putJson } from './api'
 import {
   isAdminRole,
   logout as clearSession,
@@ -11,6 +11,7 @@ import type {
   CommandLogEntry,
   CommandModalState,
   CommandResult,
+  MaxPeersResponse,
   Peer,
   PolicyKind,
   PolicyResponse,
@@ -30,7 +31,7 @@ import CommandModal from './components/CommandModal'
 import LoginPage from './components/LoginPage'
 import { t } from './i18n'
 
-const POLICY_KINDS: PolicyKind[] = ['no_user', 'free_user', 'vip_user']
+const POLICY_KINDS: PolicyKind[] = ['no_user', 'free_user', 'vip_user', 'enterprise_user']
 
 /**
  * 门禁状态：
@@ -43,11 +44,12 @@ type AuthState =
   | { status: 'anonymous'; notice: string }
   | { status: 'authenticated'; session: AuthSession; warning: string }
 
-// 出厂默认不限速（rate_limit_kbps=null）；no_user 100 连接、free_user 200、vip_user 0=不限。
+// 出厂默认不限速（rate_limit_kbps=null）；no_user 100 连接、free_user 200、vip/enterprise 0=不限。
 const DEFAULT_POLICIES: Record<PolicyKind, PolicyState> = {
-  no_user: { max_connections: 100, max_publish_ports: 1, rate_limit_kbps: null, relays: [], stuns: [] },
-  free_user: { max_connections: 200, max_publish_ports: 2, rate_limit_kbps: null, relays: [], stuns: [] },
-  vip_user: { max_connections: 0, max_publish_ports: 0, rate_limit_kbps: null, relays: [], stuns: [] },
+  no_user: { max_connections: 100, max_publish_ports: 1, max_peers: 0, rate_limit_kbps: null, relays: [], stuns: [] },
+  free_user: { max_connections: 200, max_publish_ports: 2, max_peers: 5, rate_limit_kbps: null, relays: [], stuns: [] },
+  vip_user: { max_connections: 0, max_publish_ports: 0, max_peers: 10, rate_limit_kbps: null, relays: [], stuns: [] },
+  enterprise_user: { max_connections: 0, max_publish_ports: 0, max_peers: 0, rate_limit_kbps: null, relays: [], stuns: [] },
 }
 
 const COMMAND_LABELS: Record<CommandKind, string> = {
@@ -205,6 +207,19 @@ export default function App() {
       }
 
       try {
+        const data = await fetchJson<MaxPeersResponse>('/api/v1/policy/max-peers')
+        setPolicies(prev => ({
+          ...prev,
+          no_user: { ...prev.no_user, max_peers: data.no_user ?? 0 },
+          free_user: { ...prev.free_user, max_peers: data.free_user ?? 5 },
+          vip_user: { ...prev.vip_user, max_peers: data.vip_user ?? 10 },
+          enterprise_user: { ...prev.enterprise_user, max_peers: data.enterprise_user ?? 0 },
+        }))
+      } catch {
+        /* 保留上一次快照 */
+      }
+
+      try {
         const data = await fetchJson<unknown>('/api/v1/users')
         setUsers(prev => (Array.isArray(data) ? (data as User[]) : prev))
       } catch {
@@ -272,6 +287,11 @@ export default function App() {
           stuns: (data.policy.stuns || []).map(s => ({ url: s.url })),
         },
       }))
+      if (kind !== 'no_user') {
+        const maxPeers = Math.max(0, Math.floor(Number(policies[kind].max_peers) || 0))
+        await putJson('/api/v1/policy/max-peers', { user_type: kind, max_peers: maxPeers })
+        setPolicies(prev => ({ ...prev, [kind]: { ...prev[kind], max_peers: maxPeers } }))
+      }
     } catch (error) {
       console.error('保存策略失败', error)
     }
@@ -286,6 +306,36 @@ export default function App() {
       )
     } catch (error) {
       console.error('断开失败', error)
+    }
+  }
+
+  async function batchDeletePeers(peerIds: string[]) {
+    if (!isAdmin) return
+    try {
+      await postJson('/api/v1/peers/batch-delete', { peer_ids: peerIds })
+      await poll()
+    } catch (error) {
+      console.error('批量删除节点失败', error)
+    }
+  }
+
+  async function batchDeleteUsers(accounts: string[]) {
+    if (!isAdmin) return
+    try {
+      await postJson('/api/v1/users/batch-delete', { accounts })
+      await poll()
+    } catch (error) {
+      console.error('批量删除用户失败', error)
+    }
+  }
+
+  async function setUsersDisabled(accounts: string[], disabled: boolean) {
+    if (!isAdmin) return
+    try {
+      await postJson(disabled ? '/api/v1/users/disable' : '/api/v1/users/enable', { accounts })
+      await poll()
+    } catch (error) {
+      console.error(disabled ? '禁用用户失败' : '启用用户失败', error)
     }
   }
 
@@ -431,15 +481,24 @@ export default function App() {
         <PeersSection
           visible={currentNav?.tab === 'peers'}
           canWrite={canManagePeers}
+          canDelete={isAdmin}
           peers={peers}
           onDisconnect={disconnectPeer}
           onOpenCommand={openCommandModal}
+          onBatchDelete={batchDeletePeers}
         />
         {isAdmin ? (
           <SignalsSection visible={activeTab === 'signals'} canWrite signals={signals} poll={poll} />
         ) : null}
         {isAdmin ? (
-          <UsersSection visible={activeTab === 'users'} canWrite users={users} poll={poll} />
+          <UsersSection
+            visible={activeTab === 'users'}
+            canWrite
+            users={users}
+            poll={poll}
+            onBatchDelete={batchDeleteUsers}
+            onSetDisabled={setUsersDisabled}
+          />
         ) : null}
         {!isAdmin ? <ProfileSection visible={activeTab === 'profile'} /> : null}
         {isAdmin ? (

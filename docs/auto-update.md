@@ -19,7 +19,7 @@ TAROMESH 全平台（Windows / Linux / macOS / iOS / Android / OpenWrt）的自�
 | 平台 | 启动自动检查 | 强制更新（当前版本 < `min_version`）行为 |
 |---|---|---|
 | Windows / Linux / macOS | GUI 启动后异步调用 `taromesh-updater check` | 自动后台触发 `taromesh-updater download/apply`（下载→SHA-256→原子替换→重启服务；提权按平台弹 UAC/polkit/osascript） |
-| OpenWrt | 管理界面启动后异步请求更新入口 | 自动调用守护进程 `POST /api/update/apply` 在后台执行 `taromesh-update apply`（下载 ipk → SHA-256 → `opkg install` → 重启服务） |
+| OpenWrt | 管理界面启动后异步请求守护进程同源接口 `GET /api/update/check`（由设备上的 `taromesh-update check` 按实际 opkg 架构/版本查询） | 自动调用守护进程 `POST /api/update/apply` 在后台执行 `taromesh-update apply`（下载 ipk → SHA-256 → `opkg install` → 重启服务） |
 | Android | App 启动后异步 `UpdateManager.check` | 醒目且不可忽略的更新对话框，引导「立即更新」（下载 APK → Rust 校验 SHA-256 → 系统安装器侧载）或打开官网下载页 |
 | iOS | App 启动后异步 `UpdateManager.check` | 醒目更新提示，引导跳转清单链接（App Store/下载链接），缺失时回落官网下载页；**无法自更新** |
 
@@ -175,12 +175,31 @@ GUI 进程，避免 Windows 回退流程因 `client-gui.exe` 锁住安装目录�
 以及 Linux/macOS 更新完成后旧窗口仍显示旧版本。Linux 新版 GUI 启动时还会
 结束同安装路径的旧版本残留进程（兼容 `update-backup`/`(deleted)` 路径）。
 
+0.1.6→0.1.7 实测补充：
+
+- **Windows**：如果更新器（或拉起它的管理员托盘）当前目录仍在安装目录内，
+  `rename(root, backup)` 会报 `拒绝访问 (os error 5)`；0.1.8 起 `apply`/`rollback`
+  先把工作目录切到系统临时目录，并按完整路径结束安装目录里的 `client.exe`
+  （覆盖孤儿 `--rdp-worker`）与旧托盘后再交换。新托盘/GUI 优先用 stage 中刚下载的
+  新 `taromesh-updater.exe` 执行 apply，交换后运行中的 exe 属于新目录，旧目录备份
+  不会再被自身锁住。
+- **Linux**：pkexec 启动的更新器是 root 且环境被清空，旧版直接 spawn
+  `/opt/taromesh/client-gui` 会因 GTK 初始化失败而无法自动重开。新版 updater
+  通过 `PKEXEC_UID` 找到桌面用户，读取其图形会话环境并用 `setpriv` 以该用户启动
+  GUI；新 GUI 启动时也会自检，若被旧版 updater 以 root 拉起则先切回桌面用户重新
+  启动自己，因此 0.1.6/0.1.7 旧 updater 升级到修复版后也能自动打开新界面。
+
 **旧版 0.1.4 的一次性限制**：Windows 已安装的 0.1.4 自带上述旧 IPC 与旧更新器
 缺陷，旧二进制无法被新 zip 远程修复；从 Windows 0.1.4 升级请手动运行一次新
 `TaroMesh-Setup-0.1.6-x64.exe`（或点击更新并在 UAC 提权后立即关闭旧界面，让旧
 更新器在 20 秒等待结束后完成目录交换）。升级到修复版后，后续自动更新不再需要
 手动关闭窗口。Linux 0.1.4 的更新由旧更新器完成目录交换并启动新版 GUI，新版
 GUI 会自动关闭旧窗口。
+
+**Windows 0.1.6 的一次性限制**：0.1.6 的托盘/更新器会把继承自安装器的安装目录
+当前目录带入提权更新器，触发上述 `rename(root, backup)` 拒绝访问；该缺陷已固化在
+已安装的 0.1.6 二进制中，无法由新 zip 远程修复。请手动运行一次
+`TaroMesh-Setup-0.1.8-x64.exe`；升级到 0.1.8 后后续自动更新不再需要手动操作。
 
 macOS 0.1.4 自带的旧 updater 同样不认识 `.app` 安装：为完成首次升级，bjserver
  的 macOS x86_64 0.1.6 更新 zip 是带根目录 `client-gui` 过渡启动器的版本。旧

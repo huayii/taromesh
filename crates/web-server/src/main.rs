@@ -105,6 +105,9 @@ pub struct UserView {
     /// 设置最后变更时间（客户端启动时据此判断是否需要重新加载）。
     #[serde(default)]
     pub settings_updated_at: i64,
+    /// 管理员是否已禁用该账号（禁用后禁止登录/绑定/注册）。
+    #[serde(default)]
+    pub disabled: bool,
     pub peers: Vec<PeerRef>,
 }
 
@@ -151,6 +154,14 @@ fn vip_expiry_for(role: &str, vip_days: i64, now: i64) -> i64 {
         DEFAULT_VIP_DAYS
     };
     now.saturating_add(days.saturating_mul(86_400))
+}
+
+/// 角色是否享有 VIP 等价能力（企业用户与 VIP 同策略，仅绑定节点数默认不限）。
+fn role_has_vip_capabilities(role: &str) -> bool {
+    matches!(
+        common::policy_user_type_for_role(role),
+        "vip_user" | "enterprise_user"
+    )
 }
 
 /// 创建用户的响应：`user` 里回显一次 token，之后只能重新签发。
@@ -462,7 +473,16 @@ pub(crate) async fn check_peer_registration(
         .await
         .map_err(|error| format!("读取 Peer 绑定失败: {error}"))?;
     let Some(binding) = binding else {
-        // 未绑定：没有可被接管的账号，允许注册（随后以 token 为准绑定）。
+        // 未绑定：没有可被接管的账号。带禁用账号 token 的仍要拒绝，
+        // 否则客户端重启后不会立刻显示"用户已禁用"。
+        let token = user_token.trim();
+        if !token.is_empty() {
+            if let Ok(Some(user)) = state.db.token_owner(token).await {
+                if user.disabled != 0 {
+                    return Err(tr("Account is disabled").to_owned());
+                }
+            }
+        }
         return Ok(());
     };
     let token = user_token.trim();
@@ -473,7 +493,13 @@ pub(crate) async fn check_peer_registration(
         ));
     }
     match state.db.token_owner(token).await {
-        Ok(Some(user)) if user.account == binding.account => Ok(()),
+        Ok(Some(user)) if user.account == binding.account => {
+            if user.disabled != 0 {
+                Err(tr("Account is disabled").to_owned())
+            } else {
+                Ok(())
+            }
+        }
         Ok(Some(user)) => Err(format!(
             "Peer {peer_id} 已绑定用户 {}，与 token 归属用户 {} 不一致",
             binding.account, user.account
@@ -553,6 +579,14 @@ async fn register_server_node_impl(
             );
         }
     };
+    if user.disabled != 0 {
+        return reject(StatusCode::FORBIDDEN, tr("Account is disabled").to_owned());
+    }
+    if !common::is_provisional_peer_id(peer_id) {
+        if let Err(message) = check_binding_limit(&state, &user, Some(peer_id)).await {
+            return reject(StatusCode::CONFLICT, message);
+        }
+    }
     // —— 归属一致性：已绑到别的用户就是"不匹配" ——
     match state.db.binding_by_peer(peer_id).await {
         Ok(Some(binding)) if binding.account != user.account => {
@@ -1008,6 +1042,12 @@ async fn login_peer_user(
             Json(UserLoginResponse::failed("账号或密码错误")),
         );
     }
+    if user.disabled != 0 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(UserLoginResponse::failed(tr("Account is disabled"))),
+        );
+    }
     let token = match state.db.token_of(account).await {
         Ok(token) => token.filter(|value| !value.trim().is_empty()),
         Err(error) => {
@@ -1033,6 +1073,14 @@ async fn login_peer_user(
             token
         }
     };
+    if !common::is_provisional_peer_id(&peer_id) {
+        if let Err(message) = check_binding_limit(&state, &user, Some(&peer_id)).await {
+            return (
+                StatusCode::CONFLICT,
+                Json(UserLoginResponse::failed(message)),
+            );
+        }
+    }
     info!(account, "用户账号口令登录成功");
     state.login_limits.record_success(account);
     state.audit.record_event(
@@ -1441,6 +1489,17 @@ async fn user_peers(
             );
         }
     };
+    if user.disabled != 0 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(UserPeersResponse {
+                success: false,
+                message: tr("Account is disabled").to_owned(),
+                account: String::new(),
+                peers: Vec::new(),
+            }),
+        );
+    }
     let bindings = match state.db.list_bindings().await {
         Ok(bindings) => bindings,
         Err(error) => {
@@ -1841,10 +1900,7 @@ async fn branding_for_account(state: &AppState, account: &str) -> (common::Brand
         .as_ref()
         .map(|user| storage::effective_role(&user.role, user.vip_expires_at, unix_now()))
         .unwrap_or_else(|| storage::ROLE_FREE.to_owned());
-    let editable = matches!(
-        role.to_ascii_lowercase().as_str(),
-        "vip" | "admin" | "system"
-    );
+    let editable = role_has_vip_capabilities(&role);
     let custom = state.db.user_branding(account).await.ok().flatten();
     let Some(row) = custom.as_ref() else {
         return (system, editable, false);
@@ -2103,21 +2159,11 @@ async fn upload_my_branding_logo(
     )
 }
 
-/// VIP/Admin/System 修改设置后，给该账号名下**所有在线 Peer** 下发一次
-async fn maybe_restart_user_peers(state: &AppState, account: &str) {
-    let user = match state.db.user_by_account(account).await {
-        Ok(Some(user)) => user,
-        _ => return,
-    };
-    let role = storage::effective_role(&user.role, user.vip_expires_at, unix_now());
-    if !matches!(
-        role.to_ascii_lowercase().as_str(),
-        "vip" | "admin" | "system"
-    ) {
-        return;
-    }
+/// 给某账号名下所有**在线 Peer** 下发一次 `restart`，返回成功投递数量。
+/// 禁用账号时调用方直接 await，确保管理端收到响应时通知已经发出。
+async fn restart_online_peers(state: &AppState, account: &str) -> usize {
     let bindings = state.db.list_bindings().await.unwrap_or_default();
-    let targets: Vec<String> = bindings
+    let mut targets: Vec<String> = bindings
         .into_iter()
         .filter(|binding| binding.account == account)
         .filter(|binding| {
@@ -2129,18 +2175,35 @@ async fn maybe_restart_user_peers(state: &AppState, account: &str) {
         })
         .map(|binding| binding.peer_id)
         .collect();
-    if targets.is_empty() {
+    targets.sort();
+    targets.dedup();
+    let mut notified = 0usize;
+    for peer_id in targets {
+        match dispatch_peer_command(state, &peer_id, "restart", &[]).await {
+            Ok(()) => {
+                notified += 1;
+                info!(%account, %peer_id, "已通知 Peer 重启以加载新设置");
+            }
+            Err(error) => warn!(%account, %peer_id, %error, "通知 Peer 重启失败"),
+        }
+    }
+    notified
+}
+
+/// VIP/Admin/System 修改设置后，给该账号名下**所有在线 Peer** 下发一次
+async fn maybe_restart_user_peers(state: &AppState, account: &str) {
+    let user = match state.db.user_by_account(account).await {
+        Ok(Some(user)) => user,
+        _ => return,
+    };
+    let role = storage::effective_role(&user.role, user.vip_expires_at, unix_now());
+    if !role_has_vip_capabilities(&role) {
         return;
     }
     let state = state.clone();
     let account = account.to_owned();
     tokio::spawn(async move {
-        for peer_id in targets {
-            match dispatch_peer_command(&state, &peer_id, "restart", &[]).await {
-                Ok(()) => info!(%account, %peer_id, "已通知 Peer 重启以加载新设置"),
-                Err(error) => warn!(%account, %peer_id, %error, "通知 Peer 重启失败"),
-            }
-        }
+        let _ = restart_online_peers(&state, &account).await;
     });
 }
 
@@ -2280,7 +2343,7 @@ async fn peer_roles(
     {
         match state.db.get_peer_meta(peer_id).await {
             Ok(Some(meta)) => {
-                let vip = common::policy_user_type_for_role(&meta.role) == "vip_user";
+                let vip = role_has_vip_capabilities(&meta.role);
                 peers.push(PeerRoleEntry {
                     peer_id: peer_id.to_owned(),
                     role: meta.role,
@@ -2883,6 +2946,13 @@ async fn auth_login(
             Json(serde_json::json!({ "message": tr("Invalid username or password") })),
         );
     };
+    if user.disabled != 0 {
+        audit_failure("denied", "account_disabled").await;
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "message": tr("Account is disabled") })),
+        );
+    }
     info!(%user.account, role = %user.role, "管理员/用户登录成功");
     state.login_limits.record_success(username);
     state.audit.record_event(
@@ -2961,7 +3031,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> AuthOutcome {
     };
     // 查库确认账号仍在、角色以库为准（数据库是进程内池，微秒级）。
     let role = match state.db.user_by_account(&account).await {
-        Ok(Some(user)) => user.role,
+        Ok(Some(user)) if user.disabled == 0 => user.role,
         _ => return AuthOutcome::Unauthorized,
     };
     if role.eq_ignore_ascii_case(storage::ROLE_ADMIN) {
@@ -3239,11 +3309,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 用户管理：列表/创建/修改/删除。
         .route(
             "/api/v1/users",
-            get(get_users)
+            get(get_users_filtered)
                 .post(create_user)
                 .put(update_user)
                 .delete(delete_user),
         )
+        .route("/api/v1/users/batch-delete", post(batch_delete_users))
+        .route("/api/v1/users/disable", post(disable_users))
+        .route("/api/v1/users/enable", post(enable_users))
+        .route("/api/v1/users/batch-disable", post(disable_users))
+        .route("/api/v1/users/batch-enable", post(enable_users))
+        .route("/api/v1/peers/batch-delete", post(batch_delete_peers))
         .route("/api/v1/user/upgrade", post(upgrade_user))
         // 解绑 Peer↔用户：管理面操作，必须带管理员票据。曾放在公开
         .route("/api/v1/users/unbind", post(unbind_user))
@@ -3306,7 +3382,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 会话级（管理员 + 普通用户）：普通用户只能看到/操作自己名下的 Peer，
     let session = Router::new()
-        .route("/api/v1/peers", get(get_peers_scoped))
+        .route("/api/v1/peers", get(get_peers_scoped_filtered))
         .route("/api/v1/peers/disconnect", post(disconnect_peer_scoped))
         // 管理命令：经 Signal 下发到在线 Peer 执行（拉黑/解拉黑/列出
         .route("/api/v1/peers/command", post(command_peer_scoped))
@@ -3609,6 +3685,13 @@ async fn save_policy(
         .load_policy(&request.user_type)
         .await
         .unwrap_or(None);
+    if !common::POLICY_USER_TYPES.contains(&request.user_type.as_str()) {
+        return policy_save_rejected(
+            &request.user_type,
+            &existing,
+            format!("未知的套餐类型: {}", request.user_type),
+        );
+    }
 
     let relays = match request.relays {
         Some(relays) => match prepare_relays(relays) {
@@ -4065,28 +4148,10 @@ async fn vip_expiry_loop(state: AppState) {
 
 /// 降级后的重启通知：角色已经是 Free，不能再走 VIP 判断，这里直接投递。
 async fn maybe_restart_user_peers_for_downgrade(state: &AppState, account: &str) {
-    let bindings = state.db.list_bindings().await.unwrap_or_default();
     let state = state.clone();
     let account = account.to_owned();
-    let targets: Vec<String> = bindings
-        .into_iter()
-        .filter(|binding| binding.account == account)
-        .filter(|binding| {
-            state
-                .online
-                .get(&binding.peer_id)
-                .map(|event| event.is_online)
-                .unwrap_or(false)
-        })
-        .map(|binding| binding.peer_id)
-        .collect();
-    if targets.is_empty() {
-        return;
-    }
     tokio::spawn(async move {
-        for peer_id in targets {
-            let _ = dispatch_peer_command(&state, &peer_id, "restart", &[]).await;
-        }
+        let _ = restart_online_peers(&state, &account).await;
     });
 }
 
@@ -4503,6 +4568,229 @@ fn online_label(is_online: bool) -> String {
     }
 }
 
+// ---------- 管理端列表分页 / 条件过滤（* 为通配符，不区分大小写） ----------
+
+#[derive(Debug, Default, Deserialize)]
+struct AdminListQuery {
+    page: Option<usize>,
+    page_size: Option<usize>,
+    q: Option<String>,
+    keyword: Option<String>,
+    account: Option<String>,
+    email: Option<String>,
+    phone: Option<String>,
+    role: Option<String>,
+    status: Option<String>,
+    peer_id: Option<String>,
+    disabled: Option<String>,
+    user_type: Option<String>,
+    node_type: Option<String>,
+    policy: Option<String>,
+    public_address: Option<String>,
+    app_version: Option<String>,
+    os_name: Option<String>,
+    os_version: Option<String>,
+    mac_address: Option<String>,
+}
+
+impl AdminListQuery {
+    fn is_active(&self) -> bool {
+        self.page.is_some()
+            || self.page_size.is_some()
+            || [
+                &self.q,
+                &self.keyword,
+                &self.account,
+                &self.email,
+                &self.phone,
+                &self.role,
+                &self.status,
+                &self.peer_id,
+                &self.disabled,
+                &self.user_type,
+                &self.node_type,
+                &self.policy,
+                &self.public_address,
+                &self.app_version,
+                &self.os_name,
+                &self.os_version,
+                &self.mac_address,
+            ]
+            .iter()
+            .any(|value| value.as_deref().is_some_and(|text| !text.trim().is_empty()))
+    }
+}
+
+/// `*` 匹配任意长度片段；不含 `*` 时按不区分大小写的子串匹配。
+fn wildcard_match(value: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim().to_lowercase();
+    if pattern.is_empty() {
+        return true;
+    }
+    let value = value.to_lowercase();
+    if !pattern.contains('*') {
+        return value.contains(&pattern);
+    }
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let anchored_start = !pattern.starts_with('*');
+    let mut rest = value.as_str();
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if index == 0 && anchored_start {
+            if !rest.starts_with(part) {
+                return false;
+            }
+            rest = &rest[part.len()..];
+        } else if let Some(position) = rest.find(part) {
+            rest = &rest[position + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    if !pattern.ends_with('*') {
+        let tail = parts.last().copied().unwrap_or_default();
+        if !tail.is_empty() && !value.ends_with(tail) {
+            return false;
+        }
+    }
+    true
+}
+
+fn query_matches(value: &str, pattern: &Option<String>) -> bool {
+    match pattern.as_deref() {
+        Some(pattern) if !pattern.trim().is_empty() => wildcard_match(value, pattern),
+        _ => true,
+    }
+}
+
+fn matches_disabled_filter(disabled: bool, pattern: &Option<String>) -> bool {
+    let Some(pattern) = pattern.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+        return true;
+    };
+    let wanted = match pattern.to_lowercase().as_str() {
+        "true" | "1" | "yes" | "disabled" | "禁用" | "已禁用" => Some(true),
+        "false" | "0" | "no" | "enabled" | "启用" | "已启用" => Some(false),
+        _ => None,
+    };
+    match wanted {
+        Some(value) => value == disabled,
+        None => wildcard_match(if disabled { "disabled" } else { "enabled" }, pattern),
+    }
+}
+
+fn user_matches_query(user: &UserView, query: &AdminListQuery) -> bool {
+    let status = if user.disabled { "disabled" } else { "enabled" };
+    let status_alias = if user.disabled {
+        "disabled 已禁用"
+    } else {
+        "enabled 已启用"
+    };
+    let peers_joined = user
+        .peers
+        .iter()
+        .map(|peer| peer.peer_id.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(keyword) = query.keyword.as_deref().or(query.q.as_deref()) {
+        if !keyword.trim().is_empty()
+            && ![
+                user.account.as_str(),
+                user.email.as_str(),
+                user.phone.as_str(),
+                user.role.as_str(),
+                status_alias,
+                peers_joined.as_str(),
+            ]
+            .iter()
+            .any(|value| wildcard_match(value, keyword))
+        {
+            return false;
+        }
+    }
+    query_matches(&user.account, &query.account)
+        && query_matches(&user.email, &query.email)
+        && query_matches(&user.phone, &query.phone)
+        && query_matches(&user.role, &query.role)
+        && match query.status.as_deref() {
+            Some(pattern) if !pattern.trim().is_empty() => {
+                wildcard_match(status, pattern) || wildcard_match(status_alias, pattern)
+            }
+            _ => true,
+        }
+        && matches_disabled_filter(user.disabled, &query.disabled)
+        && match query.peer_id.as_deref() {
+            Some(pattern) if !pattern.trim().is_empty() => user
+                .peers
+                .iter()
+                .any(|peer| wildcard_match(&peer.peer_id, pattern)),
+            _ => true,
+        }
+}
+
+fn peer_matches_query(peer: &PeerInfo, query: &AdminListQuery) -> bool {
+    let joined = [
+        peer.peer_id.as_str(),
+        peer.role.as_str(),
+        peer.user_type.as_str(),
+        peer.policy.as_str(),
+        peer.public_address.as_str(),
+        peer.status.as_str(),
+        peer.node_type.as_str(),
+        peer.account.as_str(),
+        peer.app_version.as_str(),
+        peer.os_name.as_str(),
+        peer.os_version.as_str(),
+        peer.mac_address.as_str(),
+    ]
+    .join(" ");
+    if let Some(keyword) = query.keyword.as_deref().or(query.q.as_deref()) {
+        if !keyword.trim().is_empty() && !wildcard_match(&joined, keyword) {
+            return false;
+        }
+    }
+    query_matches(&peer.peer_id, &query.peer_id)
+        && query_matches(&peer.account, &query.account)
+        && query_matches(&peer.role, &query.role)
+        && query_matches(&peer.user_type, &query.user_type)
+        && query_matches(&peer.policy, &query.policy)
+        && query_matches(&peer.status, &query.status)
+        && query_matches(&peer.node_type, &query.node_type)
+        && query_matches(&peer.public_address, &query.public_address)
+        && query_matches(&peer.app_version, &query.app_version)
+        && query_matches(&peer.os_name, &query.os_name)
+        && query_matches(&peer.os_version, &query.os_version)
+        && query_matches(&peer.mac_address, &query.mac_address)
+}
+
+fn paginate_items<T>(items: Vec<T>, query: &AdminListQuery) -> (usize, usize, usize, Vec<T>) {
+    let total = items.len();
+    let page_size = query.page_size.unwrap_or(20).clamp(1, 200);
+    let page = query.page.unwrap_or(1).max(1);
+    let start = (page - 1).saturating_mul(page_size);
+    let page_items = items.into_iter().skip(start).take(page_size).collect();
+    (total, page, page_size, page_items)
+}
+
+#[derive(Debug, Serialize)]
+struct AdminUsersResponse {
+    success: bool,
+    total: usize,
+    page: usize,
+    page_size: usize,
+    users: Vec<UserView>,
+}
+
+#[derive(Debug, Serialize)]
+struct AdminPeersResponse {
+    success: bool,
+    total: usize,
+    page: usize,
+    page_size: usize,
+    peers: Vec<PeerInfo>,
+}
+
 // ---------- 普通用户（非管理员）的会话级接口 ----------
 
 /// 会话级鉴权中间件：管理员与普通用户都放行，未登录拒绝。
@@ -4543,6 +4831,36 @@ async fn get_peers_scoped(
         ),
         AuthOutcome::Unauthorized => (StatusCode::UNAUTHORIZED, Json(Vec::new())),
     }
+}
+
+/// `GET /api/v1/peers` 的管理端扩展：带筛选/分页参数时返回分页信封，
+/// 不带参数时保持历史数组响应（老前端与 E2E 兼容）。
+async fn get_peers_scoped_filtered(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<AdminListQuery>,
+) -> axum::response::Response {
+    if !query.is_active() {
+        let (status, Json(peers)) = get_peers_scoped(State(state), headers).await;
+        return (status, Json(peers)).into_response();
+    }
+    let (status, Json(peers)) = get_peers_scoped(State(state), headers).await;
+    if status != StatusCode::OK {
+        return (status, Json(Vec::<PeerInfo>::new())).into_response();
+    }
+    let filtered: Vec<PeerInfo> = peers
+        .into_iter()
+        .filter(|peer| peer_matches_query(peer, &query))
+        .collect();
+    let (total, page, page_size, peers) = paginate_items(filtered, &query);
+    Json(AdminPeersResponse {
+        success: true,
+        total,
+        page,
+        page_size,
+        peers,
+    })
+    .into_response()
 }
 
 /// `POST /api/v1/peers/disconnect`（会话级）：普通用户只能断开自己名下的 Peer。
@@ -5542,6 +5860,7 @@ fn build_user_view(state: &AppState, user: UserRow, bindings: &[PeerBinding]) ->
         vip_expires_at: user.vip_expires_at,
         vip_days_left,
         settings_updated_at: user.settings_updated_at,
+        disabled: user.disabled != 0,
         peers,
     }
 }
@@ -5587,6 +5906,45 @@ async fn get_users(State(state): State<AppState>) -> (StatusCode, Json<Vec<UserV
     (StatusCode::OK, Json(views))
 }
 
+/// `GET /api/v1/users` 的管理端扩展：带筛选/分页参数时返回分页信封，
+/// 不带参数时保持历史数组响应。
+async fn get_users_filtered(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<AdminListQuery>,
+) -> axum::response::Response {
+    if !query.is_active() {
+        let (status, Json(users)) = get_users(State(state)).await;
+        return (status, Json(users)).into_response();
+    }
+    let (status, Json(users)) = get_users(State(state)).await;
+    if status != StatusCode::OK {
+        return (
+            status,
+            Json(AdminUsersResponse {
+                success: false,
+                total: 0,
+                page: 1,
+                page_size: 0,
+                users: Vec::new(),
+            }),
+        )
+            .into_response();
+    }
+    let filtered: Vec<UserView> = users
+        .into_iter()
+        .filter(|user| user_matches_query(user, &query))
+        .collect();
+    let (total, page, page_size, users) = paginate_items(filtered, &query);
+    Json(AdminUsersResponse {
+        success: true,
+        total,
+        page,
+        page_size,
+        users,
+    })
+    .into_response()
+}
+
 /// `POST /api/v1/users`：创建用户（管理端接口）。
 async fn create_user(
     State(state): State<AppState>,
@@ -5609,6 +5967,7 @@ async fn create_user(
                     vip_expires_at: 0,
                     vip_days_left: None,
                     settings_updated_at: 0,
+                    disabled: false,
                     peers: Vec::new(),
                 },
                 token: token.to_owned(),
@@ -5629,7 +5988,7 @@ async fn create_user(
     };
     if !is_valid_role(&role) {
         return fail(
-            format!("角色 {role} 不合法，必须是 System/Free/VIP/Admin 之一"),
+            format!("角色 {role} 不合法，必须是 System/Free/VIP/Enterprise/Admin 之一"),
             &account,
             &request.token,
         );
@@ -5680,6 +6039,7 @@ async fn create_user(
                     vip_expires_at: 0,
                     vip_days_left: None,
                     settings_updated_at: 0,
+                    disabled: false,
                     peers: Vec::new(),
                 },
                 token: token.clone(),
@@ -5792,6 +6152,7 @@ async fn create_user(
                 vip_expires_at,
                 vip_days_left,
                 settings_updated_at: created_at,
+                disabled: false,
                 peers: Vec::new(),
             },
             token,
@@ -5820,6 +6181,9 @@ pub struct UpdateUserRequest {
     /// 新口令（可选，至少 6 位）；`None`/空串 = 保持原口令不变。
     #[serde(default)]
     pub password: Option<String>,
+    /// 管理员禁用/启用开关；`None` = 保持原状态。
+    #[serde(default)]
+    pub disabled: Option<bool>,
 }
 
 /// `PUT /api/v1/users`：修改用户资料（管理端接口）。
@@ -5844,6 +6208,7 @@ async fn update_user(
                     vip_expires_at: 0,
                     vip_days_left: None,
                     settings_updated_at: 0,
+                    disabled: false,
                     peers: Vec::new(),
                 },
                 token: request.token.clone().unwrap_or_default(),
@@ -5884,7 +6249,7 @@ async fn update_user(
             if !is_valid_role(&role) {
                 return fail(
                     StatusCode::BAD_REQUEST,
-                    format!("角色 {role} 不合法，必须是 System/Free/VIP/Admin 之一"),
+                    format!("角色 {role} 不合法，必须是 System/Free/VIP/Enterprise/Admin 之一"),
                 );
             }
             role
@@ -5918,6 +6283,7 @@ async fn update_user(
         }
     }
     let now = unix_now();
+    let mut disabled = existing.disabled != 0;
     // 到期时间：改成非 VIP → 清零；VIP 且给了天数 → 按天数顺延；
     let vip_expires_at = if !role.eq_ignore_ascii_case(storage::ROLE_VIP) {
         0
@@ -6013,6 +6379,25 @@ async fn update_user(
             );
         }
     }
+    if let Some(next_disabled) = request.disabled {
+        if next_disabled != disabled {
+            if let Err(error) = state
+                .db
+                .set_user_disabled(&account, next_disabled, now)
+                .await
+            {
+                warn!(%error, %account, "写入用户禁用状态失败");
+                return fail(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("写入禁用状态失败: {error}"),
+                );
+            }
+            disabled = next_disabled;
+            if disabled {
+                restart_online_peers(&state, &account).await;
+            }
+        }
+    }
     if let Err(error) = state.db.mark_settings_updated(&account, now).await {
         warn!(%error, %account, "写入设置版本时间失败");
     }
@@ -6033,6 +6418,7 @@ async fn update_user(
                 vip_expires_at,
                 vip_days_left,
                 settings_updated_at: now,
+                disabled,
                 peers: Vec::new(),
             },
             token: new_token.unwrap_or_default(),
@@ -6095,6 +6481,299 @@ async fn delete_user(
             )
         }
     }
+}
+
+// ---------- 管理端用户批量操作（删除 / 禁用 / 启用） ----------
+
+#[derive(Debug, Default, Deserialize)]
+struct BatchAccountsRequest {
+    #[serde(default)]
+    accounts: Vec<String>,
+    #[serde(default)]
+    account: Option<String>,
+}
+
+impl BatchAccountsRequest {
+    fn normalized(&self) -> Vec<String> {
+        let mut accounts: Vec<String> = Vec::new();
+        for raw in self.accounts.iter().chain(self.account.iter()) {
+            let account = raw.trim();
+            if !account.is_empty() && !accounts.iter().any(|item| item == account) {
+                accounts.push(account.to_owned());
+            }
+        }
+        accounts
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+struct BatchActionResponse {
+    success: bool,
+    message: String,
+    #[serde(default)]
+    updated: usize,
+    #[serde(default)]
+    deleted: usize,
+    /// 成功投递通知的在线 Peer 数。
+    #[serde(default)]
+    notified: usize,
+    #[serde(default)]
+    missing: Vec<String>,
+}
+
+/// `POST /api/v1/users/batch-delete`：批量删除用户及其绑定。
+async fn batch_delete_users(
+    State(state): State<AppState>,
+    Json(request): Json<BatchAccountsRequest>,
+) -> (StatusCode, Json<BatchActionResponse>) {
+    let accounts = request.normalized();
+    if accounts.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(BatchActionResponse {
+                success: false,
+                message: "accounts cannot be empty".into(),
+                ..Default::default()
+            }),
+        );
+    }
+    let mut deleted = 0usize;
+    let mut missing = Vec::new();
+    for account in &accounts {
+        match state.db.delete_user(account).await {
+            Ok(true) => {
+                deleted += 1;
+                info!(%account, "已批量删除用户");
+            }
+            Ok(false) => missing.push(account.clone()),
+            Err(error) => {
+                warn!(%error, %account, "批量删除用户失败");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(BatchActionResponse {
+                        success: false,
+                        message: format!("删除失败: {error}"),
+                        updated: 0,
+                        deleted,
+                        notified: 0,
+                        missing,
+                    }),
+                );
+            }
+        }
+    }
+    let status = if deleted > 0 {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    (
+        status,
+        Json(BatchActionResponse {
+            success: deleted > 0,
+            message: format!("已删除 {deleted} 个用户"),
+            updated: 0,
+            deleted,
+            notified: 0,
+            missing,
+        }),
+    )
+}
+
+async fn set_users_disabled_impl(
+    state: AppState,
+    request: BatchAccountsRequest,
+    disabled: bool,
+) -> (StatusCode, Json<BatchActionResponse>) {
+    let accounts = request.normalized();
+    if accounts.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(BatchActionResponse {
+                success: false,
+                message: "accounts cannot be empty".into(),
+                ..Default::default()
+            }),
+        );
+    }
+    let now = unix_now();
+    let mut updated_accounts = Vec::new();
+    let mut missing = Vec::new();
+    for account in &accounts {
+        match state.db.set_user_disabled(account, disabled, now).await {
+            Ok(true) => updated_accounts.push(account.clone()),
+            Ok(false) => missing.push(account.clone()),
+            Err(error) => {
+                warn!(%error, %account, "更新用户禁用状态失败");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(BatchActionResponse {
+                        success: false,
+                        message: format!("保存禁用状态失败: {error}"),
+                        updated: updated_accounts.len(),
+                        deleted: 0,
+                        notified: 0,
+                        missing,
+                    }),
+                );
+            }
+        }
+    }
+    let mut notified = 0usize;
+    if disabled {
+        for account in &updated_accounts {
+            notified += restart_online_peers(&state, account).await;
+        }
+    }
+    let updated = updated_accounts.len();
+    let status = if updated > 0 {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    let action = if disabled { "禁用" } else { "启用" };
+    (
+        status,
+        Json(BatchActionResponse {
+            success: updated > 0,
+            message: format!("已{action} {updated} 个用户，通知 {notified} 个在线节点重启"),
+            updated,
+            deleted: 0,
+            notified,
+            missing,
+        }),
+    )
+}
+
+/// `POST /api/v1/users/disable` / `/users/batch-disable`：批量禁用并通知在线节点重启。
+async fn disable_users(
+    State(state): State<AppState>,
+    Json(request): Json<BatchAccountsRequest>,
+) -> (StatusCode, Json<BatchActionResponse>) {
+    set_users_disabled_impl(state, request, true).await
+}
+
+/// `POST /api/v1/users/enable` / `/users/batch-enable`：批量启用用户。
+async fn enable_users(
+    State(state): State<AppState>,
+    Json(request): Json<BatchAccountsRequest>,
+) -> (StatusCode, Json<BatchActionResponse>) {
+    set_users_disabled_impl(state, request, false).await
+}
+
+// ---------- 管理端节点批量删除 ----------
+
+#[derive(Debug, Default, Deserialize)]
+struct BatchPeersRequest {
+    #[serde(default)]
+    peer_ids: Vec<String>,
+    #[serde(default)]
+    peer_id: Option<String>,
+}
+
+impl BatchPeersRequest {
+    fn normalized(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for raw in self.peer_ids.iter().chain(self.peer_id.iter()) {
+            let peer_id = raw.trim();
+            if !peer_id.is_empty() && !ids.iter().any(|item| item == peer_id) {
+                ids.push(peer_id.to_owned());
+            }
+        }
+        ids
+    }
+}
+
+/// `POST /api/v1/peers/batch-delete`：删除节点记录/绑定/服务并通知在线设备清除登录信息。
+async fn batch_delete_peers(
+    State(state): State<AppState>,
+    Json(request): Json<BatchPeersRequest>,
+) -> (StatusCode, Json<BatchActionResponse>) {
+    let peer_ids = request.normalized();
+    if peer_ids.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(BatchActionResponse {
+                success: false,
+                message: "peer_ids cannot be empty".into(),
+                ..Default::default()
+            }),
+        );
+    }
+    let mut deleted = 0usize;
+    let mut notified = 0usize;
+    let mut missing = Vec::new();
+    for peer_id in &peer_ids {
+        let online = state
+            .online
+            .get(peer_id)
+            .map(|event| event.is_online)
+            .unwrap_or(false);
+        let mut removed = state.online.remove(peer_id).is_some();
+        removed |= state.meta.remove(peer_id).is_some();
+        let mut db_error = None;
+        for result in [
+            state.db.remove_binding(peer_id).await,
+            state.db.delete_peer(peer_id).await,
+            state.db.delete_server_node(peer_id).await,
+            state.db.delete_peer_virtual_ip(peer_id).await,
+        ] {
+            match result {
+                Ok(affected) => removed |= affected,
+                Err(error) => db_error = Some(error),
+            }
+        }
+        match state.db.delete_peer_services(peer_id).await {
+            Ok(affected) => removed |= affected > 0,
+            Err(error) => db_error = Some(error),
+        }
+        if let Some(error) = db_error {
+            warn!(%error, %peer_id, "删除节点记录失败");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(BatchActionResponse {
+                    success: false,
+                    message: format!("删除节点失败: {error}"),
+                    updated: 0,
+                    deleted,
+                    notified,
+                    missing,
+                }),
+            );
+        }
+        if !removed {
+            missing.push(peer_id.clone());
+            continue;
+        }
+        deleted += 1;
+        invalidate_signals_async(
+            &state,
+            common::cache_keys::peer_self_keys(peer_id).to_vec(),
+        );
+        if online {
+            match dispatch_peer_command(&state, peer_id, "reset_token", &[]).await {
+                Ok(()) => notified += 1,
+                Err(error) => warn!(%peer_id, %error, "通知在线设备清除登录信息失败"),
+            }
+        }
+        info!(%peer_id, "已删除节点");
+    }
+    let status = if deleted > 0 {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    (
+        status,
+        Json(BatchActionResponse {
+            success: deleted > 0,
+            message: format!("已删除 {deleted} 个节点，通知 {notified} 个在线节点清除登录信息"),
+            updated: 0,
+            deleted,
+            notified,
+            missing,
+        }),
+    )
 }
 
 /// `POST /api/v1/users/unbind`：解绑某个 Peer 与用户的绑定关系（管理端）。
@@ -6207,6 +6886,28 @@ async fn bind_user(
             );
         }
     };
+    if user.disabled != 0 {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(UserOpResponse {
+                success: false,
+                message: tr("Account is disabled").to_owned(),
+                user: None,
+            }),
+        );
+    }
+    if !common::is_provisional_peer_id(&peer_id) {
+        if let Err(message) = check_binding_limit(&state, &user, Some(&peer_id)).await {
+            return (
+                StatusCode::CONFLICT,
+                Json(UserOpResponse {
+                    success: false,
+                    message,
+                    user: None,
+                }),
+            );
+        }
+    }
     // 改绑合法：同一 Peer 可以换到另一个用户（旧绑定被覆盖）。
     if common::is_provisional_peer_id(&peer_id) {
         return (
@@ -6313,6 +7014,9 @@ async fn get_my_user(
             );
         }
     };
+    if user.disabled != 0 {
+        return reject(StatusCode::FORBIDDEN, tr("Account is disabled").to_owned());
+    }
     let bindings = state.db.list_bindings().await.unwrap_or_default();
     let view = build_user_view(&state, user, &bindings);
     debug!(%peer_id, account = %view.account, role = %view.role, "Peer 身份验证通过");
@@ -6882,19 +7586,68 @@ fn max_peers_setting_key(user_type: &str) -> String {
     format!("max_peers:{user_type}")
 }
 
-/// 读取某套餐的节点上限（默认 100；0 表示不限）。
+/// 各套餐默认允许绑定的节点数（0 = 不限，no_user 固定为 0）。
+pub(crate) fn default_max_peers_for_user_type(user_type: &str) -> u32 {
+    match user_type {
+        "free_user" => 5,
+        "vip_user" => 10,
+        // 企业用户默认不限制绑定节点数（管理员仍可在策略页调整）。
+        "enterprise_user" => 0,
+        _ => 0,
+    }
+}
+
+/// 读取某套餐的绑定节点上限（0 表示不限；no_user 固定为 0 且不可修改）。
 async fn max_peers_for_user_type(state: &AppState, user_type: &str) -> u32 {
+    if user_type == "no_user" {
+        return 0;
+    }
+    let default = default_max_peers_for_user_type(user_type);
     match state
         .db
         .get_setting(&max_peers_setting_key(user_type))
         .await
     {
-        Ok(Some(raw)) => raw.trim().parse::<u32>().unwrap_or(100),
-        _ => 100,
+        Ok(Some(raw)) => raw.trim().parse::<u32>().unwrap_or(default),
+        _ => default,
     }
 }
 
-/// 账号当前是否可编辑 VIP 专属设置（有效角色为 VIP/Admin/System）。
+/// 绑定/改绑/注册前的数量校验：0 = 不限；同一 Peer 重绑到同一账号不重复占额。
+async fn check_binding_limit(
+    state: &AppState,
+    user: &UserRow,
+    peer_id: Option<&str>,
+) -> Result<(), String> {
+    let role = storage::effective_role(&user.role, user.vip_expires_at, unix_now());
+    let user_type = common::policy_user_type_for_role(&role);
+    let max = max_peers_for_user_type(state, user_type).await;
+    if max == 0 {
+        return Ok(());
+    }
+    let bindings = state.db.list_bindings().await.unwrap_or_default();
+    if let Some(peer_id) = peer_id {
+        if bindings
+            .iter()
+            .any(|binding| binding.peer_id == peer_id && binding.account == user.account)
+        {
+            return Ok(());
+        }
+    }
+    let current = bindings
+        .iter()
+        .filter(|binding| binding.account == user.account)
+        .count();
+    if current >= max as usize {
+        return Err(tf(
+            "User {account} has reached the bound peer limit ({max}); unbind an idle peer or upgrade the plan",
+            &[("account", user.account.as_str()), ("max", &max.to_string())],
+        ));
+    }
+    Ok(())
+}
+
+/// 账号当前是否可编辑 VIP 专属设置（有效角色为 VIP/Admin/System/Enterprise）。
 async fn account_is_vip_editable(state: &AppState, account: &str) -> bool {
     state
         .db
@@ -6903,12 +7656,11 @@ async fn account_is_vip_editable(state: &AppState, account: &str) -> bool {
         .ok()
         .flatten()
         .map(|user| {
-            matches!(
-                storage::effective_role(&user.role, user.vip_expires_at, unix_now())
-                    .to_ascii_lowercase()
-                    .as_str(),
-                "vip" | "admin" | "system"
-            )
+            role_has_vip_capabilities(&storage::effective_role(
+                &user.role,
+                user.vip_expires_at,
+                unix_now(),
+            ))
         })
         .unwrap_or(false)
 }
@@ -7548,6 +8300,7 @@ struct MaxPeersView {
     no_user: u32,
     free_user: u32,
     vip_user: u32,
+    enterprise_user: u32,
 }
 
 async fn get_policy_max_peers(State(state): State<AppState>) -> Json<MaxPeersView> {
@@ -7555,6 +8308,7 @@ async fn get_policy_max_peers(State(state): State<AppState>) -> Json<MaxPeersVie
         no_user: max_peers_for_user_type(&state, "no_user").await,
         free_user: max_peers_for_user_type(&state, "free_user").await,
         vip_user: max_peers_for_user_type(&state, "vip_user").await,
+        enterprise_user: max_peers_for_user_type(&state, "enterprise_user").await,
     })
 }
 
@@ -7576,13 +8330,22 @@ async fn save_policy_max_peers(
 ) -> (StatusCode, Json<SaveMaxPeersResponse>) {
     if !matches!(
         request.user_type.as_str(),
-        "no_user" | "free_user" | "vip_user"
+        "no_user" | "free_user" | "vip_user" | "enterprise_user"
     ) {
         return (
             StatusCode::BAD_REQUEST,
             Json(SaveMaxPeersResponse {
                 success: false,
                 message: "Unknown plan type".into(),
+            }),
+        );
+    }
+    if request.user_type == "no_user" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SaveMaxPeersResponse {
+                success: false,
+                message: "no_user 固定为 0，不能修改".into(),
             }),
         );
     }
@@ -7626,6 +8389,7 @@ async fn save_policy_max_peers(
 
 fn mock_policy(user_type: &str) -> UserPolicy {
     // 出厂默认不限速（管理员可在控制台配 [Publish]/策略页改）；最大连接数 no_user=100 / free_user=200 /
+    // vip_user 与 enterprise_user 都是 0=不限连接/发布端口。
     match user_type {
         "free_user" => UserPolicy {
             max_connections: 200,
@@ -7634,7 +8398,7 @@ fn mock_policy(user_type: &str) -> UserPolicy {
             relays: taromesh_relays(),
             stuns: stun_servers_from_env(),
         },
-        "vip_user" => UserPolicy {
+        "vip_user" | "enterprise_user" => UserPolicy {
             max_connections: 0,
             max_publish_ports: 0,
             rate_limit_kbps: None,
@@ -7677,12 +8441,19 @@ mod tests {
         assert_eq!(vip.rate_limit_kbps, None);
         assert!(vip.relays.is_empty(), "vip_user 出厂不应带中继");
 
+        let enterprise = mock_policy("enterprise_user");
+        assert_eq!(enterprise.max_connections, vip.max_connections);
+        assert_eq!(enterprise.max_publish_ports, vip.max_publish_ports);
+        assert_eq!(enterprise.rate_limit_kbps, vip.rate_limit_kbps);
+        assert_eq!(enterprise.relays, vip.relays);
+
         assert_eq!(mock_policy("unknown").max_connections, 100);
 
         // 三个套餐都必须下发 STUN 列表（默认或 TAROMESH_STUN_SERVERS 覆盖值）。
         assert!(!guest.stuns.is_empty(), "no_user 缺少 stuns");
         assert!(!free.stuns.is_empty(), "free_user 缺少 stuns");
         assert!(!vip.stuns.is_empty(), "vip_user 缺少 stuns");
+        assert!(!enterprise.stuns.is_empty(), "enterprise_user 缺少 stuns");
     }
 
     #[tokio::test]
@@ -12029,5 +12800,606 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         Ok(())
+    }
+    #[test]
+    fn wildcard_filter_supports_star_and_substring() {
+        assert!(wildcard_match("edge-a20001", "edge*"));
+        assert!(wildcard_match("edge-a20001", "*20001"));
+        assert!(wildcard_match("edge-a20001", "edge*0001"));
+        assert!(wildcard_match("VIP", "v*"));
+        assert!(wildcard_match("anything", "*"));
+        assert!(wildcard_match("abc", "b"), "无星号按子串匹配");
+        assert!(!wildcard_match("edge-a20001", "server*"));
+        assert!(!wildcard_match("edge-a20001", "edge*9999"));
+        assert!(!wildcard_match("edge-a20001", "20001*"));
+    }
+
+    #[tokio::test]
+    async fn admin_lists_filter_and_paginate_with_wildcards() {
+        let state = AppState::test().await;
+        for (account, role, email) in [
+            ("alice", storage::ROLE_FREE, "alice@example.com"),
+            ("alicia", storage::ROLE_VIP, "alicia@example.com"),
+            ("bob", storage::ROLE_FREE, "bob@other.com"),
+        ] {
+            let (status, _) = create_user(
+                State(state.clone()),
+                Json(CreateUserRequest {
+                    email: email.into(),
+                    role: role.into(),
+                    ..default_user(account)
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        // 过滤：不区分大小写 + * 通配，且只在指定字段里匹配。
+        let (status, page) = parse_json::<serde_json::Value>(
+            get_users_filtered(
+                State(state.clone()),
+                axum::extract::Query(AdminListQuery {
+                    account: Some("ali*".into()),
+                    email: Some("*example.com".into()),
+                    ..Default::default()
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total"], 2);
+        assert_eq!(page["users"].as_array().expect("users").len(), 2);
+        let (_, paged) = parse_json::<serde_json::Value>(
+            get_users_filtered(
+                State(state.clone()),
+                axum::extract::Query(AdminListQuery {
+                    page: Some(2),
+                    page_size: Some(2),
+                    ..Default::default()
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(paged["total"], 3);
+        assert_eq!(paged["page"], 2);
+        assert_eq!(paged["page_size"], 2);
+        assert_eq!(paged["users"].as_array().expect("users").len(), 1);
+        let (_, role_filtered) = parse_json::<serde_json::Value>(
+            get_users_filtered(
+                State(state.clone()),
+                axum::extract::Query(AdminListQuery {
+                    keyword: Some("vip".into()),
+                    ..Default::default()
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(role_filtered["total"], 1);
+        assert_eq!(role_filtered["users"][0]["account"], "alicia");
+
+        // 节点过滤：Peer ID / 账号 / 状态 / OS 通配。
+        state
+            .db
+            .create_user("owner", "", "", storage::ROLE_SYSTEM, 0, "tk-owner", "", 1)
+            .await
+            .expect("建号");
+        state.db.upsert_binding("edge-100", "owner", 1).await.expect("绑定");
+        state.db.upsert_binding("server-200", "owner", 1).await.expect("绑定");
+        state.online.insert(
+            "edge-100".into(),
+            PeerStateEvent {
+                peer_id: "edge-100".into(),
+                remote_ip: "10.0.0.1".into(),
+                is_online: true,
+                connected_at: 1,
+                signal_id: String::new(),
+            },
+        );
+        state.online.insert(
+            "server-200".into(),
+            PeerStateEvent {
+                peer_id: "server-200".into(),
+                remote_ip: "10.0.0.2".into(),
+                is_online: false,
+                connected_at: 1,
+                signal_id: String::new(),
+            },
+        );
+        state
+            .db
+            .create_user("admin", "", "", storage::ROLE_ADMIN, 0, "", "", 1)
+            .await
+            .expect("建管理员");
+        let token = storage::sign_session("admin", storage::ROLE_ADMIN, unix_now() + 3600, &state.session_secret);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("头"),
+        );
+        let (status, peers_page) = parse_json::<serde_json::Value>(
+            get_peers_scoped_filtered(
+                State(state.clone()),
+                headers.clone(),
+                axum::extract::Query(AdminListQuery {
+                    peer_id: Some("edge*".into()),
+                    status: Some("online".into()),
+                    ..Default::default()
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(peers_page["total"], 1);
+        assert_eq!(peers_page["peers"][0]["peer_id"], "edge-100");
+        let (_, no_match) = parse_json::<serde_json::Value>(
+            get_peers_scoped_filtered(
+                State(state.clone()),
+                headers,
+                axum::extract::Query(AdminListQuery {
+                    account: Some("nobody*".into()),
+                    ..Default::default()
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(no_match["total"], 0);
+    }
+
+    #[tokio::test]
+    async fn disabled_user_blocks_bind_login_and_notifies_online_peers() {
+        let state = AppState::test().await;
+        let (status, Json(created)) = create_user(
+            State(state.clone()),
+            Json(CreateUserRequest {
+                token: "tk-alice".into(),
+                password: "secret123".into(),
+                ..default_user("alice")
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!created.user.disabled);
+        let (status, _) = bind_user(
+            State(state.clone()),
+            peer_headers("peer_a"),
+            Json(BindUserRequest { token: "tk-alice".into() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // 桩 Signal：接收 /peer_command，记录下发给 Peer 的命令。
+        let received = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let received_clone = Arc::clone(&received);
+        let signal = axum::Router::new().route(
+            "/api/v1/internal/peer_command",
+            post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+                let received = Arc::clone(&received_clone);
+                async move {
+                    received.lock().expect("锁").push(payload);
+                    axum::Json(serde_json::json!({ "success": true }))
+                }
+            }),
+        );
+        let base = stub_base(signal).await;
+        state.set_signal_whitelist(signal_nodes_from(&format!("sig-1={base}")));
+        state.online.insert(
+            "peer_a".into(),
+            PeerStateEvent {
+                peer_id: "peer_a".into(),
+                remote_ip: "10.0.0.1".into(),
+                is_online: true,
+                connected_at: 1,
+                signal_id: "sig-1".into(),
+            },
+        );
+
+        let (status, Json(response)) = disable_users(
+            State(state.clone()),
+            Json(BatchAccountsRequest {
+                accounts: vec!["alice".into()],
+                account: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(response.success);
+        assert_eq!(response.updated, 1);
+        assert_eq!(response.notified, 1, "在线 Peer 应立即被通知重启");
+        {
+            let commands = received.lock().expect("锁");
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0]["peer_id"], "peer_a");
+            assert_eq!(commands[0]["command"], "restart");
+        }
+
+        let (_, Json(users)) = get_users(State(state.clone())).await;
+        assert!(users[0].disabled, "列表必须显示为已禁用");
+
+        let (status, Json(bound)) = bind_user(
+            State(state.clone()),
+            peer_headers("peer_b"),
+            Json(BindUserRequest { token: "tk-alice".into() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!bound.success);
+        assert!(
+            bound.message.to_lowercase().contains("disabled") || bound.message.contains("禁用"),
+            "{}",
+            bound.message
+        );
+        let (status, Json(me)) = get_my_user(State(state.clone()), peer_headers("peer_a")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(me.user.is_none());
+        let reason = check_peer_registration(&state, "peer_a", "tk-alice")
+            .await
+            .expect_err("禁用账号注册必须拒绝");
+        assert!(
+            reason.to_lowercase().contains("disabled") || reason.contains("禁用"),
+            "{reason}"
+        );
+        let (status, Json(login)) = login_peer_user(
+            State(state.clone()),
+            peer_headers("peer_b"),
+            Json(UserLoginRequest {
+                account: "alice".into(),
+                password: "secret123".into(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(!login.success);
+
+        let token = storage::sign_session("alice", storage::ROLE_FREE, unix_now() + 3600, &state.session_secret);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().expect("头"),
+        );
+        assert_eq!(authenticate(&state, &headers).await, AuthOutcome::Unauthorized);
+
+        // 重新启用后恢复登录/绑定能力。
+        let (status, Json(enabled)) = enable_users(
+            State(state.clone()),
+            Json(BatchAccountsRequest {
+                accounts: vec!["alice".into()],
+                account: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(enabled.success);
+        assert_eq!(enabled.updated, 1);
+        let (status, _) = bind_user(
+            State(state.clone()),
+            peer_headers("peer_b"),
+            Json(BindUserRequest { token: "tk-alice".into() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn bound_peer_limit_defaults_and_enforcement() {
+        assert_eq!(default_max_peers_for_user_type("no_user"), 0);
+        assert_eq!(default_max_peers_for_user_type("free_user"), 5);
+        assert_eq!(default_max_peers_for_user_type("vip_user"), 10);
+        assert_eq!(default_max_peers_for_user_type("enterprise_user"), 0);
+        let state = AppState::test().await;
+        assert_eq!(max_peers_for_user_type(&state, "no_user").await, 0);
+        assert_eq!(max_peers_for_user_type(&state, "free_user").await, 5);
+        assert_eq!(max_peers_for_user_type(&state, "vip_user").await, 10);
+        assert_eq!(max_peers_for_user_type(&state, "enterprise_user").await, 0);
+        let Json(view) = get_policy_max_peers(State(state.clone())).await;
+        assert_eq!(
+            (view.no_user, view.free_user, view.vip_user, view.enterprise_user),
+            (0, 5, 10, 0)
+        );
+
+        // no_user 固定 0 且不可修改。
+        let (status, Json(saved)) = save_policy_max_peers(
+            State(state.clone()),
+            Json(SaveMaxPeersRequest {
+                user_type: "no_user".into(),
+                max_peers: 1,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!saved.success);
+        assert_eq!(max_peers_for_user_type(&state, "no_user").await, 0);
+
+        let (status, Json(saved)) = save_policy_max_peers(
+            State(state.clone()),
+            Json(SaveMaxPeersRequest {
+                user_type: "free_user".into(),
+                max_peers: 2,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(saved.success);
+        assert_eq!(max_peers_for_user_type(&state, "free_user").await, 2);
+
+        for (account, role, token) in [
+            ("freeuser", storage::ROLE_FREE, "tk-free"),
+            ("vipuser", storage::ROLE_VIP, "tk-vip"),
+        ] {
+            let (status, _) = create_user(
+                State(state.clone()),
+                Json(CreateUserRequest {
+                    role: role.into(),
+                    token: token.into(),
+                    ..default_user(account)
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        // Free 已被管理员设为 2：前两个 Peer 绑定成功，第三个被拒；原 Peer 重绑不占新名额。
+        for peer in ["free-p1", "free-p2"] {
+            let (status, _) = bind_user(
+                State(state.clone()),
+                peer_headers(peer),
+                Json(BindUserRequest { token: "tk-free".into() }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "绑定 {peer} 应成功");
+        }
+        let (status, Json(rebound)) = bind_user(
+            State(state.clone()),
+            peer_headers("free-p1"),
+            Json(BindUserRequest { token: "tk-free".into() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "同一 Peer 重绑不重复占额");
+        assert!(rebound.success);
+        let (status, Json(limited)) = bind_user(
+            State(state.clone()),
+            peer_headers("free-p3"),
+            Json(BindUserRequest { token: "tk-free".into() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!limited.success);
+        assert!(limited.message.contains("2"), "提示应包含上限: {}", limited.message);
+        assert!(
+            state
+                .db
+                .binding_by_peer("free-p3")
+                .await
+                .expect("查绑定")
+                .is_none(),
+            "超限绑定不得落库"
+        );
+
+        // VIP 默认 10：前 10 个成功，第 11 个失败。
+        for index in 0..10 {
+            let peer = format!("vip-p{index}");
+            let (status, _) = bind_user(
+                State(state.clone()),
+                peer_headers(&peer),
+                Json(BindUserRequest { token: "tk-vip".into() }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "VIP 第 {} 个绑定应成功", index + 1);
+        }
+        let (status, Json(limited)) = bind_user(
+            State(state.clone()),
+            peer_headers("vip-p10"),
+            Json(BindUserRequest { token: "tk-vip".into() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(!limited.success);
+        // 0 = 不限：把 VIP 设为 0 后继续绑定成功。
+        let (status, _) = save_policy_max_peers(
+            State(state.clone()),
+            Json(SaveMaxPeersRequest {
+                user_type: "vip_user".into(),
+                max_peers: 0,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = bind_user(
+            State(state.clone()),
+            peer_headers("vip-p10"),
+            Json(BindUserRequest { token: "tk-vip".into() }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "0 表示不限制");
+    }
+
+    #[tokio::test]
+    async fn batch_delete_cleans_users_and_peers() {
+        let state = AppState::test().await;
+        for account in ["alice", "bob", "charlie"] {
+            let (status, _) = create_user(
+                State(state.clone()),
+                Json(default_user(account)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        for (peer, account) in [("p1", "alice"), ("p2", "bob")] {
+            state.db.upsert_binding(peer, account, 1).await.expect("绑定");
+            state.db.upsert_peer(peer, "10.0.0.1", true, 1).await.expect("节点");
+            state.online.insert(
+                peer.into(),
+                PeerStateEvent {
+                    peer_id: peer.into(),
+                    remote_ip: "10.0.0.1".into(),
+                    is_online: false,
+                    connected_at: 1,
+                    signal_id: String::new(),
+                },
+            );
+        }
+        let (status, Json(response)) = batch_delete_peers(
+            State(state.clone()),
+            Json(BatchPeersRequest {
+                peer_ids: vec!["p1".into(), "ghost".into(), "p1".into()],
+                peer_id: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(response.success);
+        assert_eq!(response.deleted, 1);
+        assert_eq!(response.missing, vec!["ghost".to_string()]);
+        assert!(state.db.binding_by_peer("p1").await.expect("查").is_none());
+        assert!(state.db.list_peers().await.expect("列").iter().all(|p| p.peer_id != "p1"));
+        assert!(!state.online.contains_key("p1"));
+        assert!(state.online.contains_key("p2"), "未选中的节点不受影响");
+
+        let (status, Json(response)) = batch_delete_users(
+            State(state.clone()),
+            Json(BatchAccountsRequest {
+                accounts: vec!["alice".into(), "bob".into()],
+                account: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(response.success);
+        assert_eq!(response.deleted, 2);
+        let remaining = state.db.list_users().await.expect("列用户");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].account, "charlie");
+        assert!(
+            state.db.binding_by_peer("p2").await.expect("查").is_none(),
+            "删除用户必须同时删除其绑定"
+        );
+    }
+    #[tokio::test]
+    async fn enterprise_user_has_vip_policy_and_unlimited_bindings() {
+        let state = AppState::test().await;
+        let vip = mock_policy("vip_user");
+        let enterprise = mock_policy("enterprise_user");
+        assert_eq!(enterprise.max_connections, vip.max_connections);
+        assert_eq!(enterprise.max_publish_ports, vip.max_publish_ports);
+        assert_eq!(enterprise.rate_limit_kbps, vip.rate_limit_kbps);
+        assert_eq!(enterprise.relays, vip.relays);
+        assert_eq!(enterprise.stuns, vip.stuns);
+        assert_eq!(
+            common::policy_user_type_for_role(storage::ROLE_ENTERPRISE),
+            "enterprise_user"
+        );
+
+        // 未注册的套餐类型不能写入策略。
+        let (status, Json(rejected)) = save_policy(
+            State(state.clone()),
+            Json(PolicySaveRequest {
+                user_type: "root".into(),
+                max_connections: 1,
+                max_publish_ports: 1,
+                rate_limit_kbps: None,
+                relays: None,
+                stuns: None,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!rejected.success);
+
+        let (status, Json(created)) = create_user(
+            State(state.clone()),
+            Json(CreateUserRequest {
+                role: storage::ROLE_ENTERPRISE.into(),
+                token: "tk-enterprise".into(),
+                ..default_user("enterprise1")
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created.user.role, storage::ROLE_ENTERPRISE);
+
+        // 企业用户默认不限制绑定节点数：连续绑定 12 个都应成功。
+        for index in 0..12 {
+            let peer = format!("ent-p{index}");
+            let (status, _) = bind_user(
+                State(state.clone()),
+                peer_headers(&peer),
+                Json(BindUserRequest {
+                    token: "tk-enterprise".into(),
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "企业用户第 {} 个绑定应成功", index + 1);
+        }
+        for index in 0..12 {
+            let peer = format!("ent-p{index}");
+            state.online.insert(
+                peer.clone(),
+                PeerStateEvent {
+                    peer_id: peer,
+                    remote_ip: "10.0.0.1".into(),
+                    is_online: true,
+                    connected_at: 1,
+                    signal_id: String::new(),
+                },
+            );
+        }
+        assert!(account_is_vip_editable(&state, "enterprise1").await);
+        assert!(check_binding_limit(
+            &state,
+            &state
+                .db
+                .user_by_account("enterprise1")
+                .await
+                .expect("查")
+                .expect("存在"),
+            Some("ent-p-new"),
+        )
+        .await
+        .is_ok());
+
+        let peers = peers_snapshot(&state, None).await;
+        assert_eq!(peers.len(), 12);
+        assert!(peers.iter().all(|peer| {
+            peer.role == storage::ROLE_ENTERPRISE
+                && peer.user_type == "enterprise_user"
+                && peer.policy == "enterprise_user"
+        }));
+
+        // enterprise_user 策略可独立保存并读回。
+        let (status, Json(saved)) = save_policy(
+            State(state.clone()),
+            Json(PolicySaveRequest {
+                user_type: "enterprise_user".into(),
+                max_connections: 321,
+                max_publish_ports: 4,
+                rate_limit_kbps: None,
+                relays: Some(Vec::new()),
+                stuns: Some(common::default_stun_servers()),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(saved.success);
+        assert_eq!(saved.policy.max_connections, 321);
+        let Json(loaded) = get_policy(State(state.clone()), policy_headers("enterprise_user")).await;
+        assert_eq!(loaded.max_connections, 321);
+        assert_eq!(loaded.max_publish_ports, 4);
+        let Json(vip_loaded) = get_policy(State(state.clone()), policy_headers("vip_user")).await;
+        assert_eq!(vip_loaded.max_connections, 0, "保存企业策略不能影响 VIP 默认值");
+
+        // 企业用户绑定节点数默认 0（不限），且管理端可调整。
+        let (status, Json(saved)) = save_policy_max_peers(
+            State(state.clone()),
+            Json(SaveMaxPeersRequest {
+                user_type: "enterprise_user".into(),
+                max_peers: 3,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(saved.success);
+        assert_eq!(max_peers_for_user_type(&state, "enterprise_user").await, 3);
     }
 }

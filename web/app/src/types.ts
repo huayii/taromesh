@@ -2,7 +2,7 @@
 
 export type TabId = 'peers' | 'signals' | 'users' | 'profile' | 'policy' | 'branding'
 
-export type PolicyKind = 'no_user' | 'free_user' | 'vip_user'
+export type PolicyKind = 'no_user' | 'free_user' | 'vip_user' | 'enterprise_user'
 
 export interface Peer {
   peer_id: string
@@ -45,6 +45,8 @@ export interface User {
   /** VIP 剩余天数；非 VIP 为 null。 */
   vip_days_left?: number | null
   settings_updated_at?: number
+  /** 管理员是否已禁用该账号。 */
+  disabled?: boolean
   peers?: UserPeer[]
 }
 
@@ -88,6 +90,8 @@ export type Numish = number | string
 export interface PolicyState {
   max_connections: Numish
   max_publish_ports: Numish
+  /** 每角色允许绑定的节点数；0 = 不限，no_user 固定为 0。 */
+  max_peers: Numish
   rate_limit_kbps: number | null
   relays: Relay[]
   stuns: Stun[]
@@ -100,6 +104,14 @@ export interface PolicyResponse {
   rate_limit_kbps: number | null
   relays?: Relay[]
   stuns?: Stun[]
+}
+
+/** GET /api/v1/policy/max-peers */
+export interface MaxPeersResponse {
+  no_user: number
+  free_user: number
+  vip_user: number
+  enterprise_user: number
 }
 
 export type CommandKind = 'blacklist_add' | 'blacklist_remove' | 'blacklist_list'

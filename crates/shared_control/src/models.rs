@@ -55,6 +55,8 @@ pub const SCHEMA_SQL: &[&str] = &[
         created_at BIGINT NOT NULL DEFAULT 0,
         -- VIP 到期时间（Unix 秒）。0 = 无到期时间（非 VIP 或永久）。
         vip_expires_at BIGINT NOT NULL DEFAULT 0,
+        -- 管理员禁用标记（1 = 禁用，禁止登录/绑定/注册；0 = 正常）。
+        disabled BIGINT NOT NULL DEFAULT 0,
         -- 该用户最近一次「设置变更」的时间。客户端启动时用它判断
         -- 是否需要重新加载策略/品牌等设置（见需求 #7）。
         settings_updated_at BIGINT NOT NULL DEFAULT 0
@@ -418,6 +420,9 @@ pub struct UserRow {
     /// VIP 到期时间（Unix 秒）；0 = 无到期时间。
     #[sqlx(default)]
     pub vip_expires_at: i64,
+    /// 管理员禁用标记；1 = 已禁用。
+    #[sqlx(default)]
+    pub disabled: i64,
     /// 最近一次设置变更时间（Unix 秒）；0 = 从未变更。
     #[sqlx(default)]
     pub settings_updated_at: i64,

@@ -284,6 +284,7 @@ private fun RoleRow(user: UserInfo?) {
     val role = user?.role.orEmpty()
     val label = when {
         user == null -> "—"
+        user.isEnterprise -> I18n.t("Enterprise user")
         user.isVip && user.vipDaysLeft > 0 ->
             I18n.t("VIP Lv.{level} · {days} days left", "level" to user.vipLevel, "days" to user.vipDaysLeft)
         user.isVip -> I18n.t("VIP Lv.{level}", "level" to user.vipLevel)
