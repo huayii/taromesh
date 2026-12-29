@@ -101,7 +101,7 @@ export function BrandingForm({ initial }: { initial: MyBranding }) {
               value={form.email}
               onChange={(e) => update("email", e.target.value)}
               className={inputClass}
-              placeholder={initial.defaults.email || "support@example.com"}
+                placeholder={initial.defaults.email || "support@taromesh.com"}
             />
           </div>
           <div>

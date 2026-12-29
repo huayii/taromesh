@@ -6,6 +6,7 @@ import { DocBlocks } from "@/components/docs/doc-blocks";
 import { DOC_ORDER, getDoc, getDocNeighbors, isDocSlug } from "@/lib/docs";
 import { t } from "@/lib/i18n";
 import { getLocale } from "@/lib/i18n-server";
+import { resolveLocalAssetUrls } from "@/lib/download-links";
 
 export const dynamicParams = false;
 
@@ -32,6 +33,25 @@ export default async function DocDetailPage({ params }: Props) {
 
   const groupTitle = page.group === "guides" ? m.guidesTitle : m.deployTitle;
   const { prev, next } = getDocNeighbors(locale, page.slug);
+  const localAssets = await resolveLocalAssetUrls();
+  const localHref = (href: string | undefined) => {
+    if (!href) return href;
+    for (const [asset, url] of Object.entries(localAssets)) {
+      if (href.endsWith(`/${asset}`)) return url;
+    }
+    return href;
+  };
+  const sections = page.sections.map((section) => ({
+    ...section,
+    blocks: section.blocks.map((block) =>
+      block.type === "cards"
+        ? {
+            ...block,
+            items: block.items.map((card) => ({ ...card, href: localHref(card.href) ?? card.href })),
+          }
+        : block,
+    ),
+  }));
 
   return (
     <article>
@@ -67,7 +87,7 @@ export default async function DocDetailPage({ params }: Props) {
 
       <div className="mt-8 xl:grid xl:grid-cols-[minmax(0,1fr)_190px] xl:gap-10">
         <div className="min-w-0">
-          {page.sections.map((section, index) => (
+          {sections.map((section, index) => (
             <section
               key={section.id}
               id={section.id}

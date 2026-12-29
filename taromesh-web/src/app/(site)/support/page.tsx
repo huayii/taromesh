@@ -6,7 +6,7 @@ import { t } from "@/lib/i18n";
 import { getLocale } from "@/lib/i18n-server";
 import { getDoc } from "@/lib/docs";
 
-const SUPPORT_EMAIL = "support@example.com";
+const SUPPORT_EMAIL = "support@taromesh.com";
 
 export async function generateMetadata(): Promise<Metadata> {
   const m = t(await getLocale()).supportPage;

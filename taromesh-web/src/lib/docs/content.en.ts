@@ -1060,7 +1060,13 @@ user_token=<token written automatically after sign-in>`
             type: "note",
             tone: "info",
             title: "Runtime and SmartScreen",
-            text: "WebView2 Runtime is required (bundled with Windows 11 and recent Windows 10; otherwise install Microsoft Edge WebView2 Runtime). `wintun.dll` ships with the package. If SmartScreen warns, verify `SHA256SUMS` from the release page first; a development self-signed certificate does not remove SmartScreen prompts."
+            text: "WebView2 Runtime is required (bundled with Windows 11 and recent Windows 10; otherwise install Microsoft Edge WebView2 Runtime). `wintun.dll` ships with the package."
+          },
+          {
+            type: "note",
+            tone: "warn",
+            title: "What to do when Microsoft Defender SmartScreen warns during installation",
+            text: "If double-clicking `TaroMesh-Setup-*.exe` shows “Windows protected your PC / Microsoft Defender SmartScreen”, the installer simply has not built enough download reputation yet; it does not mean the file is corrupted. First verify the file's SHA-256 against `SHA256SUMS` on the release page. Once it matches, click “More info” → “Run anyway” in the prompt and finish the installer. A development self-signed certificate does not remove this prompt. If you prefer not to bypass SmartScreen (or only need the portable build), download `TaroMesh-<version>-x64.zip` (or the arm64 zip), right-click the zip → Properties → check “Unblock” → extract it, then run `client-gui.exe`; on first use, “Install and start backend service” on the Home page requires UAC confirmation."
           }
         ]
       },
@@ -1918,7 +1924,7 @@ database=./taromesh-web.db
 # STUN list handed to clients
 stun_servers=stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302
 # Support contact included with registration responses
-#support_email=support@example.com
+#support_email=support@taromesh.com
 #support_phone=
 
 # Optional: let Web Server serve HTTPS directly (both files required)

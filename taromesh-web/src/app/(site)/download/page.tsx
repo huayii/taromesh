@@ -13,10 +13,15 @@ export async function generateMetadata(): Promise<Metadata> {
   return { title: m.title, description: m.description };
 }
 
-export default async function DownloadPage() {
+export default async function DownloadPage({
+  searchParams,
+}: {
+  searchParams?: Promise<{ platform?: string; arch?: string }>;
+}) {
   const locale = await getLocale();
   const m = t(locale).downloadPage;
   const docs = t(locale).docs;
+  const params = (await searchParams) ?? {};
 
   return (
     <div className="container-page py-20">
@@ -26,7 +31,11 @@ export default async function DownloadPage() {
       </p>
 
       <div className="mt-12">
-        <DownloadGrid locale={locale} />
+        <DownloadGrid
+          locale={locale}
+          recommendedPlatform={typeof params.platform === "string" ? params.platform : undefined}
+          recommendedArch={typeof params.arch === "string" ? params.arch : undefined}
+        />
       </div>
 
       <div className="mx-auto mt-12 max-w-3xl space-y-3 text-sm leading-relaxed text-slate-500">

@@ -124,6 +124,8 @@ export type DownloadVariant =
 export type PlatformDownload = {
   /** 显示用的版本 / 架构标签（如 x64、x86_64、universal）。 */
   arch?: string;
+  /** 归一化架构键，用于从首页推荐时匹配当前浏览器平台。 */
+  archKey?: "x86_64" | "aarch64" | "universal";
   variant: DownloadVariant;
   format: string;
   /** Release 制品文件名；与 href 二选一。 */
@@ -131,6 +133,11 @@ export type PlatformDownload = {
   href?: string;
   /** App Store 等尚未上架的占位链接。 */
   soon?: boolean;
+  /**
+   * 对应的自动更新制品（platform/arch）。只有命中的条目才可能在 EdgeOne
+   * 国内节点走 web-server 本地下载；其它安装包仍走 GitHub Release。
+   */
+  update?: { platform: "windows" | "linux" | "macos" | "android"; arch: string };
 };
 
 export type Platform = {
@@ -160,10 +167,10 @@ export const PLATFORMS: Platform[] = [
     format: ".exe / .zip",
     docsHref: "/docs/clients#windows",
     downloads: [
-      { variant: "installer", arch: "x64", format: ".exe", asset: `TaroMesh-Setup-${RELEASE_VERSION}-x64.exe` },
-      { variant: "installer", arch: "arm64", format: ".exe", asset: `TaroMesh-Setup-${RELEASE_VERSION}-arm64.exe` },
-      { variant: "portable", arch: "x64", format: ".zip", asset: `TaroMesh-${RELEASE_VERSION}-x64.zip` },
-      { variant: "portable", arch: "arm64", format: ".zip", asset: `TaroMesh-${RELEASE_VERSION}-arm64.zip` },
+      { variant: "installer", arch: "x64", archKey: "x86_64", format: ".exe", asset: `TaroMesh-Setup-${RELEASE_VERSION}-x64.exe` },
+      { variant: "installer", arch: "arm64", archKey: "aarch64", format: ".exe", asset: `TaroMesh-Setup-${RELEASE_VERSION}-arm64.exe` },
+      { variant: "portable", arch: "x64", archKey: "x86_64", format: ".zip", asset: `TaroMesh-${RELEASE_VERSION}-x64.zip`, update: { platform: "windows", arch: "x86_64" } },
+      { variant: "portable", arch: "arm64", archKey: "aarch64", format: ".zip", asset: `TaroMesh-${RELEASE_VERSION}-arm64.zip`, update: { platform: "windows", arch: "aarch64" } },
     ],
   },
   {
@@ -174,10 +181,10 @@ export const PLATFORMS: Platform[] = [
     format: ".run / .zip",
     docsHref: "/docs/clients#linux",
     downloads: [
-      { variant: "run", arch: "x86_64", format: ".run", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-x86_64.run` },
-      { variant: "run", arch: "aarch64", format: ".run", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-aarch64.run` },
-      { variant: "zip", arch: "x86_64", format: ".zip", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-x86_64.zip` },
-      { variant: "zip", arch: "aarch64", format: ".zip", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-aarch64.zip` },
+      { variant: "run", arch: "x86_64", archKey: "x86_64", format: ".run", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-x86_64.run` },
+      { variant: "run", arch: "aarch64", archKey: "aarch64", format: ".run", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-aarch64.run` },
+      { variant: "zip", arch: "x86_64", archKey: "x86_64", format: ".zip", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-x86_64.zip`, update: { platform: "linux", arch: "x86_64" } },
+      { variant: "zip", arch: "aarch64", archKey: "aarch64", format: ".zip", asset: `taromesh-desktop-${RELEASE_VERSION}-linux-aarch64.zip`, update: { platform: "linux", arch: "aarch64" } },
     ],
   },
   {
@@ -197,7 +204,7 @@ export const PLATFORMS: Platform[] = [
     format: ".apk",
     docsHref: "/docs/clients#android",
     downloads: [
-      { variant: "apk", arch: "universal", format: ".apk", asset: `taromesh-android-release-universal-${RELEASE_VERSION}.apk` },
+      { variant: "apk", arch: "universal", archKey: "universal", format: ".apk", asset: `taromesh-android-release-universal-${RELEASE_VERSION}.apk`, update: { platform: "android", arch: "" } },
     ],
   },
   {
@@ -219,10 +226,10 @@ export const PLATFORMS: Platform[] = [
     format: ".dmg / .zip",
     docsHref: "/docs/clients",
     downloads: [
-      { variant: "dmg", arch: "Apple Silicon", format: ".dmg", asset: `taromesh-macos-${RELEASE_VERSION}.dmg` },
-      { variant: "portable", arch: "Apple Silicon", format: ".zip", asset: `taromesh-macos-${RELEASE_VERSION}.zip` },
-      { variant: "dmg", arch: "Intel x86_64", format: ".dmg", asset: `taromesh-macos-${RELEASE_VERSION}-x86_64.dmg` },
-      { variant: "portable", arch: "Intel x86_64", format: ".zip", asset: `taromesh-macos-${RELEASE_VERSION}-x86_64.zip` },
+      { variant: "dmg", arch: "Apple Silicon", archKey: "aarch64", format: ".dmg", asset: `taromesh-macos-${RELEASE_VERSION}.dmg` },
+      { variant: "portable", arch: "Apple Silicon", archKey: "aarch64", format: ".zip", asset: `taromesh-macos-${RELEASE_VERSION}.zip`, update: { platform: "macos", arch: "aarch64" } },
+      { variant: "dmg", arch: "Intel x86_64", archKey: "x86_64", format: ".dmg", asset: `taromesh-macos-${RELEASE_VERSION}-x86_64.dmg` },
+      { variant: "portable", arch: "Intel x86_64", archKey: "x86_64", format: ".zip", asset: `taromesh-macos-${RELEASE_VERSION}-x86_64.zip`, update: { platform: "macos", arch: "x86_64" } },
     ],
   },
 ];

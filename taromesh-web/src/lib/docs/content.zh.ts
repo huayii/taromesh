@@ -1010,7 +1010,13 @@ user_token=<登录后自动写入的令牌>`
             type: "note",
             tone: "info",
             title: "运行环境与 SmartScreen",
-            text: "系统需要 WebView2 运行时（Windows 11 与较新的 Windows 10 已内置；缺失时安装 Microsoft Edge WebView2 Runtime）。`wintun.dll` 随包提供。若出现 SmartScreen 提示，请先核对发布页的 `SHA256SUMS`；开发自签名证书不能消除 SmartScreen 提示。"
+            text: "系统需要 WebView2 运行时（Windows 11 与较新的 Windows 10 已内置；缺失时安装 Microsoft Edge WebView2 Runtime）。`wintun.dll` 随包提供。"
+          },
+          {
+            type: "note",
+            tone: "warn",
+            title: "安装时出现 Microsoft Defender SmartScreen 提示怎么办",
+            text: "双击 `TaroMesh-Setup-*.exe` 时如果弹出「Windows 已保护你的电脑 / Microsoft Defender SmartScreen」，这是因为安装包暂时还没有积累足够的下载信誉，并不代表文件损坏。请先到发布页核对 `SHA256SUMS` 中对应文件的 SHA-256；确认一致后，点击提示框中的「更多信息」→「仍要运行」，再按安装向导完成安装。开发自签名证书不能消除该提示。如果不想绕过 SmartScreen（或者只需要绿色版），请直接下载 `TaroMesh-<版本>-x64.zip`（或 arm64 版），右键压缩包「属性」→ 勾选「解除锁定」后解压，运行其中的 `client-gui.exe`；首次在首页点「安装并启动后台服务」时需要 UAC 授权。"
           }
         ]
       },
@@ -1819,7 +1825,7 @@ database=./taromesh-web.db
 # 下发给客户端的 STUN 列表
 stun_servers=stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302
 # 支持联系方式（随注册回执下发给客户端）
-#support_email=support@example.com
+#support_email=support@taromesh.com
 #support_phone=
 
 # 可选：直接让 Web Server 监听 HTTPS（两项都配置才启用）

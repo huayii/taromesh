@@ -3,6 +3,7 @@ import { Icon } from "@/components/icons";
 import type { IconName } from "@/components/icons";
 import { FeatureGrid } from "@/components/feature-grid";
 import { DownloadGrid } from "@/components/download-grid";
+import { DownloadCta } from "@/components/download-cta";
 import { SectionHeading } from "@/components/section-heading";
 import { t } from "@/lib/i18n";
 import { getLocale } from "@/lib/i18n-server";
@@ -38,10 +39,7 @@ export default async function HomePage() {
               {m.desc}
             </p>
             <div className="mt-9 flex animate-fade-up flex-col items-center justify-center gap-3 sm:flex-row">
-              <Link href="/download" className="btn-primary w-full sm:w-auto">
-                <Icon name="download" className="h-4 w-4" />
-                {m.ctaDownload}
-              </Link>
+              <DownloadCta label={m.ctaDownload} className="btn-primary w-full sm:w-auto" showIcon />
               <Link href="/docs" className="btn-ghost w-full sm:w-auto">
                 <Icon name="files" className="h-4 w-4" />
                 {m.ctaDocs}
@@ -174,9 +172,7 @@ export default async function HomePage() {
               <Link href="/auth/register" className="btn-primary w-full sm:w-auto">
                 {m.finalRegister}
               </Link>
-              <Link href="/download" className="btn-ghost w-full sm:w-auto">
-                {m.finalDownload}
-              </Link>
+              <DownloadCta label={m.finalDownload} className="btn-ghost w-full sm:w-auto" />
             </div>
           </div>
         </div>
