@@ -1504,6 +1504,9 @@ mod tests {
     /// 每台都必须补 taromesh→wan 转发，并只在 LAN 出口对 mesh 源网段做 SNAT。
     #[test]
     fn five_firmwares_and_nanopi_ipk_baselines_are_covered() {
+        // 用变量保存地址，避免公开导出替换测试网段后 rustfmt 因行长变化产生格式漂移。
+        let snat_ip = "198.18.10.251";
+        let lan_cidr = "198.18.10.0/24";
         for (device, fw4) in [
             ("zbt-we826-16M 19.07.10 fw3", false),
             ("zbt-wg3526-16M 19.07.10 fw3", false),
@@ -1531,19 +1534,11 @@ mod tests {
                     "{device}: 应为 fw4 config nat"
                 );
                 assert!(
-                    has_set(
-                        &plan,
-                        "firewall.taromesh_snat_lan.snat_ip",
-                        "198.18.10.251"
-                    ),
+                    has_set(&plan, "firewall.taromesh_snat_lan.snat_ip", snat_ip),
                     "{device}: fw4 SNAT 地址不匹配"
                 );
                 assert!(
-                    has_set(
-                        &plan,
-                        "firewall.taromesh_snat_lan.dest_ip",
-                        "198.18.10.0/24"
-                    ),
+                    has_set(&plan, "firewall.taromesh_snat_lan.dest_ip", lan_cidr),
                     "{device}: fw4 必须用 dest_ip 限定 LAN 网段"
                 );
             } else {
