@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AuthShell } from "@/components/auth-shell";
+import { CaptchaField, useCaptchaChallenge } from "@/components/auth-captcha";
 import { useMessages } from "@/components/locale-provider";
 import { LocaleSwitcher } from "@/components/locale-switcher";
 
@@ -16,6 +17,7 @@ export default function RegisterPage() {
   const [form, setForm] = useState({ account: "", password: "", email: "", phone: "" });
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const { challenge, answer, setAnswer, refresh, loading } = useCaptchaChallenge();
 
   function update(key: keyof typeof form, value: string) {
     setForm((prev) => ({ ...prev, [key]: value }));
@@ -23,23 +25,37 @@ export default function RegisterPage() {
 
   async function onSubmit(event: React.FormEvent) {
     event.preventDefault();
+    if (!challenge) {
+      setError(m.captchaLoadFailed);
+      return;
+    }
+    if (!answer.trim()) {
+      setError(m.captchaRequired);
+      return;
+    }
     setBusy(true);
     setError("");
     try {
       const res = await fetch("/api/auth/register", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(form),
+        body: JSON.stringify({
+          ...form,
+          captchaToken: challenge.token,
+          captchaAnswer: answer,
+        }),
       });
       const data = (await res.json().catch(() => ({}))) as { message?: string };
       if (!res.ok) {
         setError(data.message || m.registerFailed);
+        await refresh();
         return;
       }
       router.push("/dashboard");
       router.refresh();
     } catch {
       setError(m.networkError);
+      await refresh();
     } finally {
       setBusy(false);
     }
@@ -121,6 +137,14 @@ export default function RegisterPage() {
             placeholder="+86 …"
           />
         </div>
+        <CaptchaField
+          challenge={challenge}
+          answer={answer}
+          loading={loading}
+          onAnswerChange={setAnswer}
+          onRefresh={refresh}
+          messages={m}
+        />
         {error && (
           <p
             role="alert"
@@ -129,7 +153,7 @@ export default function RegisterPage() {
             {error}
           </p>
         )}
-        <button type="submit" disabled={busy} className="btn-primary w-full">
+        <button type="submit" disabled={busy || !challenge} className="btn-primary w-full">
           {busy ? m.registering : m.register}
         </button>
       </form>

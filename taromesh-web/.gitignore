@@ -29,3 +29,6 @@ yarn-error.log*
 
 # edgeone pages local link/build cache
 /.edgeone/
+
+# build-time generated captcha signing secret
+/src/lib/captcha-secret.generated.ts

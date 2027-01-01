@@ -3,11 +3,11 @@
   "version": "0.2.1",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
+    "dev": "node scripts/generate-captcha-secret.mjs && next dev",
+    "build": "node scripts/generate-captcha-secret.mjs && next build",
     "start": "next start",
-    "typecheck": "tsc --noEmit",
-    "test": "node --test tests/api-base.test.mjs"
+    "typecheck": "node scripts/generate-captcha-secret.mjs && tsc --noEmit",
+    "test": "node scripts/generate-captcha-secret.mjs && node --test tests/api-base.test.mjs tests/captcha.test.mjs"
   },
   "dependencies": {
     "next": "15.5.29",

@@ -91,6 +91,12 @@ web-server，不依赖 Vercel/EdgeOne 项目里可能过期的 `TAROMESH_API_BAS
 更新代理仍可按原有逻辑回退到官方 web-server。自建部署使用自定义域名时只使用
 自己的 `TAROMESH_API_BASE_URL`，不会回退到官方服务器。
 
+登录/注册表单带站内图形验证码，由 Next 服务端生成挑战并用 AES-GCM 加密答案，
+不依赖 Cloudflare/Google 等外部验证码服务。`pnpm build` 前的
+`scripts/generate-captcha-secret.mjs` 会自动生成仅存在于服务端产物的随机签名
+密钥（生成文件已被忽略）；需要跨实例共享时设置 `TAROMESH_CAPTCHA_SECRET`。
+登录/注册 API 同时校验验证码，失败会刷新挑战。
+
 ## 已知限制 / 后续
 
 - 审计日志页当前为占位，账号维度审计查询接口待补充。
