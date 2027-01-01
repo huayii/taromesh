@@ -58,6 +58,8 @@ class TaroMeshVpnService : VpnService() {
         private const val PLACEHOLDER_VIP = "100.64.0.2"
         private const val PREFS = "taromesh"
         private const val KEY_VIP = "virtual_ip"
+        /** 系统 VPN 需要对端 LAN 路由的远端网段（来自核心 `vpn_routes`）。 */
+        private const val KEY_ROUTES = "vpn_routes_v2"
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -68,6 +70,7 @@ class TaroMeshVpnService : VpnService() {
     @Volatile private var tunFd: Int = -1
     @Volatile private var running = false
     @Volatile private var currentVip = ""
+    @Volatile private var currentRoutes: Set<String> = emptySet()
     /** 本进程内是否已经拉起过 Rust 核心（不可重复 start）。 */
     @Volatile private var coreStarted = false
 
@@ -131,8 +134,9 @@ class TaroMeshVpnService : VpnService() {
         val cached = prefs.getString(KEY_VIP, "").orEmpty()
         val bootstrapVip = cached.ifEmpty { PLACEHOLDER_VIP }
         currentVip = bootstrapVip
+        currentRoutes = prefs.getStringSet(KEY_ROUTES, emptySet())?.toSet() ?: emptySet()
 
-        val fd = establish(bootstrapVip)
+        val fd = establish(bootstrapVip, currentRoutes)
         if (fd < 0) {
             publish(
                 VpnState(
@@ -171,8 +175,7 @@ class TaroMeshVpnService : VpnService() {
         scope.launch {
             val real = awaitVirtualIp(25_000)
             if (real != null && real != currentVip) {
-                rebuildWithVip(real)
-                prefs.edit().putString(KEY_VIP, real).apply()
+                rebuildTunnel(real, currentRoutes)
             }
             publish(VpnState(true, "Running", I18n.t("Running"), currentVip))
             updateNotification(I18n.t("Running · {ip}", "ip" to currentVip))
@@ -180,37 +183,60 @@ class TaroMeshVpnService : VpnService() {
         startWatcher()
     }
 
-    /** 定期对齐服务端分配的 VIP（服务端按 peer 固定分配，正常不会变）。 */
+    /**
+     * 定期对齐 VIP 与系统 VPN 的远端网段。对端 `push_routes` 在组网成功后才
+     * 落地到核心，必须随核心返回的 `vpn_routes` 重新建立 VpnService 路由。
+     */
     private fun startWatcher() {
         watcher?.cancel()
         watcher = scope.launch {
+            var first = true
             while (isActive && running) {
-                delay(10_000)
+                delay(if (first) 1_500 else 5_000)
+                first = false
                 if (!running) break
                 val status = queryStatus() ?: continue
                 val virtualIp = status.optJSONObject("wireguard")?.optString("virtual_ip").orEmpty()
+                val routes = queryVpnRoutes()
                 if (virtualIp.isNotEmpty() && virtualIp != currentVip) {
-                    rebuildWithVip(virtualIp)
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putString(KEY_VIP, virtualIp).apply()
+                    rebuildTunnel(virtualIp, routes ?: currentRoutes)
+                } else if (routes != null && routes != currentRoutes) {
+                    rebuildTunnel(currentVip, routes)
                 }
             }
         }
     }
 
-    private suspend fun rebuildWithVip(vip: String) = gate.withLock {
-        if (!running || vip == currentVip) return@withLock
-        publish(VpnState(true, "Switching virtual IP…", I18n.t("Switching virtual IP…"), vip))
+    /** VIP 或远端网段变化时重建 TUN；核心重启后会自动恢复已保存的组网连接。 */
+    private suspend fun rebuildTunnel(vip: String, routes: Set<String>) = gate.withLock {
+        if (!running || (vip == currentVip && routes == currentRoutes)) return@withLock
+        val vipChanged = vip != currentVip
+        val title = if (vipChanged) "Switching virtual IP…" else "Updating mesh routes…"
+        publish(VpnState(true, title, I18n.t(title), vip))
         NativeBridge.stop()
-        awaitCoreExit(5_000)
+        if (!awaitCoreExit(15_000)) {
+            // 旧核心未退出时绝不能启动新核心：NativeBridge.start 会因 STARTED 仍为真
+            // 而直接返回 0，留下“路由已变、数据面仍由旧 TUN 接管”的假成功状态。
+            publish(
+                VpnState(
+                    false,
+                    "Failed to stop the backend service",
+                    I18n.t("Failed to stop the backend service"),
+                    currentVip,
+                    I18n.t("Unable to stop the old backend service; please restart the app"),
+                )
+            )
+            updateNotification(I18n.t("Failed to stop the backend service"))
+            return@withLock
+        }
         coreStarted = false
-        val fd = establish(vip)
+        val fd = establish(vip, routes)
         if (fd < 0) {
             publish(
                 VpnState(
                     false,
-                    "Failed to switch virtual IP",
-                    I18n.t("Failed to switch virtual IP"),
+                    if (vipChanged) "Failed to switch virtual IP" else "Failed to update mesh routes",
+                    I18n.t(if (vipChanged) "Failed to switch virtual IP" else "Failed to update mesh routes"),
                     currentVip,
                     I18n.t("Unable to rebuild the VPN interface"),
                 )
@@ -221,7 +247,27 @@ class TaroMeshVpnService : VpnService() {
         }
         tunFd = fd
         currentVip = vip
-        NativeBridge.start(fd, MTU, AppFiles.configFile(this).absolutePath)
+        currentRoutes = routes
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putString(KEY_VIP, vip)
+            .putStringSet(KEY_ROUTES, routes.toSet())
+            .apply()
+        val rc = NativeBridge.start(fd, MTU, AppFiles.configFile(this).absolutePath)
+        if (rc != 0) {
+            publish(
+                VpnState(
+                    false,
+                    "Start failed",
+                    I18n.t("Start failed"),
+                    currentVip,
+                    I18n.t("Rust core failed to start ({code})", "code" to rc),
+                )
+            )
+            NativeBridge.stop()
+            running = false
+            stopSelf()
+            return@withLock
+        }
         coreStarted = true
         publish(VpnState(true, "Running", I18n.t("Running"), vip))
         updateNotification(I18n.t("Running · {ip}", "ip" to vip))
@@ -255,7 +301,7 @@ class TaroMeshVpnService : VpnService() {
     // MARK: - TUN
 
     /** 创建/重建 TUN 接口；返回 detach 后的裸 fd，失败返回 -1。 */
-    private fun establish(vip: String): Int {
+    private fun establish(vip: String, routes: Set<String>): Int {
         return try {
             val builder = Builder()
                 .setSession("TaroMesh")
@@ -263,6 +309,7 @@ class TaroMeshVpnService : VpnService() {
                 .addAddress(vip, 10) // 100.64.0.0/10
                 .addRoute("100.64.0.0", 10)
                 .setBlocking(false)
+            routes.sorted().forEach { route -> addRoute(builder, route) }
             // 本 App 自身（守护进程的信令/TURN/网关连接）不走隧道，避免回环。
             runCatching { builder.addDisallowedApplication(packageName) }
             val descriptor = builder.establish() ?: return -1
@@ -281,12 +328,23 @@ class TaroMeshVpnService : VpnService() {
         }
     }
 
-    private suspend fun awaitCoreExit(timeoutMs: Long) {
+    /** 把核心返回的 `address/prefix` 加入 VPN 路由；非法条目跳过，不影响基础路由。 */
+    private fun addRoute(builder: Builder, cidr: String) {
+        val text = cidr.trim()
+        val slash = text.lastIndexOf('/')
+        if (slash <= 0) return
+        val prefix = text.substring(slash + 1).toIntOrNull() ?: return
+        if (prefix !in 0..32) return
+        runCatching { builder.addRoute(text.substring(0, slash), prefix) }
+    }
+
+    private suspend fun awaitCoreExit(timeoutMs: Long): Boolean {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
-            if (NativeBridge.isStarted() == 0) return
-            delay(200)
+            if (NativeBridge.isStarted() == 0) return true
+            delay(100)
         }
+        return NativeBridge.isStarted() == 0
     }
 
     // MARK: - IPC / 品牌
@@ -295,6 +353,21 @@ class TaroMeshVpnService : VpnService() {
         ipc.call(JSONObject().apply { put("cmd", "status") }, 5_000)
     } catch (_: Exception) {
         null
+    }
+
+    private suspend fun queryVpnRoutes(): Set<String>? {
+        val payload = try {
+            ipc.call(JSONObject().apply { put("cmd", "vpn_routes") }, 5_000)
+        } catch (_: Exception) {
+            return null
+        } ?: return null
+        val array = payload.optJSONArray("routes") ?: return emptySet()
+        val routes = mutableSetOf<String>()
+        for (index in 0 until array.length()) {
+            val route = array.optString(index).trim()
+            if (route.isNotEmpty()) routes.add(route)
+        }
+        return routes
     }
 
     private suspend fun awaitVirtualIp(timeoutMs: Long): String? {

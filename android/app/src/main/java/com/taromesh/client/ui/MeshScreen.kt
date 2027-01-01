@@ -368,6 +368,14 @@ private fun PeerRow(peer: MeshPeer, onLeave: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                if (peer.allowips.isNotEmpty()) {
+                    Text(
+                        text = I18n.t("Allowed networks") + ": " + peer.allowips.joinToString(", "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
             }
             TextButton(onClick = onLeave) { Text(I18n.t("Disconnect")) }
         }

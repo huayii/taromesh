@@ -129,6 +129,10 @@ targets:
     sources:
       - path: ../TaroMeshNE/PacketTunnelProvider.swift
       - path: ../xcode/Shared/AppGroup.swift
+      # NE 自己轮询核心的 VPN 路由（vpn_routes），因此需要 IPC 客户端与对应文案。
+      - path: ../TaroMeshIOS/IpcClient.swift
+      - path: ../TaroMeshIOS/L10n.swift
+      - path: ../TaroMeshIOS/L10nZh.swift
       # NE 扩展同样需要隐私清单（App Store 对内嵌扩展也校验）。
       - path: ../TaroMeshNEIOS/PrivacyInfo.xcprivacy
     info:

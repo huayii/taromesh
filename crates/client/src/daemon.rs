@@ -90,7 +90,11 @@ pub async fn wait_for_restart() {
 /// 标记"本次退出是重启请求"。
 pub fn mark_restart_requested() {
     RESTART_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-    restart_notify().notify_waiters();
+    let notify = restart_notify();
+    // 唤醒正在等待的主循环/信令重连；如果此刻还没有等待者，保留一个许可，
+    // 避免核心仍在启动阶段时丢失“停止”通知（否则旧核心会继续持有旧 TUN fd）。
+    notify.notify_waiters();
+    notify.notify_one();
 }
 
 /// 本次退出是否由重启请求触发。

@@ -13,6 +13,7 @@ pub mod ice_transport;
 pub mod keys;
 pub mod runtime;
 pub mod system;
+pub mod vpn_routes;
 
 pub use allowips::{AllowIps, AllowIpsError};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]

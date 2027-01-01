@@ -116,6 +116,7 @@ pub enum IpcCommand {
     },
     /// 列出当前参与组网的对端（主动 + 被动两侧）。
     ListMeshPeers,
+    VpnRoutes,
     /// 修改某个对端的"允许 IP 网段"（空列表 = 清除）。
     SetMeshAllowIps {
         peer_id: String,
@@ -498,6 +499,7 @@ mod tests {
                 name: "n".into(),
             },
             IpcCommand::ListMeshPeers,
+            IpcCommand::VpnRoutes,
             IpcCommand::SetMeshAllowIps {
                 peer_id: "p".into(),
                 allowips: vec!["198.18.10.0/24".into()],
@@ -716,6 +718,7 @@ mod tests {
                 },
             ),
             ("list_mesh_peers", IpcCommand::ListMeshPeers),
+            ("vpn_routes", IpcCommand::VpnRoutes),
             (
                 "set_mesh_allow_ips",
                 IpcCommand::SetMeshAllowIps {

@@ -317,6 +317,13 @@ private struct MeshView: View {
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }
+                                if !peer.allowedNetworks.isEmpty {
+                                    Text(L10n.t("Allowed networks: {ranges}", [
+                                        "ranges": peer.allowedNetworks.joined(separator: ", "),
+                                    ]))
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
                             Button(L10n.t("Disconnect")) {

@@ -60,6 +60,11 @@ class TaroMeshRepository(private val ipc: IpcClient) {
         return (0 until array.length()).mapNotNull { index ->
             val item = array.optJSONObject(index) ?: return@mapNotNull null
             val peerId = item.optString("peer_id").ifEmpty { return@mapNotNull null }
+            val allowipsArray = item.optJSONArray("allowips")
+            val allowips = if (allowipsArray == null) emptyList() else
+                (0 until allowipsArray.length())
+                    .map { allowipsArray.optString(it) }
+                    .filter { it.isNotEmpty() }
             MeshPeer(
                 peerId = peerId,
                 role = item.optString("role", "active"),
@@ -70,6 +75,7 @@ class TaroMeshRepository(private val ipc: IpcClient) {
                 accessId = item.optLong("access_id", 0),
                 upPerSec = item.optLong("up_per_sec", 0),
                 downPerSec = item.optLong("down_per_sec", 0),
+                allowips = allowips,
             )
         }
     }

@@ -10,6 +10,8 @@ struct MeshPeerRow: Identifiable {
     let transport: String
     let live: Bool
     let accessId: Int
+    /// 对端允许/推送且本机已应用的远端网段（只读展示）。
+    let allowedNetworks: [String]
     var id: String { peerId + "/" + serviceId }
     var roleText: String { role == "passive" ? L10n.t("Passive") : L10n.t("Active") }
 }
@@ -141,7 +143,8 @@ final class MeshController: ObservableObject {
                         virtualIP: (item["virtual_ip"] as? String) ?? "",
                         transport: (item["transport"] as? String) ?? "",
                         live: (item["live"] as? Bool) ?? false,
-                        accessId: (item["access_id"] as? NSNumber)?.intValue ?? 0
+                        accessId: (item["access_id"] as? NSNumber)?.intValue ?? 0,
+                        allowedNetworks: (item["allowips"] as? [String]) ?? []
                     )
                 }
                 upPerSec = up
@@ -190,7 +193,8 @@ final class MeshController: ObservableObject {
                     virtualIP: "",
                     transport: "",
                     live: row.state == "Connected",
-                    accessId: row.id
+                    accessId: row.id,
+                    allowedNetworks: []
                 )
             }
         }

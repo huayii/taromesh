@@ -210,6 +210,7 @@ async fn main() {
             service_id: args.get(1).cloned().unwrap_or_default(),
         },
         "mesh" => IpcCommand::ListMeshPeers,
+        "vpn-routes" => IpcCommand::VpnRoutes,
         "set-push-routes" => IpcCommand::SetWireGuardPushRoutes {
             routes: args
                 .get(1..)

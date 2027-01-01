@@ -22,6 +22,8 @@ data class MeshPeer(
     val accessId: Long,
     val upPerSec: Long,
     val downPerSec: Long,
+    /** 对端允许/推送且本机已应用的远端网段（只读展示）。 */
+    val allowips: List<String> = emptyList(),
 ) {
     val isPassive: Boolean get() = role == "passive"
     val roleText: String get() = if (isPassive) I18n.t("Passive") else I18n.t("Active")

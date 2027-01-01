@@ -66,6 +66,11 @@ object I18nZh {
         "Connecting to the server…" to "正在连接服务器…",
         "Switching virtual IP…" to "正在切换虚拟 IP…",
         "Failed to switch virtual IP" to "切换虚拟 IP 失败",
+        "Updating mesh routes…" to "正在更新组网路由…",
+        "Failed to update mesh routes" to "更新组网路由失败",
+        "Failed to stop the backend service" to "后台服务停止失败",
+        "Unable to stop the old backend service; please restart the app" to "旧后台服务未能停止，请重启应用",
+        "Allowed networks" to "允许网段",
         "Failed to create interface" to "创建接口失败",
 
         // 导航

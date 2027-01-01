@@ -24,6 +24,11 @@ enum IpcError: LocalizedError {
 
 final class IpcClient {
     static let shared = IpcClient()
+    private let explicitSocketPath: String?
+
+    init(socketPath: String? = nil) {
+        self.explicitSocketPath = socketPath
+    }
 
     /// 单帧上限（与 Rust 端一致：8 MiB）。
     private static let maxFrame = 8 * 1024 * 1024
@@ -45,7 +50,7 @@ final class IpcClient {
     // MARK: - 同步实现（在后台线程执行）
 
     private func callSync(_ command: [String: Any], timeout: TimeInterval) throws -> Any {
-        guard let path = TaroMeshAppGroup.socketPath else {
+        guard let path = explicitSocketPath ?? TaroMeshAppGroup.socketPath else {
             throw IpcError.unavailable(L10n.t("App Group container unavailable (check entitlements)"))
         }
         let fd = try connect(path: path)

@@ -44,7 +44,9 @@ struct sockaddr_ctl_swift {
 class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private var wireguardStarted = false
-    private var virtualIpTimer: DispatchSourceTimer?
+    private var networkSettingsTask: Task<Void, Never>?
+    private var ipcClient: IpcClient?
+    private var currentRouteCIDRs: Set<String> = []
     private var currentVirtualIp = "100.64.0.2"
 
     /// macOS 的 App Nap / 后台调度会把 appex 的空闲唤醒合并，表现为
@@ -74,8 +76,9 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
-        virtualIpTimer?.cancel()
-        virtualIpTimer = nil
+        networkSettingsTask?.cancel()
+        networkSettingsTask = nil
+        ipcClient = nil
         #if os(macOS)
         if let activity = dataPlaneActivity {
             ProcessInfo.processInfo.endActivity(activity)
@@ -141,12 +144,12 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler?(nil)
             return
         }
-        let routes = [
-            NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0")
-        ]
-        updateNetworkSettings(virtualIp: virtualIp, includedRoutes: routes,
-                              excludedRoutes: [], dnsServers: [])
-        os_log("收到宿主下发的虚拟 IP: %{public}@", type: .info, virtualIp)
+        let trimmed = virtualIp.trimmingCharacters(in: .whitespaces)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.applyHostNetworkSettings(virtualIp: trimmed, extraRouteCIDRs: self.currentRouteCIDRs)
+        }
+        os_log("收到宿主下发的虚拟 IP: %{public}@", type: .info, trimmed)
         completionHandler?(Data("ok".utf8))
     }
 
@@ -184,6 +187,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         let data = runtime.home.appendingPathComponent("data", isDirectory: true)
         try? FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
         let socket = runtime.home.appendingPathComponent("taromesh-ipc.sock").path
+        ipcClient = IpcClient(socketPath: socket)
         unlink(socket) // 清掉上次异常退出留下的 socket，否则 bind 会失败
         setenv("TAROMESH_IPC_SOCKET", socket, 1)
         os_log("IPC socket 位于 App Group：%{public}@", type: .info, socket)
@@ -219,7 +223,7 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         let rc = configPath.withCString { taromesh_ios_start(tunFd, 1280, $0) }
         if rc == 0 {
             wireguardStarted = true
-            startVirtualIpWatcher(file: data.appendingPathComponent("virtual_ip"))
+            startNetworkSettingsWatcher()
             os_log("Rust 核心启动成功（fd=%d, config=%@）", type: .info, tunFd, configPath)
         } else {
             cancelTunnelWithError(NSError(domain: "TaroMeshNE", code: Int(rc),
@@ -227,29 +231,84 @@ class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
-    /// 宿主 App 把守护进程分配的虚拟 IP 写入共享目录；NE 轮询该文件并重建 utun 地址。
-    /// 系统扩展以 root 运行时 sendProviderMessage 可能拿不到应答，用文件作为可靠通道。
-    private func startVirtualIpWatcher(file: URL) {
-        virtualIpTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-        timer.schedule(deadline: .now() + .milliseconds(500), repeating: .seconds(1))
-        timer.setEventHandler { [weak self] in
-            guard let self,
-                  let raw = try? String(contentsOf: file, encoding: .utf8) else { return }
-            let ip = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !ip.isEmpty, ip != self.currentVirtualIp else { return }
-            self.currentVirtualIp = ip
-            DispatchQueue.main.async {
-                let routes = [
-                    NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0")
-                ]
-                self.updateNetworkSettings(virtualIp: ip, includedRoutes: routes,
-                                           excludedRoutes: [], dnsServers: [])
-                os_log("已从共享文件应用虚拟 IP: %{public}@", type: .info, ip)
+    /// 轮询核心的虚拟 IP 与系统 VPN 远端网段。对端通过 `push_routes` 下发的
+    /// LAN 网段只有写进 `includedRoutes`，系统才会把对应流量送进 utun。
+    /// 核心重启或组网重连期间 IPC 可能短暂失败，下一轮会继续对齐。
+    private func startNetworkSettingsWatcher() {
+        networkSettingsTask?.cancel()
+        networkSettingsTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self = self else { return }
+                await self.refreshHostNetworkSettings()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
         }
-        timer.resume()
-        virtualIpTimer = timer
+    }
+
+    private func refreshHostNetworkSettings() async {
+        guard let ipc = ipcClient else { return }
+        do {
+            let status = try await ipc.call(["cmd": "status"], timeout: 5)
+            guard let dict = status as? [String: Any],
+                  let wireguard = dict["wireguard"] as? [String: Any],
+                  let virtualIp = wireguard["virtual_ip"] as? String else { return }
+            let trimmed = virtualIp.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let routesPayload = try await ipc.call(["cmd": "vpn_routes"], timeout: 5)
+            let extra = ((routesPayload as? [String: Any])?["routes"] as? [String]) ?? []
+            DispatchQueue.main.async { [weak self] in
+                self?.applyHostNetworkSettings(virtualIp: trimmed, extraRouteCIDRs: Set(extra))
+            }
+        } catch {
+            // 守护进程启动/重启期间 IPC 会短暂失败，保持现状并在下一轮重试。
+        }
+    }
+
+    /// 只在 VIP 或远端网段真正变化时重建 Network Settings，避免每轮重复下发。
+    private func applyHostNetworkSettings(virtualIp: String, extraRouteCIDRs: Set<String>) {
+        let normalized = normalizeRouteCIDRs(extraRouteCIDRs)
+        guard virtualIp != currentVirtualIp || normalized != currentRouteCIDRs else { return }
+        currentVirtualIp = virtualIp
+        currentRouteCIDRs = normalized
+        var included = [Self.meshRoute()]
+        included.append(contentsOf: normalized.sorted().compactMap { Self.route(fromCIDR: $0) })
+        updateNetworkSettings(virtualIp: virtualIp, includedRoutes: included,
+                              excludedRoutes: [], dnsServers: [])
+        if !normalized.isEmpty {
+            os_log("已应用组网远端网段: %{public}@", type: .info,
+                   normalized.sorted().joined(separator: ", "))
+        }
+    }
+
+    private func normalizeRouteCIDRs(_ values: Set<String>) -> Set<String> {
+        var result = Set<String>()
+        for value in values {
+            let cidr = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard Self.route(fromCIDR: cidr) != nil else { continue }
+            // 100.64.0.0/10 由基础路由固定添加，避免重复。
+            if cidr == "100.64.0.0/10" { continue }
+            result.insert(cidr)
+        }
+        return result
+    }
+
+    private static func meshRoute() -> NEIPv4Route {
+        NEIPv4Route(destinationAddress: "100.64.0.0", subnetMask: "255.192.0.0")
+    }
+
+    /// 把 IPv4 CIDR 转成 NEIPv4Route；非法条目返回 nil。
+    private static func route(fromCIDR cidr: String) -> NEIPv4Route? {
+        let parts = cidr.split(separator: "/", maxSplits: 1).map(String.init)
+        guard parts.count == 2,
+              let prefix = Int(parts[1]),
+              (0...32).contains(prefix) else { return nil }
+        var address = in_addr()
+        guard inet_pton(AF_INET, parts[0], &address) == 1 else { return nil }
+        let bits: UInt32 = prefix == 0 ? 0 : (~UInt32(0) << UInt32(32 - prefix))
+        let mask = [24, 16, 8, 0].map {
+            String((bits >> UInt32($0)) & 0xFF)
+        }.joined(separator: ".")
+        return NEIPv4Route(destinationAddress: parts[0], subnetMask: mask)
     }
 
     /// App Group 里共享的 config.ini 路径（App 与 NE 共用一份配置）。

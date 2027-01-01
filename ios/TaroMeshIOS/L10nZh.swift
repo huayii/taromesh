@@ -53,6 +53,7 @@ enum L10nZh {
             "会自动先连接后台服务；加入成功后每 3 秒刷新成员状态。",
         "Mesh peers ({count})": "组网成员（{count}）",
         "No peers": "暂无成员",
+        "Allowed networks: {ranges}": "允许网段：{ranges}",
         "Virtual IP {ip}{transport}": "虚拟 IP {ip}{transport}",
         "Disconnect": "断开",
         "Mesh history (tap to rejoin)": "组网记录（点按一键加入）",

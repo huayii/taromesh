@@ -317,6 +317,7 @@ async fn handle_command(inner: &Arc<Inner>, command: IpcCommand) -> IpcResult {
             rename_access_service(inner, id, &name).await
         }
         IpcCommand::ListMeshPeers => list_mesh_peers(inner).await,
+        IpcCommand::VpnRoutes => vpn_routes(inner).await,
         IpcCommand::SetMeshAllowIps { peer_id, allowips } => {
             set_mesh_allow_ips(inner, &peer_id, &allowips).await
         }
@@ -882,6 +883,32 @@ fn include_passive_peer(public_key: &str, live: bool, has_wg_peer: bool) -> bool
     } else {
         has_wg_peer
     }
+}
+
+/// 主机系统 VPN 需要路由的远端网段。移动端把返回的每个 CIDR 加入系统 VPN 路由，
+/// 对端 LAN 的流量才会进入 TUN；基础虚拟网段 `100.64.0.0/10` 由宿主固定添加。
+async fn vpn_routes(inner: &Arc<Inner>) -> IpcResult {
+    if !inner.service_manager.wireguard_module_enabled() {
+        return Ok(serde_json::json!({ "routes": [] }));
+    }
+    let access_services = inner.service_manager.access_services().await;
+    let access_exinfos: Vec<&str> = access_services
+        .iter()
+        .filter(|service| !is_rdp_access(service))
+        .map(|service| service.exinfo.as_str())
+        .collect();
+    let host_exinfo = client::wireguard::bootstrap::existing_wireguard(
+        inner.service_manager.database(),
+    )
+    .await
+    .ok()
+    .flatten()
+    .map(|service| service.exinfo);
+    let routes = client::wireguard::vpn_routes::collect_remote_routes(
+        &access_exinfos,
+        host_exinfo.as_deref(),
+    );
+    Ok(serde_json::json!({ "routes": routes }))
 }
 
 async fn list_mesh_peers(inner: &Arc<Inner>) -> IpcResult {
