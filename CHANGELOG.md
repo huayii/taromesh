@@ -18,6 +18,22 @@ All notable changes to TaroMesh are documented here. The format is based on
 
 - See [`ROADMAP.md`](ROADMAP.md).
 
+## [0.2.1] - 2027-01-01
+
+### Fixed
+
+- Simultaneous SDP Offers from both peers no longer corrupt the WebRTC session
+  role and SDP generation. A stable peer-ID order selects the single initiator;
+  the other side withdraws its Offer, rebuilds as the answerer, and ignores late
+  or crossed Answers. This fixes mesh and remote-desktop connections that stayed
+  in ICE `Checking` and repeatedly logged `Mid in answer is not in offer` and
+  TURN `ChannelBind 403`.
+- Legacy peers that still send Offers can now connect to an upgraded peer.
+  All nodes should upgrade: two unpatched peers remain affected.
+
+> 0.2.1 supersedes 0.2.0. The 0.2.0 release artifacts were built before this
+> fix and should not be treated as fixed clients.
+
 ## [0.2.0] - 2027-01-01
 
 ### Added

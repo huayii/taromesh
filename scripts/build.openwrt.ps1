@@ -90,6 +90,7 @@ try {
     & tar --exclude='./client-gui/node_modules' `
           --exclude='./client-gui/src-tauri' `
           --exclude='./client-gui/dist' `
+          --exclude='./vendor/*/target' `
           -czf $tarName Cargo.toml Cargo.lock crates vendor certs client-gui/ui-dist openwrt scripts
     if ($LASTEXITCODE -ne 0) { throw "tar 打包失败" }
 

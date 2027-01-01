@@ -1781,7 +1781,6 @@ pub async fn run_daemon(force_server: bool, cli_args: &[String]) -> Result<()> {
         access_listeners,
         udp_proxy_listeners,
         own_hello,
-        offer_targets,
         access_candidates,
         access_routes,
         last_online,

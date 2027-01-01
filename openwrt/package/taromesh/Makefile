@@ -9,7 +9,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=taromesh
-PKG_VERSION:=0.2.0
+PKG_VERSION:=0.2.1
 PKG_RELEASE:=1
 
 # 本地源，不走下载（不设 PKG_SOURCE）；Build/Prepare 自行把 src/ 拷进构建目录。

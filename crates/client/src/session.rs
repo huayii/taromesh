@@ -234,6 +234,12 @@ pub struct PeerSession {
     pub generation: u64,
     /// 本会话的发起方角色：决定 [`Self::precreate_channels`] 预建哪条通道
     pub is_initiator: bool,
+    /// 本端是否有一条尚未收到 Answer 的 Offer。
+    ///
+    /// 两端同时在线上线时会各自发起 Offer。没有这个状态就无法区分
+    /// “对端重启后重新发起 Offer”和“双方同时发起 Offer”，会把同时到达的
+    /// Answer/Offer 混成不同 SDP 代次，表现为 `Mid in answer is not in offer`。
+    pub offer_pending: bool,
     /// TCP 代理通道的数据出站队列（常驻 mpsc，跨 [`Self::rebuild`] 仍有效）。
     channel_data_tx: mpsc::Sender<(ChannelId, Vec<u8>)>,
     /// UDP 代理通道的数据出站队列（常驻 mpsc，跨 [`Self::rebuild`] 仍有效）。
@@ -440,6 +446,7 @@ impl PeerSession {
             tcp_bound_printed: false,
             generation: next_generation(),
             is_initiator,
+            offer_pending: false,
             channel_data_tx,
             udp_channel_data_tx,
         };
@@ -528,6 +535,7 @@ impl PeerSession {
     ) -> Result<()> {
         self.generation = next_generation();
         self.is_initiator = is_initiator;
+        self.offer_pending = false;
         info!(
             peer = %self.peer_id,
             generation = self.generation,
@@ -2666,5 +2674,26 @@ mod tests {
         let second = next_generation();
         assert!(second > first, "first={first} second={second}");
         assert!(first > 0);
+    }
+
+    /// 回归：接受远端 Offer 时必须变为应答方，并清掉本端待答 Offer 标记。
+    /// 若保留旧的发起方角色，应答端会按发起方创建 DataChannel，返回的 Answer
+    /// 含有 Offer 中不存在的 mid，发起方报 `Mid in answer is not in offer`。
+    #[tokio::test]
+    async fn rebuilding_as_answerer_clears_pending_offer() -> Result<()> {
+        let mut manager = SessionManager::new();
+        let (tx, _rx, utx, _urx) = channels();
+        let _ = manager
+            .get_or_create("peer_a", &env(), tx, utx, true)
+            .await?;
+        let session = manager.get_mut("peer_a").expect("会话存在");
+        assert!(session.is_initiator);
+        assert!(!session.offer_pending);
+
+        session.offer_pending = true;
+        session.rebuild(&env(), false, None)?;
+        assert!(!session.is_initiator, "接受远端 Offer 后必须成为应答方");
+        assert!(!session.offer_pending, "成为应答方后不得保留待答 Offer");
+        Ok(())
     }
 }

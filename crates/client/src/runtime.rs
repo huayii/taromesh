@@ -120,8 +120,6 @@ pub struct AppState {
     pub udp_proxy_listeners: Vec<Arc<UdpProxyListener>>,
     /// 本端端点自述（角色 + 已知入口地址）。
     pub own_hello: EndpointHelloState,
-    /// Offer 目标集合（发布目标 ∪ 在线且未拉黑的访问托管方）。
-    pub offer_targets: Vec<String>,
     /// 访问服务建链候选（托管方在线且未拉黑）。
     pub access_candidates: Vec<AccessService>,
     /// 访问路由：passive_service_id → 托管 Peer。
@@ -239,7 +237,6 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
         mut access_listeners,
         mut udp_proxy_listeners,
         mut own_hello,
-        mut offer_targets,
         mut access_candidates,
         mut access_routes,
         wireguard,
@@ -273,6 +270,8 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
         service_event_tx,
         config_path,
     } = app;
+    // Offer 目标集合（发布目标 ∪ 在线且未拉黑的访问托管方），每轮在线刷新重算。
+    let mut offer_targets: Vec<String>;
     // UDP 通道一旦打开就记住描述文本：服务入口通常创建于通道打开之后，
     let mut last_udp_desc: Option<String> = None;
     // 周期性精准刷新：定时器到点时事件循环 spawn 一个中转查询任务（访问
@@ -1189,114 +1188,161 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                 sessions.remove(&from);
                                                 offers_sent.remove(&from);
                                             }
-                                            // 对端重启后重新发起 Offer：该会话的引擎
-                                            if sessions
+                                            let collision = sessions
                                                 .get(&from)
-                                                .is_some_and(|s| s.session_started() || !s.session_connected())
-                                            {
-                                                info!(%from, "收到会话对端的新 Offer，先销毁重建该 Peer 的 WebRTC 会话");
-                                                service_manager
-                                                    .mark_services_channel_down_for(&from)
-                                                    .await;
-                                                let is_initiator =
-                                                    sessions.get(&from).expect("会话存在").is_initiator;
-                                                // 对端重启后重新 Offer：同样按对端 host 候选
-                                                // 收敛本端网卡（与首次新建会话一致）。
-                                                let rebuild_local = {
-                                                    let remote_hosts =
-                                                        client::transport::remote_host_ips_from_sdp(&offer);
-                                                    let refined = client::transport::refine_local_ips_for_remote(
-                                                        &host.env.local_ips,
-                                                        &remote_hosts,
-                                                    );
-                                                    (refined != host.env.local_ips).then_some(refined)
-                                                };
-                                                sessions
-                                                    .get_mut(&from)
-                                                    .expect("会话存在")
-                                                    .rebuild(&host.env, is_initiator, rebuild_local.as_deref())?;
-                                                offers_sent.remove(&from);
-                                            }
-                                            // 首次收到该 Peer 的 Offer：按"该 Peer 是否
-                                            if !sessions.contains(&from) {
-                                                let is_initiator = offer_targets.contains(&from);
-                                                // 响应方：按对端 Offer 的 host 候选把本端组网
-                                                // 网卡收敛到能直达对端的那块（避免 WLAN NAT
-                                                // 回环/无关虚拟网卡）。发起方此时尚不知道对端
-                                                // 网段，走配置 local_ip 或自动。
-                                                let local_ips_override = {
-                                                    let remote_hosts =
-                                                        client::transport::remote_host_ips_from_sdp(&offer);
-                                                    let refined = client::transport::refine_local_ips_for_remote(
-                                                        &host.env.local_ips,
-                                                        &remote_hosts,
-                                                    );
-                                                    (refined != host.env.local_ips).then_some(refined)
-                                                };
-                                                host
-                                                    .ensure(
-                                                        &mut sessions,
-                                                        &mut udp_registry,
-                                                        &mut udp_in_rx,
-                                                        &from,
-                                                        is_initiator,
-                                                        local_ips_override,
-                                                    )
-                                                    .await?;
-                                            }
-                                            // 应答端：把 TURN 分配对齐到 Offer 里
-                                            // 发起端的 Relay 服务器，否则两端跨服
-                                            // 务器时 CreatePermission 必然 443。
-                                            let align_ip = sessions.get(&from).and_then(|session| {
-                                                crate::turn::relay_alignment_target(
-                                                    &offer,
-                                                    session.is_initiator,
-                                                    session.turn_aligned,
-                                                )
-                                            });
-                                            if let Some(relay_ip) = align_ip {
-                                                host.align_relay_to(&mut sessions, &from, relay_ip)
-                                                    .await?;
-                                            }
-                                            match sessions.get_mut(&from) {
-                                                Some(session) => {
-                                                    accept_remote_offer(
-                                                        &mut session.rtc,
-                                                        &mut ws,
+                                                .map(|session| {
+                                                    offer_collision_action(
                                                         &peer_id,
                                                         &from,
-                                                        &offer,
-                                                        quic_hub.as_ref(),
+                                                        session.offer_pending,
                                                     )
-                                                    .await?
+                                                })
+                                                .unwrap_or(OfferCollisionAction::None);
+                                            if collision == OfferCollisionAction::KeepLocal {
+                                                info!(
+                                                    %from,
+                                                    "双方同时发起 Offer，保留本端发起方，忽略对端 Offer"
+                                                );
+                                            } else {
+                                                if collision == OfferCollisionAction::YieldToRemote {
+                                                    info!(
+                                                        %from,
+                                                        "双方同时发起 Offer，让出发起方并按对端 Offer 重建"
+                                                    );
+                                                    service_manager
+                                                        .mark_services_channel_down_for(&from)
+                                                        .await;
+                                                    service_manager.handle_visitor_gone(&from).await;
+                                                    sessions.remove(&from);
+                                                    offers_sent.remove(&from);
                                                 }
-                                                None => warn!(%from, "会话创建失败，无法接纳 SDP Offer"),
+                                                // 接受对端 Offer 的一方必须作为应答方重建引擎。
+                                                // 保留旧 is_initiator 会让双方都按发起方创建
+                                                // DataChannel，并把不同 SDP 代次的 Answer 混用。
+                                                if sessions.get(&from).is_some_and(|session| {
+                                                    session.session_started()
+                                                        || !session.session_connected()
+                                                }) {
+                                                    info!(%from, "收到会话对端的新 Offer，先销毁重建该 Peer 的 WebRTC 会话");
+                                                    service_manager
+                                                        .mark_services_channel_down_for(&from)
+                                                        .await;
+                                                    // 对端重新 Offer：按对端 host 候选收敛本端网卡。
+                                                    let rebuild_local = {
+                                                        let remote_hosts =
+                                                            client::transport::remote_host_ips_from_sdp(&offer);
+                                                        let refined = client::transport::refine_local_ips_for_remote(
+                                                            &host.env.local_ips,
+                                                            &remote_hosts,
+                                                        );
+                                                        (refined != host.env.local_ips).then_some(refined)
+                                                    };
+                                                    let session = sessions
+                                                        .get_mut(&from)
+                                                        .expect("会话存在");
+                                                    session.rebuild(
+                                                        &host.env,
+                                                        false,
+                                                        rebuild_local.as_deref(),
+                                                    )?;
+                                                    session.offer_pending = false;
+                                                    offers_sent.remove(&from);
+                                                }
+                                                // 首次收到该 Peer 的 Offer：始终作为应答方建会话。
+                                                if !sessions.contains(&from) {
+                                                    // 应答方：按对端 Offer 的 host 候选把本端组网
+                                                    // 网卡收敛到能直达对端的那块（避免 WLAN NAT
+                                                    // 回环/无关虚拟网卡）。
+                                                    let local_ips_override = {
+                                                        let remote_hosts =
+                                                            client::transport::remote_host_ips_from_sdp(&offer);
+                                                        let refined = client::transport::refine_local_ips_for_remote(
+                                                            &host.env.local_ips,
+                                                            &remote_hosts,
+                                                        );
+                                                        (refined != host.env.local_ips).then_some(refined)
+                                                    };
+                                                    host
+                                                        .ensure(
+                                                            &mut sessions,
+                                                            &mut udp_registry,
+                                                            &mut udp_in_rx,
+                                                            &from,
+                                                            false,
+                                                            local_ips_override,
+                                                        )
+                                                        .await?;
+                                                    if let Some(session) = sessions.get_mut(&from) {
+                                                        session.offer_pending = false;
+                                                    }
+                                                }
+                                                // 应答端：把 TURN 分配对齐到 Offer 里
+                                                // 发起端的 Relay 服务器，否则两端跨服
+                                                // 务器时 CreatePermission 必然 443。
+                                                let align_ip = sessions.get(&from).and_then(|session| {
+                                                    crate::turn::relay_alignment_target(
+                                                        &offer,
+                                                        session.is_initiator,
+                                                        session.turn_aligned,
+                                                    )
+                                                });
+                                                if let Some(relay_ip) = align_ip {
+                                                    host.align_relay_to(&mut sessions, &from, relay_ip)
+                                                        .await?;
+                                                }
+                                                match sessions.get_mut(&from) {
+                                                    Some(session) => {
+                                                        accept_remote_offer(
+                                                            &mut session.rtc,
+                                                            &mut ws,
+                                                            &peer_id,
+                                                            &from,
+                                                            &offer,
+                                                            quic_hub.as_ref(),
+                                                        )
+                                                        .await?
+                                                    }
+                                                    None => {
+                                                        warn!(%from, "会话创建失败，无法接纳 SDP Offer")
+                                                    }
+                                                }
                                             }
                                         }
                                         SignalMessage::SdpAnswer { from, answer, .. } => {
                                             match sessions.get_mut(&from) {
                                                 Some(session) => {
-                                                    if let Err(error) = session.rtc.accept_answer(&answer) {
-                                                        warn!(%error, peer = %from, "无法处理远端 SDP Answer");
-                                                    }
-                                                    // 发起方：发出 Offer 时不知道对端网段；拿到 Answer
-                                                    // 后若存在能直达对端 host 候选的更优本端网卡，就
-                                                    // 标记一次重协商（由主循环重建并按新网卡重新 Offer）。
-                                                    // 每个 Peer 只做一次，且失败后走"自动"回退，避免抖动。
-                                                    if session.is_initiator && !session.renegotiated {
-                                                        let remote_hosts =
-                                                            client::transport::remote_host_ips_from_sdp(&answer);
-                                                        let refined = client::transport::refine_local_ips_for_remote(
-                                                            &host.env.local_ips,
-                                                            &remote_hosts,
+                                                    if !session.offer_pending {
+                                                        debug!(
+                                                            %from,
+                                                            "忽略迟到或交叉的 SDP Answer（当前没有待答 Offer）"
                                                         );
-                                                        if refined != host.env.local_ips {
-                                                            info!(
-                                                                peer = %from,
-                                                                local_ip_count = refined.len(),
-                                                                "发起方按对端 host 候选触发一次网卡重协商"
+                                                    } else if let Err(error) =
+                                                        session.rtc.accept_answer(&answer)
+                                                    {
+                                                        warn!(%error, peer = %from, "无法处理远端 SDP Answer");
+                                                    } else {
+                                                        session.offer_pending = false;
+                                                        // 发起方：发出 Offer 时不知道对端网段；拿到 Answer
+                                                        // 后若存在能直达对端 host 候选的更优本端网卡，就
+                                                        // 标记一次重协商（由主循环重建并按新网卡重新 Offer）。
+                                                        // 每个 Peer 只做一次，且失败后走"自动"回退，避免抖动。
+                                                        if session.is_initiator && !session.renegotiated {
+                                                            let remote_hosts =
+                                                                client::transport::remote_host_ips_from_sdp(
+                                                                    &answer,
+                                                                );
+                                                            let refined = client::transport::refine_local_ips_for_remote(
+                                                                &host.env.local_ips,
+                                                                &remote_hosts,
                                                             );
-                                                            session.renegotiate_to = Some(refined);
+                                                            if refined != host.env.local_ips {
+                                                                info!(
+                                                                    peer = %from,
+                                                                    local_ip_count = refined.len(),
+                                                                    "发起方按对端 host 候选触发一次网卡重协商"
+                                                                );
+                                                                session.renegotiate_to = Some(refined);
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -2278,7 +2324,10 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                         let _ = session.rtc.create_data_channel("proxy");
                                         session.is_initiator = true;
                                         match session.rtc.create_offer() {
-                                            Ok(offer) => Some(offer),
+                                            Ok(offer) => {
+                                                session.offer_pending = true;
+                                                Some(offer)
+                                            }
                                             Err(error) => {
                                                 warn!(%error, target = %target, "创建重协商 SDP Offer 失败");
                                                 None
@@ -2300,6 +2349,9 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                             .await
                             {
                                 warn!(%error, target = %target, "发送重协商 SDP Offer 失败");
+                                if let Some(session) = sessions.get_mut(&target) {
+                                    session.offer_pending = false;
+                                }
                             } else {
                                 offers_sent.insert(target.clone());
                                 let _ = advertise_quic_params(&mut ws, &peer_id, &target, quic_hub.as_ref()).await;
@@ -3378,6 +3430,36 @@ fn rebuild_all_sessions(sessions: &mut SessionManager, env: &SessionEnv) -> Resu
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfferCollisionAction {
+    /// 本端没有待答 Offer，按普通的新 Offer 处理。
+    None,
+    /// 双方同时发起 Offer：保留本端 Offer，忽略对端的 Offer。
+    KeepLocal,
+    /// 双方同时发起 Offer：撤销本端 Offer，接受对端 Offer 并成为应答方。
+    YieldToRemote,
+}
+
+/// 用 peer_id 的稳定全序消解 Offer 冲突（glare）。
+///
+/// 双方同时发起 Offer 时，较小 peer_id 一方保留发起方身份；较大一方撤销
+/// 当前本端 Offer 并按对端 Offer 重建为应答方。旧代码保留各自的发起方身份，
+/// 导致双方都会收到“Mid in answer is not in offer”，ICE 永远不连通。
+fn offer_collision_action(
+    local_peer: &str,
+    remote_peer: &str,
+    offer_pending: bool,
+) -> OfferCollisionAction {
+    if !offer_pending {
+        return OfferCollisionAction::None;
+    }
+    if local_peer <= remote_peer {
+        OfferCollisionAction::KeepLocal
+    } else {
+        OfferCollisionAction::YieldToRemote
+    }
+}
+
 /// 向所有尚未建链的目标补建会话并发送 Offer。会话已建链或已发过 Offer
 #[allow(clippy::too_many_arguments)]
 pub async fn offer_to_all_online_targets(
@@ -3437,6 +3519,7 @@ pub async fn offer_to_all_online_targets(
                 continue;
             }
         };
+        session.offer_pending = true;
         info!(%peer_id, target = %target, "目标已上线，补建通道并发送 SDP Offer");
         send_signal(
             ws,
@@ -4062,6 +4145,37 @@ mod tests {
                         "对端离线不得重建（relay_lost={relay_lost} forced={forced} link_dead={link_dead}）"
                     );
                 }
+            }
+        }
+    }
+
+    /// 回归：两端同时上线并各自发 Offer 时，必须由稳定全序选出唯一的发起方；
+    /// 否则双方保留发起方身份，交叉 Answer 与当前 Offer 不匹配
+    /// （`Mid in answer is not in offer`），ICE 永远无法完成。
+    #[test]
+    fn offer_collision_prefers_smaller_peer_id_as_initiator() {
+        use OfferCollisionAction::*;
+        assert_eq!(offer_collision_action("a20001", "a20012", true), KeepLocal);
+        assert_eq!(
+            offer_collision_action("a20012", "a20001", true),
+            YieldToRemote
+        );
+        assert_eq!(offer_collision_action("a20012", "a20001", false), None);
+
+        let peers = ["a20001", "a20012", "a20098", "a29999", "a30000"];
+        for local in peers {
+            for remote in peers {
+                if local == remote {
+                    continue;
+                }
+                let mine = offer_collision_action(local, remote, true);
+                let theirs = offer_collision_action(remote, local, true);
+                assert_ne!(mine, None);
+                assert!(
+                    (mine == KeepLocal && theirs == YieldToRemote)
+                        || (mine == YieldToRemote && theirs == KeepLocal),
+                    "Offer 冲突必须恰好有一方保留发起方：local={local} remote={remote} mine={mine:?} theirs={theirs:?}"
+                );
             }
         }
     }
