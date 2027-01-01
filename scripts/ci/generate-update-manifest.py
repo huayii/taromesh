@@ -2,12 +2,14 @@
 """Generate update-artifacts.json for TaroMesh web-server auto-update.
 
 Scans release assets named:
-  TaroMesh-<ver>-x64.zip / TaroMesh-<ver>-arm64.zip (Windows portable/update)
-  taromesh-desktop-<ver>-linux-x86_64.zip / ...-aarch64.zip (Linux desktop)
+  TaroMesh-<ver>-x64.zip / TaroMesh-<ver>-arm64.zip (Windows portable)
+  TaroMesh-Setup-<ver>-x64.exe / ...-arm64.exe (Windows installer)
+  taromesh-desktop-<ver>-linux-x86_64.zip / ...-aarch64.zip (Linux desktop portable)
+  taromesh-desktop-<ver>-linux-x86_64.run / ...-aarch64.run (Linux desktop installer)
   taromesh-macos-<ver>.zip (Apple Silicon) / taromesh-macos-aarch64-<ver>.zip
   taromesh-macos-x86_64-<ver>.zip
   taromesh-android-[release-|debug-]universal-<ver>.apk
-  taromesh-openwrt-<ipk-arch>-<plain|compressed>-<ver>.ipk
+  taromesh-openwrt-<release>-<ipk-arch>-<plain|compressed>-<ver>.ipk
 
 The generated file can be imported with scripts/ci/import-update-artifacts.py.
 """
@@ -19,6 +21,7 @@ import json
 import re
 from pathlib import Path
 
+# Legacy (arch-only, no runtime in filename) OpenWrt assets.
 OPENWRT_ARCH = {
     "aarch64_cortex-a53": "aarch64",
     "aarch64_cortex-a72": "aarch64",
@@ -28,7 +31,6 @@ OPENWRT_ARCH = {
     "mips_24kc": "mips",
     "x86_64": "x86_64",
 }
-# Preferred ipk variant for auto-update per update arch.
 PREFERRED_VARIANT = {"aarch64": "plain", "arm": "plain", "x86_64": "plain", "mips": "compressed"}
 
 
@@ -40,40 +42,96 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def shape(
+    platform: str,
+    arch: str = "",
+    runtime: str = "",
+    install_kind: str = "",
+    variant: str = "",
+    upgrade_mode: str = "",
+) -> dict:
+    return {
+        "platform": platform,
+        "arch": arch,
+        "runtime": runtime,
+        "install_kind": install_kind,
+        "variant": variant,
+        "upgrade_mode": upgrade_mode,
+    }
+
+
 def parse_name(name: str, version: str):
+    """Return the update shape for a release asset, or None for manual-only assets."""
     v = re.escape(version)
-    # 新发布格式：安装程序只供手动安装；自动更新使用与安装目录同布局的绿色 zip。
+
+    # Windows: installer and portable have the same app layout, but different
+    # install_kind/upgrade_mode. Installer rows are published behind the
+    # --enable-installer-autoupdate switch.
+    m = re.match(rf"TaroMesh-Setup-{v}-(x64|arm64)\.exe$", name)
+    if m:
+        arch = {"x64": "x86_64", "arm64": "aarch64"}[m.group(1)]
+        return shape("windows", arch, "", "installed", "nsis", "run-installer")
     m = re.match(rf"TaroMesh-{v}-(x64|arm64)\.zip$", name)
     if m:
-        return "windows", {"x64": "x86_64", "arm64": "aarch64"}[m.group(1)]
-    m = re.match(rf"taromesh-desktop-{v}-linux-(x86_64|aarch64)\.zip$", name)
-    if m:
-        return "linux", m.group(1)
-    # 兼容历史发布资产命名。
+        arch = {"x64": "x86_64", "arm64": "aarch64"}[m.group(1)]
+        return shape("windows", arch, "", "portable", "zip", "replace-dir")
+    # Historical Windows release asset naming.
     m = re.match(rf"taromesh-windows-(x86_64|aarch64)-{v}\.zip$", name)
     if m:
-        return "windows", m.group(1)
+        return shape("windows", m.group(1), "", "portable", "zip", "replace-dir")
+
+    # Linux desktop (not server / web-server).
+    m = re.match(rf"taromesh-desktop-{v}-linux-(x86_64|aarch64)\.zip$", name)
+    if m:
+        return shape("linux", m.group(1), "", "portable", "zip", "replace-dir")
+    m = re.match(rf"taromesh-desktop-{v}-linux-(x86_64|aarch64)\.run$", name)
+    if m:
+        return shape("linux", m.group(1), "", "installed", "run", "run-installer")
+    # Historical Linux update asset naming (legacy row).
     if name.startswith("taromesh-linux-") and name.endswith(f"{version}.tar.gz"):
-        return "linux", "x86_64"
+        return shape("linux", "x86_64")
+
+    # macOS: the auto-update payload is always the zip containing TaroMesh.app.
+    # DMG remains a manual installer and is intentionally not registered here.
     m = re.match(rf"taromesh-macos-(aarch64|x86_64)-{v}\.zip$", name) or re.match(
         rf"taromesh-macos-{v}-(aarch64|x86_64)\.zip$", name
     )
     if m:
-        return "macos", m.group(1)
-    # release.yml 的 Apple Silicon 便携包不带架构后缀（官网下载页也用它）。
+        return shape("macos", m.group(1), "", "app", "app", "replace-app")
     if re.match(rf"taromesh-macos-{v}\.zip$", name):
-        return "macos", "aarch64"
-    # 正式包带 release-，调试构建带 debug-；两者都可更新，正式包优先。
-    m = re.match(rf"taromesh-android-(release-|debug-)?universal-{re.escape(version)}\.apk$", name)
+        return shape("macos", "aarch64", "", "app", "app", "replace-app")
+
+    # Android APK (system installer side-load).
+    m = re.match(rf"taromesh-android-(release-|debug-)?universal-{v}\.apk$", name)
     if m:
-        return "android", ""
-    m = re.match(rf"taromesh-openwrt-([A-Za-z0-9_\-]+)-(plain|compressed)-{re.escape(version)}\.ipk$", name)
+        return shape("android", "", "", "apk", "apk", "apk")
+
+    # OpenWrt / NanoPi: release + exact opkg arch + plain/compressed variant.
+    m = re.match(
+        rf"taromesh-openwrt-(\d+\.\d+)-([A-Za-z0-9_\-]+)-(plain|compressed)-{v}\.ipk$",
+        name,
+    )
     if m:
-        ipk_arch, variant = m.group(1), m.group(2)
+        release, ipk_arch, variant = m.groups()
+        return shape(
+            "openwrt",
+            ipk_arch,
+            f"openwrt-{release}",
+            "opkg",
+            f"ipk-{variant}",
+            "opkg",
+        )
+    # Historical OpenWrt naming: one preferred variant per update arch, no runtime.
+    m = re.match(rf"taromesh-openwrt-([A-Za-z0-9_\-]+)-(plain|compressed)-{v}\.ipk$", name)
+    if m:
+        ipk_arch, variant = m.groups()
         update_arch = OPENWRT_ARCH.get(ipk_arch)
         if not update_arch:
             return None
-        return "openwrt", (update_arch, variant)
+        if variant != PREFERRED_VARIANT.get(update_arch, "plain"):
+            return None
+        # Empty new fields = legacy row for old clients/old servers.
+        return shape("openwrt", update_arch)
     return None
 
 
@@ -86,6 +144,16 @@ def main() -> int:
     ap.add_argument("--repo", default="taromesh/taromesh")
     ap.add_argument("--channel", default="stable")
     ap.add_argument("--out", required=True)
+    ap.add_argument(
+        "--enable-installer-autoupdate",
+        action="store_true",
+        help="publish installed desktop installer rows for auto-update (default: unpublished)",
+    )
+    ap.add_argument(
+        "--ios-store-url",
+        default="",
+        help="optional App Store / download URL; emits a link-only iOS update row",
+    )
     args = ap.parse_args()
 
     assets_dir = Path(args.assets)
@@ -96,14 +164,26 @@ def main() -> int:
         parsed = parse_name(path.name, args.version)
         if not parsed:
             continue
-        platform, arch = parsed
-        variant = None
-        if platform == "openwrt":
-            arch, variant = arch
-        key = (platform, arch)
+        key = (
+            parsed["platform"],
+            parsed["arch"],
+            parsed["runtime"],
+            parsed["install_kind"],
+            parsed["variant"],
+        )
+        if key in entries:
+            continue
+        published = True
+        if parsed["upgrade_mode"] == "run-installer" and not args.enable_installer_autoupdate:
+            # Installed desktop falls back to the portable zip until this is enabled.
+            published = False
         entry = {
-            "platform": platform,
-            "arch": arch,
+            "platform": parsed["platform"],
+            "arch": parsed["arch"],
+            "runtime": parsed["runtime"],
+            "install_kind": parsed["install_kind"],
+            "variant": parsed["variant"],
+            "upgrade_mode": parsed["upgrade_mode"],
             "channel": args.channel,
             "version": args.version,
             "version_code": args.version_code,
@@ -114,15 +194,30 @@ def main() -> int:
             "size": path.stat().st_size,
             "notes": f"TaroMesh {args.version}",
             "min_version": "",
+            "published": published,
+        }
+        entries[key] = entry
+
+    if args.ios_store_url.strip():
+        entries[("ios", "", "", "store", "link")] = {
+            "platform": "ios",
+            "arch": "",
+            "runtime": "",
+            "install_kind": "store",
+            "variant": "link",
+            "upgrade_mode": "store-link",
+            "channel": args.channel,
+            "version": args.version,
+            "version_code": args.version_code,
+            "url_type": "external",
+            "file_name": "",
+            "url": args.ios_store_url.strip(),
+            "sha256": "",
+            "size": 0,
+            "notes": f"TaroMesh {args.version}",
+            "min_version": "",
             "published": True,
         }
-        if platform == "openwrt":
-            preferred = PREFERRED_VARIANT.get(arch, "plain")
-            if variant != preferred:
-                # Keep both ipk variants downloadable, but only register the preferred
-                # one for auto-update (web-server has one row per platform/arch/version).
-                continue
-        entries[key] = entry
 
     manifest = {
         "version": args.version,
@@ -135,7 +230,10 @@ def main() -> int:
     out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {out} with {len(entries)} update entries")
     for e in manifest["artifacts"]:
-        print(f"  {e['platform']:8s} {e['arch'] or '-':10s} {e['file_name']}")
+        label = "/".join(
+            part for part in (e["platform"], e["arch"], e["runtime"], e["install_kind"], e["variant"]) if part
+        )
+        print(f"  {label:55s} published={e['published']} {e['file_name']}")
     return 0
 
 

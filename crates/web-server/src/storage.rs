@@ -377,6 +377,27 @@ impl Database {
                 }
             }
         }
+        // 自动更新制品：安装形态 / 包变体 / 运行时基线（旧库补空列，旧行作为 legacy）。
+        for column in [
+            "ALTER TABLE update_artifacts ADD COLUMN runtime TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE update_artifacts ADD COLUMN install_kind TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE update_artifacts ADD COLUMN variant TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE update_artifacts ADD COLUMN upgrade_mode TEXT NOT NULL DEFAULT ''",
+        ] {
+            if let Err(error) = sqlx::query(column).execute(&self.pool).await {
+                let message = error.to_string();
+                if !is_duplicate_column(&message) {
+                    return Err(error.into());
+                }
+            }
+        }
+        // 唯一键从 (platform,arch,channel,version) 扩成包含 runtime/install_kind/variant。
+        sqlx::query("DROP INDEX IF EXISTS idx_update_artifacts_unique")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(shared_control::models::UPDATE_ARTIFACTS_UNIQUE_INDEX_SQL)
+            .execute(&self.pool)
+            .await?;
         // `/users/peers` 才能告诉客户端哪个 ID 是组网服务。
         self.migrate_peer_services().await?;
         if let Err(error) =
@@ -823,8 +844,9 @@ impl Database {
         let id = sqlx::query_scalar::<_, i64>(
             "INSERT INTO update_artifacts \
              (platform, arch, channel, version, version_code, url_type, file_name, url, \
-              sha256, size, notes, min_version, published, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+              sha256, size, notes, min_version, published, runtime, install_kind, variant, \
+              upgrade_mode, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
              RETURNING id",
         )
         .bind(&a.platform)
@@ -840,6 +862,10 @@ impl Database {
         .bind(&a.notes)
         .bind(&a.min_version)
         .bind(i64::from(a.published))
+        .bind(&a.runtime)
+        .bind(&a.install_kind)
+        .bind(&a.variant)
+        .bind(&a.upgrade_mode)
         .bind(created_at)
         .fetch_one(&self.pool)
         .await?;
@@ -854,7 +880,8 @@ impl Database {
     ) -> Result<Vec<shared_control::models::UpdateArtifactRow>> {
         let mut sql = String::from(
             "SELECT id, platform, arch, channel, version, version_code, url_type, file_name, \
-             url, sha256, size, notes, min_version, published, created_at \
+             url, sha256, size, notes, min_version, published, runtime, install_kind, variant, \
+             upgrade_mode, created_at \
              FROM update_artifacts WHERE 1=1",
         );
         if platform.is_some() {
@@ -887,7 +914,8 @@ impl Database {
         Ok(
             sqlx::query_as::<_, shared_control::models::UpdateArtifactRow>(
                 "SELECT id, platform, arch, channel, version, version_code, url_type, file_name, \
-             url, sha256, size, notes, min_version, published, created_at \
+             url, sha256, size, notes, min_version, published, runtime, install_kind, variant, \
+             upgrade_mode, created_at \
              FROM update_artifacts WHERE id = $1",
             )
             .bind(id)
@@ -906,7 +934,8 @@ impl Database {
         Ok(
             sqlx::query_as::<_, shared_control::models::UpdateArtifactRow>(
                 "SELECT id, platform, arch, channel, version, version_code, url_type, file_name, \
-             url, sha256, size, notes, min_version, published, created_at \
+             url, sha256, size, notes, min_version, published, runtime, install_kind, variant, \
+             upgrade_mode, created_at \
              FROM update_artifacts \
              WHERE platform = $1 AND arch = $2 AND channel = $3 AND published = 1",
             )
@@ -918,24 +947,25 @@ impl Database {
         )
     }
 
-    /// 按 (platform, arch, version) 取一条已发布制品（忽略 channel）。
-    pub async fn get_published_update_by_version(
+    /// 指定版本的所有已发布制品（忽略 channel；兼容旧下载路由，由调用方按 legacy 规则选行）。
+    pub async fn published_updates_at_version(
         &self,
         platform: &str,
         arch: &str,
         version: &str,
-    ) -> Result<Option<shared_control::models::UpdateArtifactRow>> {
+    ) -> Result<Vec<shared_control::models::UpdateArtifactRow>> {
         Ok(
             sqlx::query_as::<_, shared_control::models::UpdateArtifactRow>(
                 "SELECT id, platform, arch, channel, version, version_code, url_type, file_name, \
-             url, sha256, size, notes, min_version, published, created_at \
+             url, sha256, size, notes, min_version, published, runtime, install_kind, variant, \
+             upgrade_mode, created_at \
              FROM update_artifacts \
-             WHERE platform = $1 AND arch = $2 AND version = $3 AND published = 1 LIMIT 1",
+             WHERE platform = $1 AND arch = $2 AND version = $3 AND published = 1",
             )
             .bind(platform)
             .bind(arch)
             .bind(version)
-            .fetch_optional(&self.pool)
+            .fetch_all(&self.pool)
             .await?,
         )
     }
@@ -2648,5 +2678,108 @@ mod tests {
         );
         fs::remove_file(&path).ok();
         Ok(())
+    }
+
+    /// 旧库的 update_artifacts 没有安装形态/runtime 列、唯一键也只有
+    /// (platform,arch,channel,version)。初始化后必须补列、重建唯一键，
+    /// 并且允许同版本同时存在 portable 和 installed 行。
+    #[tokio::test]
+    async fn init_migrates_update_artifacts_for_multiple_variants() -> Result<()> {
+        let path = temp_db_path("update-artifacts-migrate");
+        {
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true);
+            let pool = sqlx::sqlite::SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await?;
+            sqlx::query(
+                "CREATE TABLE update_artifacts (\
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, platform TEXT NOT NULL, \
+                 arch TEXT NOT NULL DEFAULT '', channel TEXT NOT NULL DEFAULT 'stable', \
+                 version TEXT NOT NULL, version_code BIGINT NOT NULL DEFAULT 0, \
+                 url_type TEXT NOT NULL DEFAULT 'local', file_name TEXT NOT NULL DEFAULT '', \
+                 url TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL, \
+                 size BIGINT NOT NULL DEFAULT 0, notes TEXT NOT NULL DEFAULT '', \
+                 min_version TEXT NOT NULL DEFAULT '', published BIGINT NOT NULL DEFAULT 0, \
+                 created_at BIGINT NOT NULL DEFAULT 0)",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "CREATE UNIQUE INDEX idx_update_artifacts_unique \
+                 ON update_artifacts(platform, arch, channel, version)",
+            )
+            .execute(&pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO update_artifacts \
+                 (platform, arch, channel, version, url_type, file_name, sha256, published, created_at) \
+                 VALUES ('windows', 'x86_64', 'stable', '0.1.0', 'local', 'old.zip', 'abc', 1, 0)",
+            )
+            .execute(&pool)
+            .await?;
+            pool.close().await;
+        }
+
+        let db = Database::init(&path).await?;
+        let old = db.published_updates("windows", "x86_64", "stable").await?;
+        assert_eq!(old.len(), 1);
+        assert!(old[0].runtime.is_empty());
+        assert!(old[0].install_kind.is_empty());
+
+        let new_row = |install_kind: &str, variant: &str, upgrade_mode: &str| {
+            shared_control::models::NewUpdateArtifact {
+                platform: "windows".into(),
+                arch: "x86_64".into(),
+                channel: "stable".into(),
+                version: "0.2.0".into(),
+                url_type: "local".into(),
+                file_name: "x.zip".into(),
+                sha256: "b".repeat(64),
+                size: 1,
+                published: true,
+                install_kind: install_kind.into(),
+                variant: variant.into(),
+                upgrade_mode: upgrade_mode.into(),
+                ..Default::default()
+            }
+        };
+        db.insert_update_artifact(&new_row("portable", "zip", "replace-dir"), 1)
+            .await?;
+        db.insert_update_artifact(&new_row("installed", "nsis", "run-installer"), 1)
+            .await?;
+        let rows = db.published_updates("windows", "x86_64", "stable").await?;
+        assert_eq!(rows.len(), 3, "同版本不同安装形态应可共存");
+
+        drop(db);
+        let db = Database::init(&path).await?;
+        assert_eq!(
+            db.published_updates("windows", "x86_64", "stable")
+                .await?
+                .len(),
+            3
+        );
+        fs::remove_file(&path).ok();
+        Ok(())
+    }
+
+    /// 回归：唯一键引用了旧库需要 ALTER 补出的 runtime/install_kind 列。
+    /// 它不能在通用 SCHEMA_SQL 里提前执行，否则 PostgreSQL 启动迁移会在
+    /// 补列之前报 `column "runtime" does not exist`。
+    #[test]
+    fn update_artifact_unique_index_is_created_after_columns() {
+        assert!(
+            shared_control::models::SCHEMA_SQL
+                .iter()
+                .all(|statement| !statement.contains("idx_update_artifacts_unique")),
+            "唯一键必须由启动迁移在 ALTER TABLE 之后创建"
+        );
+        assert!(
+            shared_control::models::UPDATE_ARTIFACTS_UNIQUE_INDEX_SQL
+                .contains("runtime, install_kind, variant"),
+            "唯一键应包含安装形态/runtime 列"
+        );
     }
 }

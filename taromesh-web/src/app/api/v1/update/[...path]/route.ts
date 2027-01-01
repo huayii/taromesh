@@ -29,6 +29,14 @@ type GithubRelease = {
   assets: GithubAsset[];
 };
 
+type UpdateCandidate = {
+  name: string;
+  runtime: string;
+  installKind: string;
+  variant: string;
+  upgradeMode: string;
+};
+
 let releaseCache: { expires: number; release: GithubRelease } | null = null;
 
 async function latestRelease(repo: string): Promise<GithubRelease | null> {
@@ -62,37 +70,118 @@ function semverCompare(a: string, b: string): number {
   return 0;
 }
 
-function assetCandidates(platform: string, arch: string, version: string): string[] {
+function installerAutoUpdateEnabled(): boolean {
+  return /^(1|true|yes|on)$/i.test(process.env.TAROMESH_ENABLE_INSTALLER_AUTOUPDATE ?? "");
+}
+
+function candidate(
+  name: string,
+  runtime: string,
+  installKind: string,
+  variant: string,
+  upgradeMode: string,
+): UpdateCandidate {
+  return { name, runtime, installKind, variant, upgradeMode };
+}
+
+/** 与 web-server 的 select_update 保持同样的安全规则；回退路径不能给旧客户端下发安装器。 */
+function assetCandidates(
+  platform: string,
+  arch: string,
+  version: string,
+  runtime: string,
+  installKind: string,
+  variant: string,
+): UpdateCandidate[] {
   const normalizedArch = arch.toLowerCase();
+  const arm64 = /arm64|aarch64/.test(normalizedArch);
+  // 安装器自动更新默认关闭；部署方显式开启后才允许 installed 客户端拿到安装器。
+  const installerAllowed = installKind === "installed" && installerAutoUpdateEnabled();
   switch (platform) {
-    case "windows":
-      return [
-        /arm64|aarch64/.test(normalizedArch)
-          ? `TaroMesh-${version}-arm64.zip`
-          : `TaroMesh-${version}-x64.zip`,
-      ];
-    case "linux":
-      return [
-        `taromesh-desktop-${version}-linux-${/arm64|aarch64/.test(normalizedArch) ? "aarch64" : "x86_64"}.zip`,
-      ];
+    case "windows": {
+      const suffix = arm64 ? "arm64" : "x64";
+      const portable = candidate(
+        `TaroMesh-${version}-${suffix}.zip`,
+        "",
+        "portable",
+        "zip",
+        "replace-dir",
+      );
+      if (installerAllowed) {
+        return [
+          candidate(
+            `TaroMesh-Setup-${version}-${suffix}.exe`,
+            "",
+            "installed",
+            "nsis",
+            "run-installer",
+          ),
+          portable,
+        ];
+      }
+      return [portable];
+    }
+    case "linux": {
+      const suffix = arm64 ? "aarch64" : "x86_64";
+      const portable = candidate(
+        `taromesh-desktop-${version}-linux-${suffix}.zip`,
+        "",
+        "portable",
+        "zip",
+        "replace-dir",
+      );
+      if (installerAllowed) {
+        return [
+          candidate(
+            `taromesh-desktop-${version}-linux-${suffix}.run`,
+            "",
+            "installed",
+            "run",
+            "run-installer",
+          ),
+          portable,
+        ];
+      }
+      return [portable];
+    }
     case "macos":
       return [
-        /x86_64|x64|amd64/.test(normalizedArch)
-          ? `taromesh-macos-${version}-x86_64.zip`
-          : `taromesh-macos-${version}.zip`,
+        candidate(
+          /x86_64|x64|amd64/.test(normalizedArch)
+            ? `taromesh-macos-${version}-x86_64.zip`
+            : `taromesh-macos-${version}.zip`,
+          "",
+          "app",
+          "app",
+          "replace-app",
+        ),
       ];
     case "android":
-      return [`taromesh-android-release-universal-${version}.apk`];
+      return [candidate(`taromesh-android-release-universal-${version}.apk`, "", "apk", "apk", "apk")];
     case "ios":
-      return ["TaroMeshIOS.ipa"];
-    case "openwrt":
-      if (/x86_64|amd64/.test(normalizedArch)) {
-        return [`taromesh-openwrt-x86_64-plain-${version}.ipk`];
+      return [];
+    case "openwrt": {
+      // 新客户端必须带 runtime；旧客户端只认旧行，而新 release 不再产出旧文件名。
+      const matched = /^openwrt-(\d+\.\d+)$/.exec(runtime.toLowerCase());
+      if (!matched || !/^[a-z0-9_-]+$/.test(normalizedArch)) return [];
+      const release = matched[1];
+      const wanted = variant.toLowerCase();
+      let variants: string[];
+      if (wanted === "ipk-plain" || wanted === "ipk-compressed") {
+        variants = [wanted.slice(4), wanted === "ipk-plain" ? "compressed" : "plain"];
+      } else {
+        variants = ["plain", "compressed"];
       }
-      if (/aarch64|arm64/.test(normalizedArch)) {
-        return [`taromesh-openwrt-aarch64_cortex-a53-plain-${version}.ipk`];
-      }
-      return [`taromesh-openwrt-mipsel_24kc-plain-${version}.ipk`];
+      return variants.map((item) =>
+        candidate(
+          `taromesh-openwrt-${release}-${normalizedArch}-${item}-${version}.ipk`,
+          `openwrt-${release}`,
+          "opkg",
+          `ipk-${item}`,
+          "opkg",
+        ),
+      );
+    }
     default:
       return [];
   }
@@ -105,6 +194,9 @@ async function githubUpdateFallback(request: Request, path: string[]): Promise<R
   const platform = (url.searchParams.get("platform") ?? "").trim().toLowerCase();
   const arch = (url.searchParams.get("arch") ?? "").trim().toLowerCase();
   const current = (url.searchParams.get("current_version") ?? "").trim();
+  const runtime = (url.searchParams.get("runtime") ?? "").trim().toLowerCase();
+  const installKind = (url.searchParams.get("install_kind") ?? "").trim().toLowerCase();
+  const variant = (url.searchParams.get("variant") ?? "").trim().toLowerCase();
   const repo = process.env.TAROMESH_GITHUB_REPO ?? "huayii/taromesh";
   const release = await latestRelease(repo);
   if (!release) return null;
@@ -113,9 +205,34 @@ async function githubUpdateFallback(request: Request, path: string[]): Promise<R
   if (current && semverCompare(current, version) >= 0) {
     return Response.json({ update_available: false });
   }
-  const candidates = assetCandidates(platform, arch, version).map((name) => name.toLowerCase());
-  const asset = release.assets.find((item) => candidates.includes(item.name.toLowerCase()));
-  if (!asset) return null;
+  if (platform === "ios") {
+    const storeUrl = (process.env.TAROMESH_IOS_STORE_URL ?? "").trim();
+    if (!storeUrl) return null;
+    return Response.json({
+      update_available: true,
+      latest_version: version,
+      min_version: "",
+      version_code: 0,
+      url_type: "external",
+      url: storeUrl,
+      sha256: "",
+      size: 0,
+      notes: release.body ?? "",
+      runtime: "",
+      install_kind: "store",
+      variant: "link",
+      upgrade_mode: "store-link",
+      file_name: "",
+    });
+  }
+  const candidates = assetCandidates(platform, arch, version, runtime, installKind, variant);
+  const selected = candidates.find((item) =>
+    release.assets.some((asset) => asset.name.toLowerCase() === item.name.toLowerCase()),
+  );
+  const asset = selected
+    ? release.assets.find((item) => item.name.toLowerCase() === selected.name.toLowerCase())
+    : undefined;
+  if (!selected || !asset) return null;
   return Response.json({
     update_available: true,
     latest_version: version,
@@ -126,6 +243,11 @@ async function githubUpdateFallback(request: Request, path: string[]): Promise<R
     sha256: (asset.digest ?? "").replace(/^sha256:/i, ""),
     size: asset.size,
     notes: release.body ?? "",
+    runtime: selected.runtime,
+    install_kind: selected.installKind,
+    variant: selected.variant,
+    upgrade_mode: selected.upgradeMode,
+    file_name: asset.name,
   });
 }
 

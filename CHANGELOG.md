@@ -8,7 +8,7 @@ All notable changes to TaroMesh are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning follows
 [Semantic Versioning](https://semver.org/).
 
-> 0.1.x is evolving quickly: protocols, configuration, IPC, and database schemas may
+> 0.2.x is evolving quickly: protocols, configuration, IPC, and database schemas may
 > change. Back up `config.ini`, SQLite databases, and certificates before upgrading, and
 > read the upgrade notes for the target version.
 
@@ -17,6 +17,32 @@ All notable changes to TaroMesh are documented here. The format is based on
 ### Planned
 
 - See [`ROADMAP.md`](ROADMAP.md).
+
+## [0.2.0] - 2027-01-01
+
+### Added
+
+- Multi-form automatic updates: artifacts are selected by platform, architecture,
+  runtime, install kind and package variant, and local downloads use stable artifact IDs.
+- Installer and portable update flows with same-version coexistence, user-data snapshots,
+  rollback, and automatic GUI relaunch.
+- Cross-platform update checks and release plumbing for desktop packages, Android APKs,
+  iOS store links, and OpenWrt packages and firmware.
+- OpenWrt packages now carry runtime metadata (`openwrt-18.06`, `openwrt-19.07`,
+  `openwrt-23.05`), preinstall runtime guards, and the HTTPS update dependencies.
+
+### Fixed
+
+- PostgreSQL startup migration creates the multi-form artifact index only after the
+  runtime columns exist, preserving existing update artifact rows.
+- OpenWrt fw3 SNAT includes set `reload='1'`, so mesh-to-LAN SNAT rules are restored
+  after a firewall reload.
+- Legacy migration resource downloads keep their original route instead of being
+  filtered out by the multi-form artifact selector.
+- HC-G60 23.05 source builds select a single libustream provider and inject their
+  update runtime instead of leaving the package metadata empty.
+- Migration scripts preserve a previously bound user token and retry opkg installs with
+  status verification for ip-full and libustream.
 
 ---
 

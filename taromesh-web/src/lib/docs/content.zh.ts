@@ -922,7 +922,7 @@ user_token=<登录后自动写入的令牌>`
         blocks: [
           {
             type: "p",
-            text: "当前官网对应版本 **0.1.9**。客户端安装包统一发布在 GitHub Releases；下面的按钮直接指向最新 Release 的制品文件，如果某个版本尚未发布对应制品，请到[发布页](releases-link) 选择。"
+            text: "当前官网对应版本 **0.2.0**。客户端安装包统一发布在 GitHub Releases；下面的按钮直接指向最新 Release 的制品文件，如果某个版本尚未发布对应制品，请到[发布页](releases-link) 选择。"
           },
           {
             type: "note",
@@ -957,25 +957,25 @@ user_token=<登录后自动写入的令牌>`
             items: [
               {
                 title: "安装程序 · x64",
-                desc: "TaroMesh-Setup-0.1.9-x64.exe",
+                desc: "TaroMesh-Setup-0.2.0-x64.exe",
                 href: dl("TaroMesh-Setup-" + v + "-x64.exe"),
                 icon: "download"
               },
               {
                 title: "安装程序 · arm64",
-                desc: "TaroMesh-Setup-0.1.9-arm64.exe",
+                desc: "TaroMesh-Setup-0.2.0-arm64.exe",
                 href: dl("TaroMesh-Setup-" + v + "-arm64.exe"),
                 icon: "download"
               },
               {
                 title: "便携版 · x64",
-                desc: "TaroMesh-0.1.9-x64.zip",
+                desc: "TaroMesh-0.2.0-x64.zip",
                 href: dl("TaroMesh-" + v + "-x64.zip"),
                 icon: "files"
               },
               {
                 title: "便携版 · arm64",
-                desc: "TaroMesh-0.1.9-arm64.zip",
+                desc: "TaroMesh-0.2.0-arm64.zip",
                 href: dl("TaroMesh-" + v + "-arm64.zip"),
                 icon: "files"
               }
@@ -986,7 +986,7 @@ user_token=<登录后自动写入的令牌>`
             items: [
               {
                 title: "运行安装程序",
-                text: "双击 `TaroMesh-Setup-0.1.9-x64.exe`（或 arm64 版本），按提示选择语言并完成安装；安装程序会请求管理员权限（UAC）。"
+                text: "双击 `TaroMesh-Setup-0.2.0-x64.exe`（或 arm64 版本），按提示选择语言并完成安装；安装程序会请求管理员权限（UAC）。"
               },
               {
                 title: "安装程序做了什么",
@@ -998,7 +998,7 @@ user_token=<登录后自动写入的令牌>`
               },
               {
                 title: "使用便携版",
-                text: "解压 `TaroMesh-0.1.9-x64.zip` 到任意目录，运行其中的 `client-gui.exe`；首次使用在首页点「安装并启动后台服务」（需要 UAC）。绿色目录不会被安装程序当作已安装实例，也不会被其删改。"
+                text: "解压 `TaroMesh-0.2.0-x64.zip` 到任意目录，运行其中的 `client-gui.exe`；首次使用在首页点「安装并启动后台服务」（需要 UAC）。绿色目录不会被安装程序当作已安装实例，也不会被其删改。"
               },
               {
                 title: "升级与卸载",
@@ -1033,25 +1033,25 @@ user_token=<登录后自动写入的令牌>`
             items: [
               {
                 title: "安装脚本 · x86_64",
-                desc: "taromesh-desktop-0.1.9-linux-x86_64.run",
+                desc: "taromesh-desktop-0.2.0-linux-x86_64.run",
                 href: dl("taromesh-desktop-" + v + "-linux-x86_64.run"),
                 icon: "download"
               },
               {
                 title: "压缩包 · x86_64",
-                desc: "taromesh-desktop-0.1.9-linux-x86_64.zip",
+                desc: "taromesh-desktop-0.2.0-linux-x86_64.zip",
                 href: dl("taromesh-desktop-" + v + "-linux-x86_64.zip"),
                 icon: "files"
               },
               {
                 title: "安装脚本 · aarch64",
-                desc: "taromesh-desktop-0.1.9-linux-aarch64.run",
+                desc: "taromesh-desktop-0.2.0-linux-aarch64.run",
                 href: dl("taromesh-desktop-" + v + "-linux-aarch64.run"),
                 icon: "download"
               },
               {
                 title: "压缩包 · aarch64",
-                desc: "taromesh-desktop-0.1.9-linux-aarch64.zip",
+                desc: "taromesh-desktop-0.2.0-linux-aarch64.zip",
                 href: dl("taromesh-desktop-" + v + "-linux-aarch64.zip"),
                 icon: "files"
               }
@@ -1062,11 +1062,11 @@ user_token=<登录后自动写入的令牌>`
             items: [
               {
                 title: "给安装脚本执行权限",
-                text: "`chmod +x taromesh-desktop-0.1.9-linux-x86_64.run`（aarch64 换对应文件名）。"
+                text: "`chmod +x taromesh-desktop-0.2.0-linux-x86_64.run`（aarch64 换对应文件名）。"
               },
               {
                 title: "以 root 运行安装",
-                text: "`sudo ./taromesh-desktop-0.1.9-linux-x86_64.run`；可加 `--lang=en` 指定英文界面，或 `--user <桌面用户>` 指定服务运行用户。"
+                text: "`sudo ./taromesh-desktop-0.2.0-linux-x86_64.run`；可加 `--lang=en` 指定英文界面，或 `--user <桌面用户>` 指定服务运行用户。"
               },
               {
                 title: "自动检查环境并安装依赖",
@@ -1096,14 +1096,14 @@ user_token=<登录后自动写入的令牌>`
         blocks: [
           {
             type: "p",
-            text: "OpenWrt 客户端是组网节点 / 发布节点，**没有远程桌面**；管理通过内置 Web 界面完成。发布页提供 `x86_64`、`aarch64`（arm64）与 `mipsel` 架构的 `.ipk`（含 plain 与 compressed 变体），请先在路由器上执行 `uname -m` 确认架构，再下载匹配的包。"
+            text: "OpenWrt 客户端是组网节点 / 发布节点，**没有远程桌面**；管理通过内置 Web 界面完成。发布页提供覆盖 23.05、19.07、18.06 等运行时基线的 `.ipk`（含 plain 与 compressed 变体），文件名带 OpenWrt 主次版本与精确的 opkg 架构。请先在路由器上执行 `opkg print-architecture` 与 `cat /etc/openwrt_release` 确认架构和版本，再下载匹配的包。"
           },
           {
             type: "cards",
             items: [
               {
                 title: "在发布页选择 OpenWrt .ipk",
-                desc: "按架构选择 taromesh-openwrt-<架构>-<variant>-0.1.9.ipk",
+                desc: "按 OpenWrt 版本与 opkg 架构选择 taromesh-openwrt-<主>.<次>-<opkg架构>-<variant>-<版本>.ipk",
                 href: releases,
                 icon: "download",
                 external: true
@@ -1119,7 +1119,11 @@ user_token=<登录后自动写入的令牌>`
               },
               {
                 title: "安装匹配的包",
-                text: "`opkg install /tmp/<下载的 .ipk 文件>`，例如 `opkg install /tmp/taromesh-openwrt-aarch64-plain-0.1.9.ipk`。包依赖 `kmod-tun`、`libpthread`、`ip-full`，opkg 会自动处理；若提示内核模块版本不匹配，请先安装与当前固件匹配的 `kmod-tun`。"
+                text: "`opkg install /tmp/<下载的 .ipk 文件>`，例如 `opkg install /tmp/taromesh-openwrt-19.07-aarch64_cortex-a53-plain-0.2.0.ipk`。包依赖 `kmod-tun`、`libpthread`、`ip-full`，opkg 会自动处理；若提示内核模块版本不匹配，请先安装与当前固件匹配的 `kmod-tun`。"
+              },
+              {
+                title: "从旧版自动更新切换",
+                text: "旧版内置更新脚本不认识 runtime 字段，不会自动拿到新命名的包。请先按上面的方式手动安装一次与设备 OpenWrt 版本、opkg 架构匹配的 IPK（或重刷 ROM）；之后内置自动更新只会接受 runtime 完全匹配的包。"
               },
               {
                 title: "编辑配置",
@@ -1156,13 +1160,13 @@ user_token=<登录后自动写入的令牌>`
             items: [
               {
                 title: "Android 安装包（release）",
-                desc: "taromesh-android-release-universal-0.1.9.apk",
+                desc: "taromesh-android-release-universal-0.2.0.apk",
                 href: dl("taromesh-android-release-universal-" + v + "-.apk"),
                 icon: "download"
               },
               {
                 title: "debug 构建（备用）",
-                desc: "仅当发布页未提供 release 包时使用：taromesh-android-debug-universal-0.1.9.apk",
+                desc: "仅当发布页未提供 release 包时使用：taromesh-android-debug-universal-0.2.0.apk",
                 href: dl("taromesh-android-debug-universal-" + v + "-.apk"),
                 icon: "devices"
               }
@@ -1173,7 +1177,7 @@ user_token=<登录后自动写入的令牌>`
             items: [
               {
                 title: "下载 APK",
-                text: "用手机浏览器打开发布页下载 `taromesh-android-release-universal-0.1.9.apk`（或从[下载页](/download) 点击 Android 安装包）。"
+                text: "用手机浏览器打开发布页下载 `taromesh-android-release-universal-0.2.0.apk`（或从[下载页](/download) 点击 Android 安装包）。"
               },
               {
                 title: "允许安装未知应用",
@@ -1197,7 +1201,7 @@ user_token=<登录后自动写入的令牌>`
             type: "note",
             tone: "tip",
             title: "使用提示",
-            text: "后台服务需要保持通知栏常驻，部分厂商系统需在电池优化中放行 TaroMesh。如果某个版本只发布了 debug 构建，请在同一发布页选择 `taromesh-android-debug-universal-0.1.9.apk`，但 debug 包不适合日常使用。"
+            text: "后台服务需要保持通知栏常驻，部分厂商系统需在电池优化中放行 TaroMesh。如果某个版本只发布了 debug 构建，请在同一发布页选择 `taromesh-android-debug-universal-0.2.0.apk`，但 debug 包不适合日常使用。"
           }
         ]
       },
@@ -1341,25 +1345,25 @@ user_token=<登录后自动写入的令牌>`
             items: [
               {
                 title: "x86_64 (amd64) · 安装脚本",
-                desc: "taromesh-server-0.1.9-linux-x86_64.run",
+                desc: "taromesh-server-0.2.0-linux-x86_64.run",
                 href: dl("taromesh-server-" + v + "-linux-x86_64.run"),
                 icon: "download"
               },
               {
                 title: "x86_64 (amd64) · 解压即用",
-                desc: "taromesh-server-0.1.9-linux-x86_64.zip",
+                desc: "taromesh-server-0.2.0-linux-x86_64.zip",
                 href: dl("taromesh-server-" + v + "-linux-x86_64.zip"),
                 icon: "files"
               },
               {
                 title: "aarch64 (arm64) · 安装脚本",
-                desc: "taromesh-server-0.1.9-linux-aarch64.run",
+                desc: "taromesh-server-0.2.0-linux-aarch64.run",
                 href: dl("taromesh-server-" + v + "-linux-aarch64.run"),
                 icon: "download"
               },
               {
                 title: "aarch64 (arm64) · 解压即用",
-                desc: "taromesh-server-0.1.9-linux-aarch64.zip",
+                desc: "taromesh-server-0.2.0-linux-aarch64.zip",
                 href: dl("taromesh-server-" + v + "-linux-aarch64.zip"),
                 icon: "files"
               }
@@ -1386,7 +1390,7 @@ user_token=<登录后自动写入的令牌>`
               },
               {
                 title: "运行安装脚本",
-                text: "`sudo sh taromesh-server-0.1.9-linux-x86_64.run`；可加 `--lang=en` 强制英文界面。使用 zip 包时解压后执行 `sudo sh install.sh`。"
+                text: "`sudo sh taromesh-server-0.2.0-linux-x86_64.run`；可加 `--lang=en` 强制英文界面。使用 zip 包时解压后执行 `sudo sh install.sh`。"
               },
               {
                 title: "安装脚本完成的事情",
@@ -1714,25 +1718,25 @@ sudo chown taromesh:taromesh /etc/taromesh /var/lib/taromesh
             items: [
               {
                 title: "x86_64 (amd64) · 安装脚本",
-                desc: "taromesh-web-server-0.1.9-linux-x86_64.run",
+                desc: "taromesh-web-server-0.2.0-linux-x86_64.run",
                 href: dl("taromesh-web-server-" + v + "-linux-x86_64.run"),
                 icon: "download"
               },
               {
                 title: "x86_64 (amd64) · 解压即用",
-                desc: "taromesh-web-server-0.1.9-linux-x86_64.zip",
+                desc: "taromesh-web-server-0.2.0-linux-x86_64.zip",
                 href: dl("taromesh-web-server-" + v + "-linux-x86_64.zip"),
                 icon: "files"
               },
               {
                 title: "aarch64 (arm64) · 安装脚本",
-                desc: "taromesh-web-server-0.1.9-linux-aarch64.run",
+                desc: "taromesh-web-server-0.2.0-linux-aarch64.run",
                 href: dl("taromesh-web-server-" + v + "-linux-aarch64.run"),
                 icon: "download"
               },
               {
                 title: "aarch64 (arm64) · 解压即用",
-                desc: "taromesh-web-server-0.1.9-linux-aarch64.zip",
+                desc: "taromesh-web-server-0.2.0-linux-aarch64.zip",
                 href: dl("taromesh-web-server-" + v + "-linux-aarch64.zip"),
                 icon: "files"
               }
@@ -1755,7 +1759,7 @@ sudo chown taromesh:taromesh /etc/taromesh /var/lib/taromesh
             items: [
               {
                 title: "运行安装脚本",
-                text: "`sudo sh taromesh-web-server-0.1.9-linux-x86_64.run`（可加 `--lang=en` / `--lang=zh`）；zip 包解压后执行 `sudo sh install.sh`。`--no-service` 只安装文件，不注册 systemd。"
+                text: "`sudo sh taromesh-web-server-0.2.0-linux-x86_64.run`（可加 `--lang=en` / `--lang=zh`）；zip 包解压后执行 `sudo sh install.sh`。`--no-service` 只安装文件，不注册 systemd。"
               },
               {
                 title: "了解安装布局",

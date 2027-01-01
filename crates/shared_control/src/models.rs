@@ -142,10 +142,12 @@ pub const SCHEMA_SQL: &[&str] = &[
         notes TEXT NOT NULL DEFAULT '',
         min_version TEXT NOT NULL DEFAULT '',
         published BIGINT NOT NULL DEFAULT 0,
+        runtime TEXT NOT NULL DEFAULT '',
+        install_kind TEXT NOT NULL DEFAULT '',
+        variant TEXT NOT NULL DEFAULT '',
+        upgrade_mode TEXT NOT NULL DEFAULT '',
         created_at BIGINT NOT NULL DEFAULT 0
     )"#,
-    r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_update_artifacts_unique
-        ON update_artifacts(platform, arch, channel, version)"#,
     r#"CREATE INDEX IF NOT EXISTS idx_update_artifacts_lookup
         ON update_artifacts(platform, arch, channel, published)"#,
     // 通用键值设置：用于保存与业务表解耦的管理配置（如各套餐的 max_peers）。
@@ -169,11 +171,20 @@ pub const SCHEMA_SQL: &[&str] = &[
         ON billing_orders(account)"#,
 ];
 
+/// `update_artifacts` 的唯一键。故意不放在 [`SCHEMA_SQL`] 里：旧库升级时
+/// 必须在 `ALTER TABLE ... ADD COLUMN runtime/...` 之后才能创建该索引；
+/// 启动迁移（web-server）和全新建库（`init_schema`）都要显式执行它。
+pub const UPDATE_ARTIFACTS_UNIQUE_INDEX_SQL: &str = r#"CREATE UNIQUE INDEX IF NOT EXISTS idx_update_artifacts_unique
+    ON update_artifacts(platform, arch, runtime, install_kind, variant, channel, version)"#;
+
 /// Create all shared tables on a brand-new database.
 pub async fn init_schema(pool: &SqlitePool) -> Result<()> {
     for statement in SCHEMA_SQL {
         sqlx::query(statement).execute(pool).await?;
     }
+    sqlx::query(UPDATE_ARTIFACTS_UNIQUE_INDEX_SQL)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -238,6 +249,18 @@ pub struct UpdateArtifactRow {
     pub min_version: String,
     #[sqlx(try_from = "i64")]
     pub published: bool,
+    /// 运行环境/ABI 基线（如 `openwrt-19.07`）；空 = legacy/通用。
+    #[serde(default)]
+    pub runtime: String,
+    /// 客户端安装形态（portable/installed/app/apk/store/opkg）；空 = legacy。
+    #[serde(default)]
+    pub install_kind: String,
+    /// 制品包形态（zip/nsis/run/app/apk/ipk-plain/ipk-compressed/link）；空 = legacy。
+    #[serde(default)]
+    pub variant: String,
+    /// 客户端应用方式（replace-dir/replace-app/run-installer/apk/opkg/store-link）；空 = 按平台推断。
+    #[serde(default)]
+    pub upgrade_mode: String,
     pub created_at: i64,
 }
 
@@ -264,6 +287,10 @@ pub struct NewUpdateArtifact {
     pub notes: String,
     pub min_version: String,
     pub published: bool,
+    pub runtime: String,
+    pub install_kind: String,
+    pub variant: String,
+    pub upgrade_mode: String,
 }
 
 /// `policies` row. The primary key is supplied by the caller's WHERE clause.

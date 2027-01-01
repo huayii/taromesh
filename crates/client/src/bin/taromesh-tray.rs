@@ -1036,7 +1036,12 @@ fn handle_tray_update(
         .map_err(|error| format!("创建更新暂存目录 {} 失败: {error}", stage.display()))?;
 
     let mut download = Command::new(&updater);
-    download.arg("download").arg("--stage").arg(&stage);
+    download
+        .arg("download")
+        .arg("--root")
+        .arg(&root)
+        .arg("--stage")
+        .arg(&stage);
     if let Some(path) = config_path.as_deref() {
         download.arg("--config").arg(path);
     }

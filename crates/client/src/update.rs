@@ -89,6 +89,18 @@ pub struct UpdateManifest {
     pub size: u64,
     #[serde(default)]
     pub notes: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub install_kind: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub upgrade_mode: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 impl UpdateManifest {
@@ -98,6 +110,47 @@ impl UpdateManifest {
             Some(min) => version_compare(current_version, min) == Ordering::Less,
             None => false,
         }
+    }
+}
+
+/// `download` 写入 stage 的升级元数据；`apply` 据此选择替换目录 / 安装器执行。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct StageMeta {
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub install_kind: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub upgrade_mode: Option<String>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+pub const STAGE_META_FILE: &str = ".taromesh-update.json";
+
+/// 清单没有 `upgrade_mode` 时（旧服务端）推断桌面升级方式。
+pub fn manifest_upgrade_mode(manifest: &UpdateManifest) -> &str {
+    if let Some(mode) = manifest
+        .upgrade_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return mode;
+    }
+    match manifest.variant.as_deref().unwrap_or("") {
+        "nsis" | "run" => "run-installer",
+        "ipk-plain" | "ipk-compressed" => "opkg",
+        "apk" => "apk",
+        "link" => "store-link",
+        "app" => "replace-app",
+        "zip" => "replace-dir",
+        _ if cfg!(target_os = "macos") => "replace-app",
+        _ => "replace-dir",
     }
 }
 
@@ -122,14 +175,23 @@ pub fn resolve_download_url(base: &str, manifest: &UpdateManifest) -> Option<Str
 
 // ── 桌面端网络 + 制品暂存（仅 `update` feature，非移动端）───────────────
 #[cfg(all(feature = "update", not(any(target_os = "android", target_os = "ios"))))]
-pub use desktop::{check_update, download_and_stage};
+pub use desktop::{check_update, check_update_response, download_and_stage};
 
 #[cfg(all(feature = "update", not(any(target_os = "android", target_os = "ios"))))]
 mod desktop {
-    use super::{resolve_download_url, UpdateManifest};
+    use super::{
+        manifest_upgrade_mode, resolve_download_url, StageMeta, UpdateManifest, STAGE_META_FILE,
+    };
     use anyhow::{bail, Context, Result};
     use std::path::Path;
     use std::time::Duration;
+
+    fn write_stage_meta(stage_dir: &Path, meta: &StageMeta) -> Result<()> {
+        let path = stage_dir.join(STAGE_META_FILE);
+        let text = serde_json::to_vec_pretty(meta).context("序列化更新元数据失败")?;
+        std::fs::write(&path, text)
+            .with_context(|| format!("写入更新元数据 {} 失败", path.display()))
+    }
 
     /// 当前平台标识。
     pub fn current_platform() -> &'static str {
@@ -202,33 +264,62 @@ mod desktop {
     }
 
     /// 查询更新。`base` 为 Web Server 基地址；`current` 为当前版本。
-    pub async fn check_update(
+    pub async fn check_update_response(
         base: &str,
         channel: &str,
         current_version: &str,
-    ) -> Result<Option<UpdateManifest>> {
+        runtime: &str,
+        install_kind: &str,
+        variant: &str,
+    ) -> Result<UpdateManifest> {
         let url = format!(
-            "{}/api/v1/update/check?platform={}&arch={}&channel={}&current_version={}",
+            "{}/api/v1/update/check?platform={}&arch={}&channel={}&current_version={}&runtime={}&install_kind={}&variant={}",
             base.trim_end_matches('/'),
             current_platform(),
             current_arch(),
             urlencode(channel),
             urlencode(current_version),
+            urlencode(runtime),
+            urlencode(install_kind),
+            urlencode(variant),
         );
         let client = http_client()?;
         let resp = client.get(&url).send().await.context("更新检查请求失败")?;
         if !resp.status().is_success() {
             bail!("更新检查返回 HTTP {}", resp.status());
         }
-        let manifest: UpdateManifest = resp.json().await.context("解析更新清单失败")?;
-        Ok(if manifest.update_available {
-            Some(manifest)
-        } else {
-            None
-        })
+        resp.json().await.context("解析更新清单失败")
     }
 
-    /// 下载制品到 `stage_dir` 并校验 SHA-256；若是 zip 则解压到 `stage_dir`。
+    /// 检查更新；没有可用更新（含“无兼容制品”）时返回 `None`。
+    /// 需要透传服务端的 `message` 时使用 [`check_update_response`]。
+    pub async fn check_update(
+        base: &str,
+        channel: &str,
+        current_version: &str,
+        runtime: &str,
+        install_kind: &str,
+        variant: &str,
+    ) -> Result<Option<UpdateManifest>> {
+        let manifest = check_update_response(
+            base,
+            channel,
+            current_version,
+            runtime,
+            install_kind,
+            variant,
+        )
+        .await?;
+        Ok(manifest.update_available.then_some(manifest))
+    }
+
+    /// 下载制品到 `stage_dir` 并校验 SHA-256。
+    ///
+    /// - `replace-dir` / `replace-app`：解压 zip 到 stage；
+    /// - `run-installer`：保留原始安装器文件在 stage（不解压）；
+    /// - 其它模式（apk/opkg/store-link）不应由桌面更新器处理。
+    ///
+    /// 同时在 stage 写入 `.taromesh-update.json`，供独立进程的 `apply` 选择应用方式。
     pub async fn download_and_stage(
         base: &str,
         manifest: &UpdateManifest,
@@ -242,9 +333,29 @@ mod desktop {
             .filter(|s| !s.is_empty())
             .context("清单缺少 sha256")?
             .to_ascii_lowercase();
+        let mode = manifest_upgrade_mode(manifest).to_owned();
 
         std::fs::create_dir_all(stage_dir).context("创建暂存目录失败")?;
-        let tmp = stage_dir.join(".artifact.download");
+        let (tmp, installer_name) = if mode == "run-installer" {
+            let name = manifest
+                .file_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .and_then(|value| Path::new(value).file_name())
+                .map(|value| value.to_string_lossy().into_owned())
+                .or_else(|| {
+                    url.split('?')
+                        .next()
+                        .and_then(|value| value.rsplit('/').next())
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "taromesh-installer".to_owned());
+            (stage_dir.join(&name), Some(name))
+        } else {
+            (stage_dir.join(".artifact.download"), None)
+        };
         let result = download_to_file(&url, &tmp).await;
         if let Err(err) = result {
             let _ = std::fs::remove_file(&tmp);
@@ -257,9 +368,28 @@ mod desktop {
         }
 
         let size = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        // 桌面制品按 zip 分发；解压到 stage_dir（含防目录穿越）。
-        extract_zip(&tmp, stage_dir)?;
-        let _ = std::fs::remove_file(&tmp);
+        match mode.as_str() {
+            "replace-dir" | "replace-app" => {
+                extract_zip(&tmp, stage_dir)?;
+                let _ = std::fs::remove_file(&tmp);
+            }
+            "run-installer" => {
+                // 保留原始安装器；apply 会按平台静默执行。
+            }
+            other => {
+                let _ = std::fs::remove_file(&tmp);
+                bail!("桌面更新器不支持升级方式: {other}");
+            }
+        }
+        let meta = StageMeta {
+            version: manifest.latest_version.clone(),
+            install_kind: manifest.install_kind.clone(),
+            variant: manifest.variant.clone(),
+            upgrade_mode: Some(mode),
+            file_name: installer_name,
+            sha256: Some(expected),
+        };
+        write_stage_meta(stage_dir, &meta)?;
         Ok(size)
     }
 
@@ -365,6 +495,20 @@ mod tests {
     }
 
     #[test]
+    fn manifest_parses_install_profile_and_no_compatible_message() {
+        let manifest: UpdateManifest = serde_json::from_str(
+            r#"{"update_available":false,"message":"No compatible package","runtime":"openwrt-19.07","install_kind":"opkg","variant":"ipk-compressed","upgrade_mode":"opkg"}"#,
+        )
+        .unwrap();
+        assert!(!manifest.update_available);
+        assert_eq!(manifest.message.as_deref(), Some("No compatible package"));
+        assert_eq!(manifest.runtime.as_deref(), Some("openwrt-19.07"));
+        assert_eq!(manifest.install_kind.as_deref(), Some("opkg"));
+        assert_eq!(manifest.variant.as_deref(), Some("ipk-compressed"));
+        assert_eq!(manifest.upgrade_mode.as_deref(), Some("opkg"));
+    }
+
+    #[test]
     fn sha256_verify_matches() {
         let dir = std::env::temp_dir().join(format!("taromesh-update-sha-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
@@ -375,5 +519,29 @@ mod tests {
         assert!(super::verify_sha256_file(&file, expect).unwrap());
         assert!(!super::verify_sha256_file(&file, &"0".repeat(64)).unwrap());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(all(feature = "update", not(any(target_os = "android", target_os = "ios"))))]
+    #[test]
+    fn upgrade_mode_uses_server_value_and_infers_for_legacy_servers() {
+        let explicit = UpdateManifest {
+            upgrade_mode: Some("run-installer".into()),
+            ..Default::default()
+        };
+        assert_eq!(super::manifest_upgrade_mode(&explicit), "run-installer");
+
+        let legacy = UpdateManifest::default();
+        #[cfg(target_os = "macos")]
+        assert_eq!(super::manifest_upgrade_mode(&legacy), "replace-app");
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(super::manifest_upgrade_mode(&legacy), "replace-dir");
+
+        // 空字符串等同于未设置。
+        let blank = UpdateManifest {
+            upgrade_mode: Some(" ".into()),
+            ..Default::default()
+        };
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(super::manifest_upgrade_mode(&blank), "replace-dir");
     }
 }

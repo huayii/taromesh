@@ -37,6 +37,8 @@ enum UpdateManager {
             URLQueryItem(name: "arch", value: "arm64"),
             URLQueryItem(name: "channel", value: "stable"),
             URLQueryItem(name: "current_version", value: current),
+            URLQueryItem(name: "install_kind", value: "store"),
+            URLQueryItem(name: "variant", value: "link"),
         ]
         guard let url = components?.url else {
             return CheckResult(

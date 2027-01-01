@@ -24,6 +24,16 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if action == "apply" {
+        match relocate_apply_if_needed(&opts) {
+            Ok(true) => return ExitCode::SUCCESS,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("{}", tf("Failed: {error}", &[("error", &error)]));
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let result = match action {
         "version" => {
             println!("{}", env!("CARGO_PKG_VERSION"));
@@ -68,7 +78,12 @@ fn log_update_failure(action: &str, opts: &Options, error: &str) {
         .as_deref()
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .or_else(|| opts.root.as_deref().and_then(Path::parent).map(Path::to_path_buf));
+        .or_else(|| {
+            opts.root
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        });
     let Some(directory) = directory else {
         return;
     };
@@ -84,7 +99,7 @@ fn log_update_failure(action: &str, opts: &Options, error: &str) {
     }
 }
 
-const USAGE: &str = "Usage:\n  taromesh-updater check    [--config <path>] [--channel <c>] [--output json]\n  taromesh-updater download  --config <path> --stage <dir> [--channel <c>]\n  taromesh-updater apply     --root <dir> --stage <dir> [--config <path>] [--app <bundle>] [--relaunch-gui]\n  taromesh-updater rollback  --root <dir>\n  taromesh-updater version";
+const USAGE: &str = "Usage:\n  taromesh-updater check    [--root <dir>] [--config <path>] [--channel <c>] [--output json]\n  taromesh-updater download  --stage <dir> [--root <dir>] [--config <path>] [--channel <c>]\n  taromesh-updater apply     --root <dir> --stage <dir> [--config <path>] [--app <bundle>] [--relaunch-gui]\n  taromesh-updater rollback  --root <dir>\n  taromesh-updater version";
 
 #[derive(Debug, Default)]
 struct Options {
@@ -126,6 +141,47 @@ fn next(iter: &mut std::slice::Iter<'_, String>, flag: &str) -> Result<String, S
         .ok_or_else(|| tf("{flag} is missing a value", &[("flag", flag)]))
 }
 
+/// 推断当前安装目录（GUI 通常显式传 `--root`；命令行手动执行时按 exe 位置回退）。
+#[cfg(feature = "update")]
+fn infer_install_root(opts: &Options) -> Option<PathBuf> {
+    if let Some(root) = opts.root.as_ref() {
+        return Some(root.clone());
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    // Linux 安装版的 /opt/taromesh/taromesh-updater 是 bin/taromesh-updater 的符号链接，
+    // current_exe() 会解析到 bin/ 下；回到安装根目录。
+    if dir.file_name().and_then(|name| name.to_str()) == Some("bin") {
+        if let Some(parent) = dir.parent() {
+            if parent.join("service").is_dir()
+                || parent.join(appconfig::CONFIG_FILE_NAME).is_file()
+                || parent.join("install.ini").is_file()
+            {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    Some(dir)
+}
+
+/// 当前桌面安装形态（用于检查请求）。OpenWrt/移动端不使用此二进制。
+#[cfg(feature = "update")]
+fn install_profile(opts: &Options) -> (String, String, String) {
+    let root = infer_install_root(opts);
+    let config = opts.config.clone().or_else(|| {
+        root.as_deref()
+            .and_then(|root| appconfig::discover(None, root))
+    });
+    let (install_kind, variant) = match root.as_deref() {
+        Some(root) => (
+            client::install_layout::install_kind(root, config.as_deref()).to_owned(),
+            client::install_layout::install_variant(root, config.as_deref()).to_owned(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    (String::new(), install_kind, variant)
+}
+
 /// 从配置解析更新基地址（`TAROMESH_AUTO_UPDATE` > `auto_update_url` >
 #[cfg(feature = "update")]
 fn update_base(config: Option<&Path>) -> Option<String> {
@@ -145,14 +201,30 @@ fn check(opts: &Options) -> Result<(), String> {
             &[("e", &e.to_string())],
         )
     })?;
+    let (profile_runtime, profile_kind, profile_variant) = install_profile(opts);
     let manifest = runtime
-        .block_on(client::update::check_update(&base, &channel, current))
+        .block_on(client::update::check_update_response(
+            &base,
+            &channel,
+            current,
+            &profile_runtime,
+            &profile_kind,
+            &profile_variant,
+        ))
         .map_err(|e| {
             tf(
                 "Failed to check for updates: {e}",
                 &[("e", &format!("{e:#}"))],
             )
         })?;
+    // 服务端的 message 用来区分“已是最新”和“没有适配当前安装形态/runtime 的制品”。
+    let unavailable_message = manifest
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let manifest = manifest.update_available.then_some(manifest);
     match &manifest {
         Some(manifest) => {
             if opts.output_json {
@@ -193,7 +265,15 @@ fn check(opts: &Options) -> Result<(), String> {
         }
         None => {
             if opts.output_json {
-                println!("{}", serde_json::json!({"update_available": false}));
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "update_available": false,
+                        "message": unavailable_message,
+                    })
+                );
+            } else if let Some(message) = unavailable_message.as_deref() {
+                println!("{message}");
             } else {
                 println!(
                     "{}",
@@ -226,8 +306,16 @@ fn download(opts: &Options) -> Result<(), String> {
             &[("e", &e.to_string())],
         )
     })?;
+    let (profile_runtime, profile_kind, profile_variant) = install_profile(opts);
     let manifest = runtime
-        .block_on(client::update::check_update(&base, &channel, current))
+        .block_on(client::update::check_update(
+            &base,
+            &channel,
+            current,
+            &profile_runtime,
+            &profile_kind,
+            &profile_variant,
+        ))
         .map_err(|e| {
             tf(
                 "Failed to check for updates: {e}",
@@ -289,8 +377,8 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
         match std::fs::rename(from, to) {
             Ok(()) => return Ok(()),
             Err(error) => {
-                let retryable = cfg!(windows)
-                    && matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33));
+                let retryable =
+                    cfg!(windows) && matches!(error.raw_os_error(), Some(5) | Some(32) | Some(33));
                 last_error = Some(error);
                 if !retryable || attempt + 1 == attempts {
                     break;
@@ -300,6 +388,247 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Err(last_error.unwrap_or_else(|| std::io::Error::other("rename failed")))
+}
+
+fn read_stage_meta(stage: &Path) -> Option<client::update::StageMeta> {
+    let path = stage.join(client::update::STAGE_META_FILE);
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Windows 安装器模式：当前 updater 若位于安装目录内，安装器卸载旧程序时
+/// 无法删除正在运行的 exe。先复制自身到临时目录并重新拉起，原进程退出。
+#[cfg(windows)]
+fn relocate_apply_if_needed(opts: &Options) -> Result<bool, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let (Some(stage), Some(root)) = (opts.stage.as_deref(), opts.root.as_deref()) else {
+        return Ok(false);
+    };
+    let is_installer_mode = read_stage_meta(stage)
+        .and_then(|meta| meta.upgrade_mode)
+        .as_deref()
+        == Some("run-installer");
+    if !is_installer_mode {
+        return Ok(false);
+    }
+    let exe = std::env::current_exe().map_err(|error| format!("无法定位更新器: {error}"))?;
+    let exe_text = exe.to_string_lossy().to_ascii_lowercase();
+    let root_text = root.to_string_lossy().to_ascii_lowercase();
+    let root_prefix = format!(
+        "{}{}",
+        root_text.trim_end_matches(['\\', '/']),
+        std::path::MAIN_SEPARATOR
+    );
+    if !exe_text.starts_with(&root_prefix) {
+        return Ok(false);
+    }
+    let relocated = std::env::temp_dir().join(format!(
+        "taromesh-updater-relocated-{}.exe",
+        std::process::id()
+    ));
+    std::fs::copy(&exe, &relocated)
+        .map_err(|error| format!("复制更新器到临时目录失败: {error}"))?;
+    let mut command = std::process::Command::new(&relocated);
+    command
+        .args(std::env::args_os().skip(1))
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW);
+    command
+        .spawn()
+        .map_err(|error| format!("从临时目录重新启动更新器失败: {error}"))?;
+    Ok(true)
+}
+
+#[cfg(not(windows))]
+fn relocate_apply_if_needed(_opts: &Options) -> Result<bool, String> {
+    Ok(false)
+}
+
+fn read_install_manifest_value(wanted: &str) -> Option<String> {
+    let manifest = appconfig::system_data_dir()?.join("install.ini");
+    let text = std::fs::read_to_string(manifest).ok()?;
+    let mut in_install = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_install = line == "[Install]";
+            continue;
+        }
+        if !in_install {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if key.trim() == wanted {
+                return Some(value.trim().trim_matches('"').to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn read_install_manifest_version() -> Option<String> {
+    read_install_manifest_value("version")
+}
+
+/// 升级过程中被覆盖/迁移的用户数据。失败时按快照恢复；成功退出时自动清理。
+///
+/// 候选文件固定为 config.ini 以及 SQLite 主库、`-wal`、`-shm`。快照记录
+/// “升级前是否存在”，恢复时对原本不存在的伴随文件做删除，避免新版本写入的
+/// WAL 与恢复后的主库不匹配。
+struct DataSnapshot {
+    dir: PathBuf,
+    entries: Vec<(PathBuf, Option<PathBuf>)>,
+    keep: bool,
+}
+
+impl DataSnapshot {
+    fn retain(&mut self) {
+        self.keep = true;
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        let mut first_error: Option<String> = None;
+        for (original, saved) in &self.entries {
+            let result = match saved {
+                Some(saved) => (|| -> Result<(), String> {
+                    if let Some(parent) = original.parent() {
+                        std::fs::create_dir_all(parent).map_err(|error| {
+                            format!("创建目录 {} 失败: {error}", parent.display())
+                        })?;
+                    }
+                    std::fs::copy(saved, original)
+                        .map_err(|error| format!("恢复 {} 失败: {error}", original.display()))?;
+                    Ok(())
+                })(),
+                None => match std::fs::remove_file(original) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(format!("删除 {} 失败: {error}", original.display())),
+                },
+            };
+            if let Err(error) = result {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => {
+                // 恢复不完整时保留快照，便于人工处理。
+                self.keep = true;
+                Err(format!("恢复用户数据失败: {error}"))
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for DataSnapshot {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// 运行数据目录，规则与 GUI `runtime_dir()` 一致：
+/// 绿色包配置在程序目录 → `<root>/service`；安装布局 → 安装清单的 data_dir；
+/// 其它情况取配置所在目录。
+fn update_data_dir(root: &Path, config_path: Option<&Path>) -> PathBuf {
+    if let Some(config) = config_path {
+        if config.parent() == Some(root) {
+            return root.join("service");
+        }
+    }
+    if client::install_layout::is_installed_layout(root, config_path) {
+        if let Some(dir) = appconfig::system_data_dir() {
+            return dir;
+        }
+    }
+    if let Some(config) = config_path {
+        if let Some(dir) = config.parent() {
+            if dir != root {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    root.join("service")
+}
+
+fn update_snapshot_paths(root: &Path, config_path: Option<&Path>) -> Vec<PathBuf> {
+    let data_dir = update_data_dir(root, config_path);
+    let database = config_path
+        .and_then(|path| appconfig::Config::load(path).ok())
+        .map(|config| config.service.database)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "taromesh.db".to_owned());
+    let name = Path::new(&database);
+    let db_path = if name.is_absolute() {
+        name.to_path_buf()
+    } else {
+        data_dir.join(name)
+    };
+    let mut paths = Vec::new();
+    if let Some(config) = config_path {
+        paths.push(config.to_path_buf());
+    }
+    for path in [
+        db_path.clone(),
+        suffix_path(&db_path, "wal"),
+        suffix_path(&db_path, "shm"),
+    ] {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
+}
+
+/// SQLite 伴随文件：`foo.db` → `foo.db-wal`（保留完整文件名，不替换扩展名）。
+fn suffix_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut text = path.as_os_str().to_os_string();
+    text.push("-");
+    text.push(suffix);
+    PathBuf::from(text)
+}
+
+fn capture_data_snapshot(root: &Path, config_path: Option<&Path>) -> Result<DataSnapshot, String> {
+    let parent = root
+        .parent()
+        .ok_or_else(|| tr("root has no parent directory").to_owned())?;
+    let name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| tr("root has no directory name").to_owned())?;
+    let dir = parent.join(format!(
+        "{name}.update-data-snapshot-{}-{}",
+        unix_now(),
+        std::process::id()
+    ));
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    std::fs::create_dir_all(&dir).map_err(|error| format!("创建用户数据快照目录失败: {error}"))?;
+    let mut snapshot = DataSnapshot {
+        dir: dir.clone(),
+        entries: Vec::new(),
+        keep: false,
+    };
+    for (index, original) in update_snapshot_paths(root, config_path)
+        .into_iter()
+        .enumerate()
+    {
+        if original.is_file() {
+            let saved = dir.join(format!("{index}.bin"));
+            std::fs::copy(&original, &saved)
+                .map_err(|error| format!("备份 {} 失败: {error}", original.display()))?;
+            snapshot.entries.push((original, Some(saved)));
+        } else {
+            snapshot.entries.push((original, None));
+        }
+    }
+    Ok(snapshot)
 }
 
 fn apply(opts: &Options) -> Result<(), String> {
@@ -364,6 +693,35 @@ fn apply(opts: &Options) -> Result<(), String> {
         kill_processes_by_path(&root.join("service").join("client.exe"));
         std::thread::sleep(Duration::from_millis(800));
     }
+
+    // 安装器模式：下载阶段保留的是原始安装器文件，由安装器自己完成升级。
+    let stage_meta = read_stage_meta(stage);
+    if stage_meta
+        .as_ref()
+        .and_then(|meta| meta.upgrade_mode.as_deref())
+        == Some("run-installer")
+    {
+        return apply_installer(
+            opts,
+            root,
+            stage,
+            config_path.as_deref(),
+            keep,
+            &spec,
+            was_running,
+            stage_meta.as_ref().expect("checked above"),
+        );
+    }
+
+    // 目录替换前先快照用户数据：安装版的数据在程序目录之外，新版本启动时
+    // 可能已迁移 SQLite schema；回滚程序后必须把数据也恢复到升级前状态。
+    let mut snapshot = capture_data_snapshot(root, config_path.as_deref()).map_err(|error| {
+        if was_running {
+            let _ = service::restart(&spec);
+        }
+        clean_stage(stage, root, keep);
+        error
+    })?;
 
     #[cfg(target_os = "macos")]
     let mac_app = if stage.join("TaroMesh.app").is_dir() {
@@ -439,6 +797,7 @@ fn apply(opts: &Options) -> Result<(), String> {
     }
     // 安装版：把旧更新器可能删掉的卸载器从新版模板补回，并移走模板配置。
     client::install_layout::repair_installed_layout(root, config_path.as_deref());
+    let _ = std::fs::remove_file(root.join(client::update::STAGE_META_FILE));
     // 记下回滚点，供 rollback 使用。
     let _ = std::fs::write(
         root.join(".taromesh-update-backup"),
@@ -462,11 +821,15 @@ fn apply(opts: &Options) -> Result<(), String> {
             if let Some(install) = &mac_app {
                 rollback_macos_app(install);
             }
-            let _ = service::restart(&spec);
-            return Err(tf(
+            let mut message = tf(
                 "The new version failed to start; rolled back to the old version: {error}",
                 &[("error", &error.to_string())],
-            ));
+            );
+            if let Err(restore_error) = snapshot.restore() {
+                message.push_str(&format!("；{restore_error}"));
+            }
+            let _ = service::restart(&spec);
+            return Err(message);
         }
     }
 
@@ -474,6 +837,9 @@ fn apply(opts: &Options) -> Result<(), String> {
     cleanup_old_backups(parent, &name, &backup);
 
     // 7. 更新完成：默认删除本次回滚备份（不再支持 rollback）；调试时由
+    if keep {
+        snapshot.retain();
+    }
     if !keep {
         let _ = std::fs::remove_dir_all(&backup);
         let _ = std::fs::remove_file(root.join(".taromesh-update-backup"));
@@ -501,6 +867,184 @@ fn apply(opts: &Options) -> Result<(), String> {
         )
     );
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_installer(
+    opts: &Options,
+    root: &Path,
+    stage: &Path,
+    config_path: Option<&Path>,
+    keep: bool,
+    spec: &service::ServiceSpec,
+    was_running: bool,
+    meta: &client::update::StageMeta,
+) -> Result<(), String> {
+    let installer = if let Some(name) = meta.file_name.as_deref() {
+        let path = stage.join(name);
+        if path.is_file() {
+            Some(path)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        std::fs::read_dir(stage).ok().and_then(|entries| {
+            entries.flatten().map(|entry| entry.path()).find(|path| {
+                path.is_file()
+                    && path.file_name().and_then(|name| name.to_str())
+                        != Some(client::update::STAGE_META_FILE)
+            })
+        })
+    })
+    .ok_or_else(|| tr("Staged installer is missing").to_owned())?;
+
+    let parent = root
+        .parent()
+        .ok_or_else(|| tr("root has no parent directory").to_owned())?;
+    let name = root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| tr("root has no directory name").to_owned())?;
+    // 安装器可能覆盖/迁移配置与 SQLite 库；失败时一起恢复。
+    let mut snapshot = capture_data_snapshot(root, config_path)?;
+    let backup = parent.join(format!("{name}.installer-backup-{}", unix_now()));
+    let backup_program = backup.join("program");
+    std::fs::create_dir_all(&backup)
+        .map_err(|error| format!("创建安装器升级备份目录失败: {error}"))?;
+    copy_dir_if_exists(root, &backup_program)
+        .map_err(|error| format!("备份当前程序目录失败: {error}"))?;
+    let manifest_path = appconfig::system_data_dir().map(|dir| dir.join("install.ini"));
+    let saved_manifest = backup.join("install.ini");
+    if let Some(path) = manifest_path.as_deref().filter(|path| path.is_file()) {
+        std::fs::copy(path, &saved_manifest)
+            .map_err(|error| format!("备份安装清单失败: {error}"))?;
+    }
+
+    let mut failure: Option<String> = None;
+    match run_installer(&installer) {
+        Ok(status) if status.success() => {
+            if let Some(expected) = meta.version.as_deref().filter(|value| !value.is_empty()) {
+                if read_install_manifest_version().as_deref() != Some(expected) {
+                    failure = Some(format!(
+                        "安装器完成但版本校验失败（期望 {expected}，实际 {}）",
+                        read_install_manifest_version().unwrap_or_else(|| "unknown".to_owned())
+                    ));
+                }
+            }
+            if failure.is_none() && was_running {
+                let mut running = false;
+                for _ in 0..20 {
+                    if service::state(spec)
+                        .map(|state| state.is_running())
+                        .unwrap_or(false)
+                    {
+                        running = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if !running {
+                    failure = Some(tr("安装器完成但服务未运行").to_owned());
+                }
+            }
+        }
+        Ok(status) => {
+            failure = Some(format!("安装器退出码 {}", status.code().unwrap_or(-1)));
+        }
+        Err(error) => failure = Some(error),
+    }
+
+    if let Some(mut error) = failure {
+        let _ = service::stop(spec);
+        let _ = std::fs::remove_dir_all(root);
+        if let Err(restore) = copy_dir_if_exists(&backup_program, root) {
+            error = format!("{error}；恢复旧程序目录失败: {restore}");
+            // 程序目录未恢复时保留数据快照，便于人工恢复。
+            snapshot.retain();
+        }
+        if let Some(path) = manifest_path.as_deref() {
+            if saved_manifest.is_file() {
+                if let Err(restore) = std::fs::copy(&saved_manifest, path) {
+                    error = format!("{error}；恢复安装清单失败: {restore}");
+                }
+            }
+        }
+        if let Err(restore_error) = snapshot.restore() {
+            error = format!("{error}；{restore_error}");
+        }
+        if keep {
+            snapshot.retain();
+        }
+        if was_running {
+            let _ = service::install(spec);
+            let _ = service::restart(spec);
+        }
+        if opts.relaunch_gui {
+            relaunch_gui(root, config_path);
+        }
+        // 失败时保留备份目录，便于人工恢复；不清理 stage。
+        return Err(format!(
+            "{}；旧版本已恢复（备份：{}）",
+            error,
+            backup.display()
+        ));
+    }
+
+    if !keep {
+        let _ = std::fs::remove_dir_all(&backup);
+        clean_stage(stage, root, keep);
+    } else {
+        snapshot.retain();
+    }
+    if opts.relaunch_gui {
+        relaunch_gui(root, config_path);
+    }
+    println!(
+        "{}",
+        tf(
+            "Update complete: {path}",
+            &[("path", &root.display().to_string())]
+        )
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_installer(installer: &Path) -> Result<std::process::ExitStatus, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new(installer)
+        .arg("/S")
+        .current_dir(std::env::temp_dir())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map_err(|error| format!("启动安装器失败: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn run_installer(installer: &Path) -> Result<std::process::ExitStatus, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(installer, std::fs::Permissions::from_mode(0o755));
+    let mut command = std::process::Command::new("sh");
+    command
+        .arg(installer)
+        .arg("--skip-deps")
+        .arg("--force")
+        .current_dir(std::env::temp_dir());
+    if let Some(user) = read_install_manifest_value("service_user") {
+        command.arg(format!("--user={user}"));
+    }
+    command
+        .status()
+        .map_err(|error| format!("启动安装器失败: {error}"))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn run_installer(_installer: &Path) -> Result<std::process::ExitStatus, String> {
+    Err(tr("Installer updates are not supported on this platform").to_owned())
 }
 
 fn rollback(opts: &Options) -> Result<(), String> {
@@ -620,10 +1164,7 @@ fn prepare_installed_update(
     stage: &Path,
     config_path: Option<&Path>,
 ) -> Result<(), String> {
-    let installed = config_path.is_some_and(|path| !path.starts_with(root))
-        || appconfig::installed_program_dir().is_some_and(|dir| same_dir(&dir, root))
-        || root.join("uninstall.exe").is_file()
-        || root.join("uninstall.sh").is_file();
+    let installed = client::install_layout::is_installed_layout(root, config_path);
     if !installed {
         return Ok(());
     }
@@ -637,18 +1178,6 @@ fn prepare_installed_update(
     }
     let _ = (stage, config_path);
     Ok(())
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    let norm = |path: &Path| {
-        std::fs::canonicalize(path)
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .replace('/', "\\")
-            .to_ascii_lowercase()
-    };
-    norm(a) == norm(b)
 }
 
 #[cfg(target_os = "linux")]
@@ -997,7 +1526,13 @@ fn relaunch_gui(root: &Path, config: Option<&Path>) {
         if desktop_launch::current_euid() == 0 {
             if let Some(uid) = desktop_launch::invoking_user_uid() {
                 if let Err(error) = desktop_launch::launch_as_session_user(&gui, uid) {
-                    eprintln!("{}", tf("Failed to relaunch GUI: {error}", &[("error", error.as_str())]));
+                    eprintln!(
+                        "{}",
+                        tf(
+                            "Failed to relaunch GUI: {error}",
+                            &[("error", error.as_str())]
+                        )
+                    );
                 }
                 return;
             }
@@ -1009,41 +1544,41 @@ fn relaunch_gui(root: &Path, config: Option<&Path>) {
     }
     #[cfg(not(target_os = "linux"))]
     {
-    let gui = if cfg!(windows) {
-        root.join("client-gui.exe")
-    } else {
-        root.join("client-gui")
-    };
-    if gui.exists() {
-        // Windows 更新器以管理员运行；经 explorer 转交桌面 shell，让 GUI
-        // 以普通用户权限打开（直接 spawn 会留下管理员权限的界面）。
+        let gui = if cfg!(windows) {
+            root.join("client-gui.exe")
+        } else {
+            root.join("client-gui")
+        };
+        if gui.exists() {
+            // Windows 更新器以管理员运行；经 explorer 转交桌面 shell，让 GUI
+            // 以普通用户权限打开（直接 spawn 会留下管理员权限的界面）。
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("explorer.exe").arg(&gui).spawn();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::process::Command::new(&gui).spawn();
+            }
+        }
         #[cfg(windows)]
         {
-            let _ = std::process::Command::new("explorer.exe").arg(&gui).spawn();
+            let service_dir = root.join("service");
+            let tray = service_dir.join("taromesh-tray.exe");
+            if tray.is_file() {
+                let mut command = std::process::Command::new(&tray);
+                command.arg("--dir").arg(&service_dir);
+                if let Some(path) = config {
+                    command.arg("--config").arg(path);
+                }
+                command.current_dir(std::env::temp_dir());
+                let _ = command.spawn();
+            }
         }
         #[cfg(not(windows))]
         {
-            let _ = std::process::Command::new(&gui).spawn();
+            let _ = config;
         }
-    }
-    #[cfg(windows)]
-    {
-        let service_dir = root.join("service");
-        let tray = service_dir.join("taromesh-tray.exe");
-        if tray.is_file() {
-            let mut command = std::process::Command::new(&tray);
-            command.arg("--dir").arg(&service_dir);
-            if let Some(path) = config {
-                command.arg("--config").arg(path);
-            }
-            command.current_dir(std::env::temp_dir());
-            let _ = command.spawn();
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = config;
-    }
     }
 }
 
@@ -1231,8 +1766,14 @@ mod tests {
         let renamed = std::fs::rename(&root, &backup).is_ok();
         std::env::set_current_dir(&old_cwd).unwrap();
         let _ = std::fs::remove_dir_all(&base);
-        assert!(moved_outside, "cwd should not stay inside install root: {after_cwd:?}");
-        assert!(renamed, "root directory should be renameable after leaving cwd");
+        assert!(
+            moved_outside,
+            "cwd should not stay inside install root: {after_cwd:?}"
+        );
+        assert!(
+            renamed,
+            "root directory should be renameable after leaving cwd"
+        );
     }
 
     /// 回归：GUI/WebView2 退出瞬间仍短暂持有安装目录时，单次 rename 会失败；
@@ -1393,6 +1934,55 @@ mod tests {
         );
         assert!(!stage.join("client-gui").exists());
         let _ = root;
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// 安装版数据在程序目录之外：升级失败时必须把配置、SQLite 主库和 WAL
+    /// 恢复到升级前状态，并删掉升级前不存在的 -shm，避免旧库配上新 WAL。
+    #[test]
+    fn data_snapshot_restores_config_database_and_missing_companions() {
+        let base = temp_base("data-snapshot");
+        let root = base.join("green");
+        let service = root.join("service");
+        std::fs::create_dir_all(&service).unwrap();
+        let config = root.join("config.ini");
+        std::fs::write(&config, "[Service]\ndatabase=custom.db\n").unwrap();
+        let db = service.join("custom.db");
+        let wal = service.join("custom.db-wal");
+        std::fs::write(&db, b"old-db").unwrap();
+        std::fs::write(&wal, b"old-wal").unwrap();
+
+        let mut snapshot = capture_data_snapshot(&root, Some(&config)).unwrap();
+        // 模拟新版本迁移/写入数据，以及首次创建 WAL/SHM。
+        std::fs::write(&config, "new-config").unwrap();
+        std::fs::write(&db, b"new-db").unwrap();
+        std::fs::write(&wal, b"new-wal").unwrap();
+        std::fs::write(service.join("custom.db-shm"), b"new-shm").unwrap();
+
+        snapshot.restore().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "[Service]\ndatabase=custom.db\n"
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), b"old-db");
+        assert_eq!(std::fs::read(&wal).unwrap(), b"old-wal");
+        assert!(
+            !service.join("custom.db-shm").exists(),
+            "升级前不存在的 shm 必须删除"
+        );
+
+        drop(snapshot);
+        let leftovers = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("update-data-snapshot")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "成功恢复后快照目录应自动清理");
         let _ = std::fs::remove_dir_all(base);
     }
 }

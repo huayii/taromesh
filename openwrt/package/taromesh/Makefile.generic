@@ -9,7 +9,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=taromesh
-PKG_VERSION:=0.1.9
+PKG_VERSION:=0.2.0
 PKG_RELEASE:=1
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKG_BUILD_PARALLEL:=1
@@ -20,6 +20,8 @@ TAROMESH_RUST_TARGET?=aarch64-unknown-linux-musl
 TAROMESH_RUST_PROFILE?=release-openwrt
 TAROMESH_FEATURES?=openwrt openwrt-web
 TAROMESH_PACKAGE_VARIANT?=plain
+# 更新兼容性基线（如 openwrt-19.07）。为空时 preinst 不做 runtime 守卫。
+TAROMESH_RUNTIME?=
 
 TAROMESH_TARGET_ENV:=$(subst -,_,$(TAROMESH_RUST_TARGET))
 TAROMESH_TARGET_UPPER:=$(shell echo $(TAROMESH_RUST_TARGET) | tr 'a-z-' 'A-Z_')
@@ -31,7 +33,7 @@ define Package/taromesh
   CATEGORY:=Network
   TITLE:=TaroMesh mesh networking node
   URL:=https://github.com/taromesh/taromesh
-  DEPENDS:=+kmod-tun +libpthread +ip-full
+  DEPENDS:=+kmod-tun +libpthread +ip-full +libustream-mbedtls +ca-bundle
 endef
 
 define Package/taromesh/description
@@ -40,6 +42,29 @@ endef
 
 define Package/taromesh/conffiles
 /etc/taromesh/config.ini
+endef
+
+define Package/taromesh/preinst
+#!/bin/sh
+# 阻止旧更新脚本把不兼容 runtime 的 IPK 装到设备（值由构建参数注入）。
+RUNTIME='$(TAROMESH_RUNTIME)'
+if [ -n "$$RUNTIME" ] && [ -z "$${IPKG_INSTROOT:-}" ]; then
+	rel=""
+	if [ -f /etc/openwrt_release ]; then
+		rel=$$(sed -n "s/^DISTRIB_RELEASE=['\"]\{0,1\}\([^'\"]*\).*/\1/p" /etc/openwrt_release 2>/dev/null | head -n1)
+	fi
+	mm=$$(printf '%s' "$$rel" | sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+	if [ -n "$$mm" ]; then
+		actual="openwrt-$$mm"
+		if [ "$$actual" != "$$RUNTIME" ]; then
+			echo "TaroMesh: runtime 不匹配（设备 $$actual，安装包 $$RUNTIME），已中止安装" >&2
+			exit 1
+		fi
+	else
+		echo "TaroMesh: 无法识别设备 OpenWrt 版本，跳过 runtime 守卫" >&2
+	fi
+fi
+exit 0
 endef
 
 define Build/Prepare
@@ -72,9 +97,15 @@ define Package/taromesh/install
 	  $(INSTALL_DIR) $(1)/usr/bin; \
 	  $(INSTALL_BIN) $(TAROMESH_CARGO_TARGET_DIR)/$(TAROMESH_RUST_TARGET)/$(TAROMESH_RUST_PROFILE)/client $(1)/usr/bin/taromesh; \
 	fi
+	$(INSTALL_DIR) $(1)/usr/lib/taromesh
+	echo "$(TAROMESH_RUNTIME)" > $(1)/usr/lib/taromesh/update-runtime
 	$(INSTALL_DIR) $(1)/etc/init.d $(1)/etc/taromesh $(1)/etc/rc.d
 	$(INSTALL_BIN) $(CURDIR)/files/taromesh.init $(1)/etc/init.d/taromesh
 	$(INSTALL_DIR) $(1)/usr/sbin
+	# 中继（STA）凭据备份：helper + 每次开机的备份服务。
+	$(INSTALL_BIN) $(CURDIR)/files/taromesh-sta-backup $(1)/usr/sbin/taromesh-sta-backup
+	$(INSTALL_BIN) $(CURDIR)/files/taromesh-sta-backup.init $(1)/etc/init.d/taromesh-sta-backup
+	ln -sf ../init.d/taromesh-sta-backup $(1)/etc/rc.d/S96taromesh-sta-backup
 	$(INSTALL_BIN) $(CURDIR)/files/taromesh-update.sh $(1)/usr/sbin/taromesh-update
 	$(INSTALL_CONF) $(CURDIR)/files/config.ini $(1)/etc/taromesh/config.ini
 	ln -sf ../init.d/taromesh $(1)/etc/rc.d/S95taromesh

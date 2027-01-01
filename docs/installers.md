@@ -21,6 +21,13 @@ Linux 按 `$LANG` 自动选择，也可显式 `--lang=zh` / `--lang=en`。
 - **安装版自动更新保留安装器文件**：Windows 更新会保留/恢复 `uninstall.exe`，
   Linux 桌面版会保留 `/opt/taromesh/uninstall.sh` 与 `bin/` 等价安装布局；
   系统配置（ProgramData / `/etc`）不会被 zip 内模板配置遮蔽。
+- **安装版自动更新优先运行安装器**：服务端为 `installed` 安装形态下发对应的
+  NSIS / `.run` 安装器（`upgrade_mode=run-installer`）。更新器不再用绿色 zip
+  替换安装目录，而是备份旧程序 + `install.ini` + 用户数据快照后静默运行安装器：
+  Windows 为 `/S`；Linux 为 `sh <installer> --skip-deps --force`
+  （有 `service_user` 时追加 `--user=<用户>`）。安装器失败、版本校验失败或
+  服务未运行时恢复旧程序/清单/配置/SQLite（含 `-wal`/`-shm`）并重启旧服务。
+  没有安装器行时服务端会回退到绿色 zip，仍按目录交换升级。
 - **安装时自动注册服务**（Windows 由 UAC 提权；Linux 需要 root/sudo）。
 - **自带卸载程序**：卸载会停止并删除服务、删除程序文件；配置与数据默认保留，
   `--purge` / `/PURGE` 才一并删除。

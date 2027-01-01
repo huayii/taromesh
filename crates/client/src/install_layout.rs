@@ -28,11 +28,43 @@ fn install_root(dir: &Path) -> Option<&Path> {
     Some(dir)
 }
 
-fn is_installed_layout(root: &Path, config_path: Option<&Path>) -> bool {
+/// 当前程序目录是否是安装程序布局（Program Files / /opt + 系统配置/数据目录）。
+pub fn is_installed_layout(root: &Path, config_path: Option<&Path>) -> bool {
     config_path.is_some_and(|path| !path.starts_with(root))
         || appconfig::installed_program_dir().is_some_and(|dir| same_dir(&dir, root))
         || root.join("uninstall.exe").is_file()
         || root.join("uninstall.sh").is_file()
+}
+
+/// 客户端安装形态：macOS 统一为 app；Windows/Linux 区分安装版和绿色版。
+pub fn install_kind(root: &Path, config_path: Option<&Path>) -> &'static str {
+    if cfg!(target_os = "macos") {
+        return "app";
+    }
+    let root = install_root(root).unwrap_or(root);
+    if is_installed_layout(root, config_path) {
+        "installed"
+    } else {
+        "portable"
+    }
+}
+
+/// 与当前安装形态对应的包变体（服务端选择时可按 install_kind 匹配，variant 仅作辅助）。
+pub fn install_variant(root: &Path, config_path: Option<&Path>) -> &'static str {
+    if cfg!(target_os = "macos") {
+        return "app";
+    }
+    if install_kind(root, config_path) == "installed" {
+        if cfg!(windows) {
+            "nsis"
+        } else if cfg!(target_os = "linux") {
+            "run"
+        } else {
+            ""
+        }
+    } else {
+        "zip"
+    }
 }
 
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -167,6 +199,38 @@ mod tests {
             "portable"
         );
         assert!(!root.join("config.ini.update-shadow-backup").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_profile_matches_layout_and_variant() {
+        let base = temp_dir("profile");
+        let portable = base.join("green");
+        std::fs::create_dir_all(&portable).unwrap();
+        let local_config = portable.join("config.ini");
+        std::fs::write(&local_config, "portable").unwrap();
+
+        let installed = base.join("installed");
+        std::fs::create_dir_all(&installed).unwrap();
+        let system_config = base.join("ProgramData").join("config.ini");
+        std::fs::create_dir_all(system_config.parent().unwrap()).unwrap();
+        std::fs::write(&system_config, "user").unwrap();
+
+        if cfg!(target_os = "macos") {
+            assert_eq!(install_kind(&portable, Some(&local_config)), "app");
+            assert_eq!(install_variant(&portable, Some(&local_config)), "app");
+            assert_eq!(install_kind(&installed, Some(&system_config)), "app");
+            assert_eq!(install_variant(&installed, Some(&system_config)), "app");
+        } else {
+            assert_eq!(install_kind(&portable, Some(&local_config)), "portable");
+            assert_eq!(install_variant(&portable, Some(&local_config)), "zip");
+            assert_eq!(install_kind(&installed, Some(&system_config)), "installed");
+            let expected_variant = if cfg!(windows) { "nsis" } else { "run" };
+            assert_eq!(
+                install_variant(&installed, Some(&system_config)),
+                expected_variant
+            );
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

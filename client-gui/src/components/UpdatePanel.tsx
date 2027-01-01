@@ -50,6 +50,9 @@ export default function UpdatePanel(props: {
       return;
     }
     setInfo(parsed);
+    if (!parsed.update_available) {
+      setMessage(parsed.message ?? t("You are on the latest version"));
+    }
     const raw = parsed.url ?? "";
     if (!raw) {
       setDownloadUrl(null);

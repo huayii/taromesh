@@ -79,6 +79,13 @@ if ($Platform -eq "auto") { throw "无法识别平台，请显式传 -Platform�
 if ($Arch -eq "auto") { throw "无法识别架构，请显式传 -Arch（Windows 为 x86_64/aarch64）。" }
 if (-not $GitHubTag) { $GitHubTag = "v$Version" }
 
+# 新服务端按安装形态选择制品；绿色 zip 客户端必须能看到 portable/zip 行，
+# macOS 则是 app/app。运行时间基线留空（桌面端不受 OpenWrt runtime 约束）。
+$runtime = ""
+$installKind = if ($Platform -eq "macos") { "app" } else { "portable" }
+$variant = if ($Platform -eq "macos") { "app" } else { "zip" }
+$upgradeMode = if ($Platform -eq "macos") { "replace-app" } else { "replace-dir" }
+
 $sha256 = (Get-FileHash -LiteralPath $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 $size = $zip.Length
 $published = -not $Unpublish
@@ -107,7 +114,9 @@ if (-not $SkipBjserver) {
     $existing = (Invoke-UpdateApi -Method GET -Uri "$base/api/v1/update/artifacts" -Headers $headers).artifacts
     foreach ($row in @($existing)) {
         if ($null -eq $row) { continue }
-        if ($row.platform -eq $Platform -and $row.arch -eq $Arch -and $row.version -eq $Version -and $row.channel -eq $Channel) {
+        if ($row.platform -eq $Platform -and $row.arch -eq $Arch -and $row.version -eq $Version -and $row.channel -eq $Channel `
+            -and ([string]$row.runtime) -eq $runtime -and ([string]$row.install_kind) -eq $installKind `
+            -and ([string]$row.variant) -eq $variant) {
             Write-Host "   删除旧登记 id=$($row.id) $($row.platform)/$($row.arch)/$($row.version)"
             Invoke-UpdateApi -Method DELETE -Uri "$base/api/v1/update/artifacts/$($row.id)" -Headers $headers | Out-Null
         }
@@ -116,6 +125,7 @@ if (-not $SkipBjserver) {
     if ($HttpUpload) {
         $form = @{
             platform = $Platform; arch = $Arch; version = $Version; version_code = "$VersionCode";
+            runtime = $runtime; install_kind = $installKind; variant = $variant; upgrade_mode = $upgradeMode;
             channel = $Channel; notes = $Notes; min_version = $MinVersion;
             published = $(if ($published) { 'true' } else { 'false' });
             file = $zip
@@ -129,6 +139,7 @@ if (-not $SkipBjserver) {
         if ($LASTEXITCODE -ne 0) { throw "scp 上传 zip 到 bjserver 失败" }
         $body = @{
             platform = $Platform; arch = $Arch; channel = $Channel; version = $Version; version_code = $VersionCode;
+            runtime = $runtime; install_kind = $installKind; variant = $variant; upgrade_mode = $upgradeMode;
             url_type = "local"; file_name = $rel; url = ""; sha256 = $sha256; size = $size;
             notes = $Notes; min_version = $MinVersion; published = $published
         }
@@ -136,7 +147,7 @@ if (-not $SkipBjserver) {
     }
     $uploadedId = if ($uploaded.artifact.id) { $uploaded.artifact.id } elseif ($uploaded.id) { $uploaded.id } else { '?' }
     Write-Host "   已上传 id=$uploadedId file=$rel sha=$sha256"
-    $check = Invoke-UpdateApi -Method GET -Uri "$base/api/v1/update/check?platform=$Platform&arch=$Arch&channel=$Channel&current_version=0.0.0"
+    $check = Invoke-UpdateApi -Method GET -Uri "$base/api/v1/update/check?platform=$Platform&arch=$Arch&channel=$Channel&current_version=0.0.0&runtime=$runtime&install_kind=$installKind&variant=$variant"
     Write-Host "   check => latest=$($check.latest_version) type=$($check.url_type) url=$($check.url) sha=$($check.sha256)"
     if ($check.update_available -and $check.latest_version -eq $Version -and $check.sha256 -and $check.sha256 -ne $sha256) {
         throw "上传后 check 返回的 sha256 与本地文件不一致"

@@ -7,7 +7,7 @@
 本文件记录 TaroMesh 的重要变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-> 0.1.x 处于快速迭代期：协议、配置、IPC 与数据库 schema 仍可能变化。升级前请备份
+> 0.2.x 处于快速迭代期：协议、配置、IPC 与数据库 schema 仍可能变化。升级前请备份
 > `config.ini`、SQLite 数据库与证书，并阅读对应版本的「升级注意」。
 
 ## [Unreleased]
@@ -15,6 +15,27 @@
 ### 计划中
 
 - 见 [`ROADMAP.md`](ROADMAP.zh-CN.md)。
+
+## [0.2.0] - 2027-01-01
+
+### 新增
+
+- 多形态自动更新：服务端按平台、架构、runtime、安装形态和包变体选择制品，
+  本地下发使用稳定的制品 ID。
+- 安装版与便携版升级流程支持同版本共存、用户数据快照、回滚和 GUI 自动重启。
+- 桌面安装包、Android APK、iOS 商店链接以及 OpenWrt 软件包和固件统一接入更新
+  检查与发布流水线。
+- OpenWrt 包携带 runtime 元数据（`openwrt-18.06`、`openwrt-19.07`、`openwrt-23.05`）、
+  preinst 运行时守卫和 HTTPS 更新依赖。
+
+### 修复
+
+- PostgreSQL 启动迁移只在补出 runtime 等新列后创建多形态唯一索引，保留既有制品数据。
+- OpenWrt fw3 SNAT include 设置 `reload='1'`，执行 `firewall reload` 后仍会恢复
+  组网到 LAN 的 SNAT 规则。
+- 旧迁移资源下载重新保留下载路由兼容，不再被新版多形态选择逻辑过滤为 404。
+- HC-G60 的 23.05 源码构建只选择一个 libustream provider，并正确注入更新 runtime。
+- 迁移脚本保留已绑定的 user_token；ip-full 与 libustream 的 opkg 安装会重试并校验安装状态。
 
 ---
 

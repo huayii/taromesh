@@ -18,6 +18,7 @@ set -eu
 
 CONFIG="${TAROMESH_CONFIG:-/etc/taromesh/config.ini}"
 LOG="${TAROMESH_UPDATE_LOG:-/tmp/taromesh-update.log}"
+OPENWRT_RELEASE_FILE="${TAROMESH_UPDATE_OPENWRT_RELEASE:-/etc/openwrt_release}"
 MODE="${1:-check}"
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*"; }
@@ -61,6 +62,31 @@ arch() {
     esac
 }
 
+detect_opkg_arch() {
+    # opkg print-architecture: 取最高优先级的目标架构（忽略 all/noarch）。
+    opkg print-architecture 2>/dev/null \
+        | awk '$1=="arch" && $2!="all" && $2!="noarch" { p=$3+0; if (p>max || max=="") { max=p; a=$2 } } END { if (a!="") print a }'
+}
+
+openwrt_runtime() {
+    rel=""
+    if [ -f "$OPENWRT_RELEASE_FILE" ]; then
+        rel=$(sed -n "s/^DISTRIB_RELEASE=['\"]\{0,1\}\([^'\"]*\).*/\1/p" "$OPENWRT_RELEASE_FILE" 2>/dev/null | head -n1)
+    fi
+    major_minor=$(printf '%s' "$rel" | sed -n 's/^\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+    [ -n "$major_minor" ] || return 0
+    printf 'openwrt-%s' "$major_minor"
+}
+
+installed_variant() {
+    # 与 init 脚本一致：/usr/bin/taromesh 存在时优先 plain；否则压缩安装。
+    if [ -x /usr/bin/taromesh ]; then
+        printf 'ipk-plain'
+    elif [ -f /usr/lib/taromesh/taromesh.gz ]; then
+        printf 'ipk-compressed'
+    fi
+}
+
 current_version() {
     # opkg 版本形如 0.1.0-1，去掉尾部的 -<release> 得到语义版本。
     opkg list-installed taromesh 2>/dev/null \
@@ -100,7 +126,16 @@ BASE="$(printf '%s' "$BASE" | sed 's:/*$::')"
 
 VER="$(current_version)"
 [ -n "$VER" ] || VER="0.0.0"
-ENDPOINT="$BASE/api/v1/update/check?platform=openwrt&arch=$(arch)&channel=stable&current_version=$VER"
+OPKG_ARCH="${TAROMESH_UPDATE_OPKG_ARCH-$(detect_opkg_arch)}"
+RUNTIME="${TAROMESH_UPDATE_RUNTIME-$(openwrt_runtime)}"
+VARIANT="${TAROMESH_UPDATE_VARIANT-$(installed_variant)}"
+ARCH_FOR_QUERY="$OPKG_ARCH"
+[ -n "$ARCH_FOR_QUERY" ] || ARCH_FOR_QUERY="$(arch)"
+ENDPOINT="$BASE/api/v1/update/check?platform=openwrt&arch=$ARCH_FOR_QUERY&channel=stable&current_version=$VER"
+if [ -n "$RUNTIME" ]; then
+    ENDPOINT="$ENDPOINT&runtime=$RUNTIME&install_kind=opkg"
+    [ -n "$VARIANT" ] && ENDPOINT="$ENDPOINT&variant=$VARIANT"
+fi
 
 # 守护进程的检查接口传入独立临时文件，避免并发请求/定时任务互相覆盖；
 # 命令行单独执行时仍用原来的固定文件。
@@ -112,7 +147,12 @@ fi
 CHECK="$(cat "$TMP_CHECK")"
 
 if ! printf '%s' "$CHECK" | grep -q '"update_available":true'; then
-    log "已是最新版本（$VER）"
+    MSG="$(json_field "$CHECK" message)"
+    if [ -n "$MSG" ]; then
+        log "没有兼容的更新包：$MSG"
+    else
+        log "已是最新版本（$VER）"
+    fi
     exit 0
 fi
 
@@ -120,6 +160,32 @@ LATEST="$(json_field "$CHECK" latest_version)"
 URL="$(json_field "$CHECK" url)"
 SHA="$(json_field "$CHECK" sha256)"
 [ -n "$URL" ] || { log "清单缺少下载地址"; exit 1; }
+
+# 新协议：runtime 已知时必须由服务端精确匹配；不拿 runtime/安装形态不明的包冒险。
+if [ -n "$RUNTIME" ]; then
+    RESP_RUNTIME="$(json_field "$CHECK" runtime)"
+    RESP_MODE="$(json_field "$CHECK" upgrade_mode)"
+    RESP_VARIANT="$(json_field "$CHECK" variant)"
+    if [ -z "$RESP_RUNTIME" ]; then
+        if [ "${TAROMESH_UPDATE_ALLOW_LEGACY:-0}" = "1" ]; then
+            log "警告：服务端未提供 runtime，按 TAROMESH_UPDATE_ALLOW_LEGACY=1 继续"
+        else
+            log "服务端未提供 runtime 字段，拒绝自动安装（请先升级更新服务或设置 TAROMESH_UPDATE_ALLOW_LEGACY=1）"
+            exit 1
+        fi
+    elif [ "$RESP_RUNTIME" != "$RUNTIME" ]; then
+        log "运行时基线不匹配（本机 $RUNTIME，清单 $RESP_RUNTIME），拒绝安装"
+        exit 1
+    fi
+    if [ -n "$RESP_MODE" ] && [ "$RESP_MODE" != "opkg" ]; then
+        log "清单升级方式为 $RESP_MODE，不是 opkg，拒绝安装"
+        exit 1
+    fi
+    if [ -n "$RESP_VARIANT" ] && [ "${RESP_VARIANT#ipk-}" = "$RESP_VARIANT" ]; then
+        log "清单变体 $RESP_VARIANT 不是 IPK，拒绝安装"
+        exit 1
+    fi
+fi
 
 if [ "$MODE" != "apply" ]; then
     log "发现新版本 $LATEST（当前 $VER）；执行 taromesh-update apply 安装"

@@ -7,7 +7,13 @@
       --token <admin-session-token>
 
 The web-server must be reachable and the token must belong to an admin account.
-Existing platform/arch/version rows are skipped (duplicate response).
+Existing (platform, arch, runtime, install_kind, variant, channel, version) rows
+are skipped (duplicate response).
+
+This script only registers metadata: entries keep their manifest `url_type`
+(usually `external` GitHub URLs) and no binary is copied to the web-server.
+To upload locally downloaded release files and register them as `local`
+updates, use `scripts/upload-update-artifacts.py`.
 """
 from __future__ import annotations
 
@@ -51,7 +57,17 @@ def main() -> int:
     failed = 0
     for item in artifacts:
         status, body = post(args.base_url, args.token, item)
-        label = f"{item.get('platform')}/{item.get('arch') or '-'}/{item.get('version')}"
+        label = "/".join(
+            str(part or "-")
+            for part in (
+                item.get("platform"),
+                item.get("arch"),
+                item.get("runtime"),
+                item.get("install_kind"),
+                item.get("variant"),
+                item.get("version"),
+            )
+        )
         if status in (200, 201):
             print(f"OK   {label}")
         elif status in (400, 409) and "already exists" in body.lower():

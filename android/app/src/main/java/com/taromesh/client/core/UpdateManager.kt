@@ -59,7 +59,7 @@ object UpdateManager {
             append(base.trimEnd('/'))
             append("/api/v1/update/check?platform=android&arch=")
             append(abi())
-            append("&channel=stable&current_version=")
+            append("&channel=stable&install_kind=apk&variant=apk&current_version=")
             append(current)
         }
         try {

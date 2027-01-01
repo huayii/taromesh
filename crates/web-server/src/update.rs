@@ -1,6 +1,7 @@
 //! 自动更新制品清单与下载（web-server 侧）。
 
 use common::i18n::{tf, tr};
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path as StdPath, PathBuf};
 
@@ -19,6 +20,261 @@ use shared_control::models::{NewUpdateArtifact, UpdateArtifactRow};
 
 /// 允许的制品平台。
 const PLATFORMS: &[&str] = &["windows", "linux", "macos", "android", "ios", "openwrt"];
+const INSTALL_KINDS: &[&str] = &["portable", "installed", "app", "apk", "store", "opkg"];
+const VARIANTS: &[&str] = &[
+    "zip",
+    "nsis",
+    "run",
+    "app",
+    "apk",
+    "ipk-plain",
+    "ipk-compressed",
+    "link",
+];
+const UPGRADE_MODES: &[&str] = &[
+    "replace-dir",
+    "replace-app",
+    "run-installer",
+    "apk",
+    "opkg",
+    "store-link",
+];
+
+/// 客户端检查更新时上报的安装形态。
+#[derive(Debug, Clone, Default)]
+struct UpdateRequestProfile {
+    runtime: String,
+    install_kind: String,
+    variant: String,
+}
+
+impl UpdateRequestProfile {
+    fn is_legacy(&self) -> bool {
+        self.runtime.is_empty() && self.install_kind.is_empty() && self.variant.is_empty()
+    }
+}
+
+#[derive(Debug)]
+enum UpdateSelection<'a> {
+    Update(&'a UpdateArtifactRow),
+    UpToDate,
+    NoCompatible,
+}
+
+/// 没有显式 `upgrade_mode` 的旧行按平台/包形态推断应用方式。
+fn effective_upgrade_mode(row: &UpdateArtifactRow) -> &str {
+    if !row.upgrade_mode.is_empty() {
+        return &row.upgrade_mode;
+    }
+    match row.variant.as_str() {
+        "nsis" | "run" => "run-installer",
+        "ipk-plain" | "ipk-compressed" => "opkg",
+        "apk" => "apk",
+        "link" => "store-link",
+        "app" => "replace-app",
+        "zip" => "replace-dir",
+        _ => match row.platform.as_str() {
+            "macos" => "replace-app",
+            "android" => "apk",
+            "ios" => "store-link",
+            "openwrt" => "opkg",
+            _ => "replace-dir",
+        },
+    }
+}
+
+fn row_is_legacy(row: &UpdateArtifactRow) -> bool {
+    row.runtime.is_empty() && row.install_kind.is_empty() && row.variant.is_empty()
+}
+
+/// 旧客户端（不携带任何新字段）的安全选择规则：只返回它能够应用的制品。
+fn legacy_row_priority(row: &UpdateArtifactRow, platform: &str) -> Option<u8> {
+    if row_is_legacy(row) {
+        return Some(0);
+    }
+    let mode = effective_upgrade_mode(row);
+    match platform {
+        "windows" | "linux" => {
+            (row.install_kind == "portable" && row.variant == "zip" && mode == "replace-dir")
+                .then_some(1)
+        }
+        "macos" => (row.install_kind == "app" && row.variant == "app" && mode == "replace-app")
+            .then_some(1),
+        "android" => {
+            (row.install_kind == "apk" && row.variant == "apk" && mode == "apk").then_some(1)
+        }
+        "ios" => (row.install_kind == "store" && row.variant == "link" && mode == "store-link")
+            .then_some(1),
+        _ => None,
+    }
+}
+
+/// 返回兼容优先级（越小越优先），`None` 表示该行不适用于当前客户端。
+fn row_priority(
+    row: &UpdateArtifactRow,
+    platform: &str,
+    profile: &UpdateRequestProfile,
+) -> Option<u8> {
+    if profile.is_legacy() {
+        // OpenWrt 旧客户端只允许旧行，避免把 runtime 特定的 IPK 发给无法识别它的脚本。
+        if platform == "openwrt" {
+            return row_is_legacy(row).then_some(0);
+        }
+        return legacy_row_priority(row, platform);
+    }
+    let runtime_ok = if platform == "openwrt" {
+        !profile.runtime.is_empty() && row.runtime == profile.runtime
+    } else if profile.runtime.is_empty() {
+        row.runtime.is_empty()
+    } else {
+        row.runtime == profile.runtime || row.runtime.is_empty()
+    };
+    if !runtime_ok {
+        return None;
+    }
+    if row_is_legacy(row) {
+        // 新 OpenWrt 客户端已知 runtime 时，旧的无 runtime 行不能安全用于它。
+        return (platform != "openwrt").then_some(9);
+    }
+    let mode = effective_upgrade_mode(row);
+    match platform {
+        "windows" | "linux" => {
+            if profile.install_kind == "installed" {
+                if row.install_kind == "installed"
+                    && mode == "run-installer"
+                    && (profile.variant.is_empty() || row.variant == profile.variant)
+                {
+                    return Some(0);
+                }
+                if row.install_kind == "portable" && row.variant == "zip" && mode == "replace-dir" {
+                    return Some(1);
+                }
+                return None;
+            }
+            if profile.install_kind == "portable" || profile.install_kind.is_empty() {
+                return (row.install_kind == "portable"
+                    && row.variant == "zip"
+                    && mode == "replace-dir")
+                    .then_some(0);
+            }
+            None
+        }
+        "macos" => (row.install_kind == "app" && row.variant == "app" && mode == "replace-app")
+            .then_some(0),
+        "android" => {
+            (row.install_kind == "apk" && row.variant == "apk" && mode == "apk").then_some(0)
+        }
+        "ios" => (row.install_kind == "store" && row.variant == "link" && mode == "store-link")
+            .then_some(0),
+        "openwrt" => {
+            if row.install_kind != "opkg" || mode != "opkg" {
+                return None;
+            }
+            if row.variant == profile.variant {
+                Some(0)
+            } else if profile.variant.is_empty()
+                || matches!(row.variant.as_str(), "ipk-plain" | "ipk-compressed")
+            {
+                // opkg 能处理 plain/compressed 布局切换；返回实际 variant 供客户端记录。
+                Some(1)
+            } else {
+                None
+            }
+        }
+        _ => (row.install_kind == profile.install_kind && row.variant == profile.variant)
+            .then_some(0),
+    }
+}
+
+/// 选出版本号最大的兼容行；同版本内选兼容优先级最高（数字最小）的行。
+fn select_update<'a>(
+    rows: &'a [UpdateArtifactRow],
+    platform: &str,
+    current_version: &str,
+    profile: &UpdateRequestProfile,
+) -> UpdateSelection<'a> {
+    let mut best: Option<(&'a UpdateArtifactRow, u8)> = None;
+    for row in rows {
+        let Some(priority) = row_priority(row, platform, profile) else {
+            continue;
+        };
+        let take = match best {
+            None => true,
+            Some((current, current_priority)) => {
+                match common::version_compare(&row.version, &current.version) {
+                    Ordering::Greater => true,
+                    Ordering::Less => false,
+                    Ordering::Equal => {
+                        priority < current_priority
+                            || (priority == current_priority && row.id < current.id)
+                    }
+                }
+            }
+        };
+        if take {
+            best = Some((row, priority));
+        }
+    }
+    match best {
+        Some((row, _)) => {
+            if common::version_compare(current_version, &row.version) == Ordering::Less {
+                UpdateSelection::Update(row)
+            } else {
+                UpdateSelection::UpToDate
+            }
+        }
+        None if rows.is_empty() => UpdateSelection::UpToDate,
+        None => UpdateSelection::NoCompatible,
+    }
+}
+
+/// 旧下载路由的兼容选择。
+///
+/// 迁移资源（platform=openwrt、arch=migration）的 version 是文件名而不是版本号，
+/// 且完全没有安装形态字段，不能交给按版本/形态筛选的新逻辑；旧路由曾直接按
+/// (platform, arch, version) 返回它。这里保留该兼容路径，但只接受传统字段为空的
+/// 迁移行，避免把新的 runtime/安装器制品错发给不支持它们的旧下载请求。
+fn select_legacy_download<'a>(
+    rows: &'a [UpdateArtifactRow],
+    platform: &str,
+    arch: &str,
+) -> Option<&'a UpdateArtifactRow> {
+    if arch.eq_ignore_ascii_case("migration") {
+        return rows
+            .iter()
+            .filter(|row| row_is_legacy(row))
+            .min_by_key(|row| row.id);
+    }
+    match select_update(rows, platform, "0.0.0", &UpdateRequestProfile::default()) {
+        UpdateSelection::Update(row) => Some(row),
+        _ => None,
+    }
+}
+
+fn normalize_update_field(value: Option<&str>) -> String {
+    value.unwrap_or_default().trim().to_ascii_lowercase()
+}
+
+fn validate_update_fields(
+    runtime: &str,
+    install_kind: &str,
+    variant: &str,
+    upgrade_mode: &str,
+) -> Result<(), String> {
+    if !runtime.is_empty() && runtime.len() > 64 {
+        return Err("runtime is too long".to_owned());
+    }
+    if !install_kind.is_empty() && !INSTALL_KINDS.contains(&install_kind) {
+        return Err("Unsupported install_kind".to_owned());
+    }
+    if !variant.is_empty() && !VARIANTS.contains(&variant) {
+        return Err("Unsupported variant".to_owned());
+    }
+    if !upgrade_mode.is_empty() && !UPGRADE_MODES.contains(&upgrade_mode) {
+        return Err("Unsupported upgrade_mode".to_owned());
+    }
+    Ok(())
+}
 
 /// 更新检查限流：每调用方每分钟、全局每分钟。
 pub const CHECK_PER_CALLER_PER_MIN: u32 = 30;
@@ -78,6 +334,12 @@ pub struct CheckParams {
     pub channel: Option<String>,
     #[serde(default)]
     pub current_version: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub install_kind: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -99,6 +361,18 @@ struct CheckView {
     size: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upgrade_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
 }
 
 /// `GET /api/v1/update/check`。
@@ -133,7 +407,7 @@ pub async fn update_check(
         .to_owned();
     let arch = params.arch.trim().to_owned();
 
-    // 精确 arch 优先；拿不到再回退通用（arch=""）。
+    // 精确 arch 与通用（arch=""）行一起参与选择；由兼容优先级决定。
     let mut rows = match state.db.published_updates(&platform, &arch, &channel).await {
         Ok(rows) => rows,
         Err(error) => {
@@ -145,33 +419,36 @@ pub async fn update_check(
                 .into_response();
         }
     };
-    if rows.is_empty() && !arch.is_empty() {
-        rows = state
-            .db
-            .published_updates(&platform, "", &channel)
-            .await
-            .unwrap_or_default();
+    if !arch.is_empty() {
+        if let Ok(universal) = state.db.published_updates(&platform, "", &channel).await {
+            rows.extend(universal);
+        }
     }
-    // 选出版本最大的那行。
-    let latest = rows
-        .into_iter()
-        .max_by(|a, b| common::version_compare(&a.version, &b.version));
-
-    let Some(latest) = latest else {
-        return Json(CheckView::default()).into_response();
+    let profile = UpdateRequestProfile {
+        runtime: normalize_update_field(params.runtime.as_deref()),
+        install_kind: normalize_update_field(params.install_kind.as_deref()),
+        variant: normalize_update_field(params.variant.as_deref()),
     };
-
-    // 已有版本不低于最新 → 无需更新。
-    if let Some(current) = params
+    let current = params
         .current_version
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-    {
-        if common::version_compare(current, &latest.version) != std::cmp::Ordering::Less {
-            return Json(CheckView::default()).into_response();
+        .unwrap_or("0.0.0");
+    let latest = match select_update(&rows, &platform, current, &profile) {
+        UpdateSelection::Update(row) => row,
+        UpdateSelection::UpToDate => return Json(CheckView::default()).into_response(),
+        UpdateSelection::NoCompatible => {
+            return Json(CheckView {
+                message: Some(
+                    tr("No update package is available for this runtime and installation kind")
+                        .to_owned(),
+                ),
+                ..Default::default()
+            })
+            .into_response();
         }
-    }
+    };
 
     let url = download_url(&state.update, &latest, &channel);
     Json(CheckView {
@@ -184,20 +461,24 @@ pub async fn update_check(
         sha256: Some(latest.sha256.clone()),
         size: Some(latest.size),
         notes: Some(latest.notes.clone()).filter(|v| !v.is_empty()),
+        runtime: Some(latest.runtime.clone()).filter(|v| !v.is_empty()),
+        install_kind: Some(latest.install_kind.clone()).filter(|v| !v.is_empty()),
+        variant: Some(latest.variant.clone()).filter(|v| !v.is_empty()),
+        upgrade_mode: Some(effective_upgrade_mode(latest).to_owned()).filter(|v| !v.is_empty()),
+        file_name: Some(latest.file_name.clone()).filter(|v| !v.is_empty()),
+        message: None,
     })
     .into_response()
 }
 
 /// 计算下载 URL：external 用库里的绝对地址；local 拼接服务器相对路径
 fn download_url(service: &UpdateService, row: &UpdateArtifactRow, channel: &str) -> String {
+    let _ = channel;
     if row.is_external() {
         return row.url.clone();
     }
-    let _ = channel;
-    let path = format!(
-        "/api/v1/update/download/{}/{}/{}",
-        row.platform, row.arch, row.version
-    );
+    // 同版本可能有多行（安装器/绿色包、plain/compressed），按制品 ID 唯一定位。
+    let path = format!("/api/v1/update/download/id/{}", row.id);
     if service.external_base_url.is_empty() {
         path
     } else {
@@ -224,11 +505,46 @@ pub async fn update_download(
     if !PLATFORMS.contains(&platform.as_str()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let row = match state
+    let rows = match state
         .db
-        .get_published_update_by_version(&platform, arch.trim(), version.trim())
+        .published_updates_at_version(&platform, arch.trim(), version.trim())
         .await
     {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!(%error, "读取更新制品失败");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    // 旧路由没有安装形态信息：按旧客户端安全规则选行，绝不返回安装器/runtime 特定行。
+    // arch=migration 的旧资源由 select_legacy_download 单独保留兼容。
+    let row = match select_legacy_download(&rows, &platform, arch.trim()) {
+        Some(row) => row.clone(),
+        None => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if row.is_external() {
+        // 外部托管的制品不走本端点。
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    serve_local_file(&state.update, &row, &headers).await
+}
+
+/// `GET /api/v1/update/download/id/:id`：新检查响应的唯一制品下载入口。
+pub async fn update_download_by_id(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    connect: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(retry) = crate::throttled(
+        &state.update_download_limits,
+        &state.update_download_global_limits,
+        &headers,
+        connect,
+    ) {
+        return crate::ratelimit::too_many_requests(retry);
+    }
+    let row = match state.db.get_update_artifact(id).await {
         Ok(Some(row)) => row,
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => {
@@ -236,8 +552,7 @@ pub async fn update_download(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    if row.is_external() {
-        // 外部托管的制品不走本端点。
+    if !row.published || row.is_external() || effective_upgrade_mode(&row) == "store-link" {
         return StatusCode::NOT_FOUND.into_response();
     }
     serve_local_file(&state.update, &row, &headers).await
@@ -387,6 +702,14 @@ pub struct CreateArtifactBody {
     pub min_version: String,
     #[serde(default)]
     pub published: bool,
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub install_kind: String,
+    #[serde(default)]
+    pub variant: String,
+    #[serde(default)]
+    pub upgrade_mode: String,
 }
 
 /// `GET /api/v1/update/artifacts`。
@@ -426,10 +749,22 @@ pub async fn create_artifact(
     if url_type != "local" && url_type != "external" {
         return bad_request(tr("url_type must be local or external"));
     }
-    if body.sha256.trim().is_empty() {
+    let runtime = normalize_update_field(Some(&body.runtime));
+    let install_kind = normalize_update_field(Some(&body.install_kind));
+    let variant = normalize_update_field(Some(&body.variant));
+    let upgrade_mode = normalize_update_field(Some(&body.upgrade_mode));
+    if let Err(message) = validate_update_fields(&runtime, &install_kind, &variant, &upgrade_mode) {
+        return bad_request(&message);
+    }
+    // iOS 商店/下载页链接没有文件载荷，允许空 sha256/file_name/size，但必须是外部链接。
+    let link_only = upgrade_mode == "store-link";
+    if !link_only && body.sha256.trim().is_empty() {
         return bad_request(tr("sha256 cannot be empty"));
     }
-    if url_type == "external" {
+    if url_type == "external" || link_only {
+        if link_only && url_type != "external" {
+            return bad_request("Link artifacts require url_type=external");
+        }
         if body.url.trim().is_empty() {
             return bad_request(tr("External mode requires a url"));
         }
@@ -454,6 +789,10 @@ pub async fn create_artifact(
         notes: body.notes,
         min_version: body.min_version.trim().to_owned(),
         published: body.published,
+        runtime,
+        install_kind,
+        variant,
+        upgrade_mode,
     };
     insert_artifact(&state, artifact).await
 }
@@ -559,6 +898,18 @@ pub async fn upload_artifact(State(state): State<AppState>, mut multipart: Multi
     }
     let arch = meta.get("arch").cloned().unwrap_or_default();
     let channel = channel_or_default(&state, meta.get("channel").map(String::as_str));
+    let runtime = normalize_update_field(meta.get("runtime").map(String::as_str));
+    let install_kind = normalize_update_field(meta.get("install_kind").map(String::as_str));
+    let variant = normalize_update_field(meta.get("variant").map(String::as_str));
+    let upgrade_mode = normalize_update_field(meta.get("upgrade_mode").map(String::as_str));
+    if let Err(message) = validate_update_fields(&runtime, &install_kind, &variant, &upgrade_mode) {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return bad_request(&message);
+    }
+    if upgrade_mode == "store-link" {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return bad_request("store-link artifacts must be registered as external links");
+    }
 
     // 组织落盘路径：<platform>/<arch>/<version>/<sha前缀>-<文件名>
     let rel_dir = PathBuf::from(&platform)
@@ -604,6 +955,10 @@ pub async fn upload_artifact(State(state): State<AppState>, mut multipart: Multi
             .get("published")
             .map(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(false),
+        runtime,
+        install_kind,
+        variant,
+        upgrade_mode,
     };
     insert_artifact(&state, artifact).await
 }
@@ -781,7 +1136,10 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_range, resolve_local_path, sanitize_file_name};
+    use super::{
+        parse_range, resolve_local_path, row_priority, sanitize_file_name, select_legacy_download,
+        select_update, UpdateArtifactRow, UpdateRequestProfile, UpdateSelection,
+    };
     use std::path::Path;
 
     use axum::{
@@ -810,12 +1168,255 @@ mod tests {
             )
             .route("/api/v1/update/check", get(super::update_check))
             .route(
+                "/api/v1/update/download/id/:id",
+                get(super::update_download_by_id),
+            )
+            .route(
                 "/api/v1/update/download/:platform/:arch/:version",
                 get(super::update_download),
             );
     }
     use shared_control::models::NewUpdateArtifact;
     use tower::ServiceExt;
+
+    #[allow(clippy::too_many_arguments)]
+    fn row(
+        id: i64,
+        platform: &str,
+        arch: &str,
+        version: &str,
+        runtime: &str,
+        install_kind: &str,
+        variant: &str,
+        upgrade_mode: &str,
+    ) -> UpdateArtifactRow {
+        UpdateArtifactRow {
+            id,
+            platform: platform.to_owned(),
+            arch: arch.to_owned(),
+            channel: "stable".to_owned(),
+            version: version.to_owned(),
+            version_code: 0,
+            url_type: "external".to_owned(),
+            file_name: format!("{id}.bin"),
+            url: "https://example.invalid/update.bin".to_owned(),
+            sha256: "a".repeat(64),
+            size: 1,
+            notes: String::new(),
+            min_version: String::new(),
+            published: true,
+            runtime: runtime.to_owned(),
+            install_kind: install_kind.to_owned(),
+            variant: variant.to_owned(),
+            upgrade_mode: upgrade_mode.to_owned(),
+            created_at: 0,
+        }
+    }
+
+    fn ids(
+        rows: &[UpdateArtifactRow],
+        platform: &str,
+        current: &str,
+        profile: &UpdateRequestProfile,
+    ) -> Option<i64> {
+        match select_update(rows, platform, current, profile) {
+            UpdateSelection::Update(row) => Some(row.id),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn legacy_clients_only_receive_legacy_or_portable_payloads() {
+        let legacy = UpdateRequestProfile::default();
+        let rows = vec![
+            row(
+                1,
+                "windows",
+                "x86_64",
+                "0.2.0",
+                "",
+                "installed",
+                "nsis",
+                "run-installer",
+            ),
+            row(
+                2,
+                "windows",
+                "x86_64",
+                "0.2.0",
+                "",
+                "portable",
+                "zip",
+                "replace-dir",
+            ),
+            row(3, "windows", "x86_64", "0.1.0", "", "", "", ""),
+        ];
+        assert_eq!(ids(&rows, "windows", "0.1.0", &legacy), Some(2));
+        // 只有安装器行时，旧客户端不能拿到安装器；应退回更低版本的 legacy 行。
+        let rows = vec![rows[0].clone(), rows[2].clone()];
+        assert_eq!(ids(&rows, "windows", "0.0.9", &legacy), Some(3));
+        // 新 installed 客户端会选安装器行，并可回退到 portable。
+        let installed = UpdateRequestProfile {
+            install_kind: "installed".into(),
+            ..Default::default()
+        };
+        let rows = vec![
+            row(
+                1,
+                "windows",
+                "x86_64",
+                "0.2.0",
+                "",
+                "installed",
+                "nsis",
+                "run-installer",
+            ),
+            row(
+                2,
+                "windows",
+                "x86_64",
+                "0.2.0",
+                "",
+                "portable",
+                "zip",
+                "replace-dir",
+            ),
+        ];
+        assert_eq!(ids(&rows, "windows", "0.1.0", &installed), Some(1));
+        assert_eq!(ids(&rows[1..], "windows", "0.1.0", &installed), Some(2));
+    }
+
+    #[test]
+    fn openwrt_requires_matching_runtime_and_prefers_variant() {
+        let profile = UpdateRequestProfile {
+            runtime: "openwrt-19.07".into(),
+            install_kind: "opkg".into(),
+            variant: "ipk-plain".into(),
+        };
+        let rows = vec![
+            row(
+                1,
+                "openwrt",
+                "mipsel_24kc",
+                "0.3.0",
+                "openwrt-23.05",
+                "opkg",
+                "ipk-plain",
+                "opkg",
+            ),
+            row(
+                2,
+                "openwrt",
+                "mipsel_24kc",
+                "0.2.0",
+                "openwrt-19.07",
+                "opkg",
+                "ipk-plain",
+                "opkg",
+            ),
+            row(
+                3,
+                "openwrt",
+                "mipsel_24kc",
+                "0.2.0",
+                "openwrt-19.07",
+                "opkg",
+                "ipk-compressed",
+                "opkg",
+            ),
+            row(4, "openwrt", "mipsel_24kc", "0.4.0", "", "", "", ""),
+        ];
+        assert_eq!(ids(&rows, "openwrt", "0.1.0", &profile), Some(2));
+        let compressed = UpdateRequestProfile {
+            variant: "ipk-compressed".into(),
+            ..profile.clone()
+        };
+        assert_eq!(ids(&rows, "openwrt", "0.1.0", &compressed), Some(3));
+        // 没有匹配 runtime 的行时不能退到 legacy/其它 runtime。
+        let other_runtime = UpdateRequestProfile {
+            runtime: "openwrt-18.06".into(),
+            ..profile.clone()
+        };
+        assert_eq!(ids(&rows, "openwrt", "0.1.0", &other_runtime), None);
+        // 旧客户端只能拿 legacy 行。
+        let legacy = UpdateRequestProfile::default();
+        assert_eq!(ids(&rows, "openwrt", "0.1.0", &legacy), Some(4));
+    }
+
+    #[test]
+    fn macos_android_and_ios_profiles_select_only_their_payloads() {
+        let rows = vec![
+            row(
+                1,
+                "macos",
+                "aarch64",
+                "0.2.0",
+                "",
+                "app",
+                "app",
+                "replace-app",
+            ),
+            row(
+                2,
+                "macos",
+                "aarch64",
+                "0.2.0",
+                "",
+                "portable",
+                "zip",
+                "replace-dir",
+            ),
+            row(3, "android", "", "0.2.0", "", "apk", "apk", "apk"),
+            row(4, "ios", "", "0.2.0", "", "store", "link", "store-link"),
+        ];
+        let mac = UpdateRequestProfile {
+            install_kind: "app".into(),
+            ..Default::default()
+        };
+        assert_eq!(ids(&rows, "macos", "0.1.0", &mac), Some(1));
+        let android = UpdateRequestProfile {
+            install_kind: "apk".into(),
+            ..Default::default()
+        };
+        assert_eq!(ids(&rows, "android", "0.1.0", &android), Some(3));
+        let ios = UpdateRequestProfile {
+            install_kind: "store".into(),
+            ..Default::default()
+        };
+        assert_eq!(ids(&rows, "ios", "0.1.0", &ios), Some(4));
+        assert!(row_priority(&rows[3], "ios", &ios).is_some());
+    }
+
+    #[test]
+    fn legacy_download_accepts_only_legacy_migration_rows() {
+        let migration = row(
+            1,
+            "openwrt",
+            "migration",
+            "libreadline_7.0-1_mipsel_24kc.ipk",
+            "",
+            "",
+            "",
+            "",
+        );
+        let runtime_specific = row(
+            2,
+            "openwrt",
+            "migration",
+            "libreadline_7.0-1_mipsel_24kc.ipk",
+            "openwrt-19.07",
+            "opkg",
+            "ipk-plain",
+            "opkg",
+        );
+        let both = vec![runtime_specific.clone(), migration];
+        assert_eq!(
+            select_legacy_download(&both, "openwrt", "migration").map(|row| row.id),
+            Some(1)
+        );
+        // 新形态行即使挂在 migration 路径下也不能被旧下载路由返回。
+        assert!(select_legacy_download(&[runtime_specific], "openwrt", "migration").is_none());
+    }
 
     /// 起一个最小路由（公开更新端点），用 oneshot 驱动，验证 check 与下载。
     #[tokio::test]
@@ -854,8 +1455,38 @@ mod tests {
             .await
             .unwrap();
 
+        // 迁移资源的 version 是文件名（不是 semver），且没有安装形态字段。
+        // 旧下载路由必须继续能取到它，不能套用新版升级筛选逻辑后变成 404。
+        let migration_rel = "migration/libreadline_test.ipk";
+        let migration_path = dir.join(migration_rel);
+        std::fs::create_dir_all(migration_path.parent().expect("父目录")).unwrap();
+        std::fs::write(&migration_path, b"migration-resource").unwrap();
+        state
+            .db
+            .insert_update_artifact(
+                &NewUpdateArtifact {
+                    platform: "openwrt".into(),
+                    arch: "migration".into(),
+                    channel: "migration".into(),
+                    version: "libreadline_test.ipk".into(),
+                    url_type: "local".into(),
+                    file_name: migration_rel.into(),
+                    sha256: "deadbeef".into(),
+                    size: 18,
+                    published: true,
+                    ..Default::default()
+                },
+                crate::unix_now(),
+            )
+            .await
+            .unwrap();
+
         let app = Router::new()
             .route("/api/v1/update/check", get(super::update_check))
+            .route(
+                "/api/v1/update/download/id/:id",
+                get(super::update_download_by_id),
+            )
             .route(
                 "/api/v1/update/download/:platform/:arch/:version",
                 get(super::update_download),
@@ -877,6 +1508,23 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["update_available"], true);
         assert_eq!(json["latest_version"], "0.2.0");
+        let download_url = json["url"].as_str().unwrap().to_owned();
+        assert!(download_url.starts_with("/api/v1/update/download/id/"));
+
+        // 新 URL 按 ID 唯一定位制品。
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&download_url)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"hello-update");
 
         // 已是最新 → 无更新。
         let resp = app
@@ -895,6 +1543,7 @@ mod tests {
 
         // 下载本地制品。
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/v1/update/download/windows/x86_64/0.2.0")
@@ -906,6 +1555,20 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         assert_eq!(&body[..], b"hello-update");
+
+        // 旧迁移脚本仍使用按版本段下载的 URL。
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/update/download/openwrt/migration/libreadline_test.ipk")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"migration-resource");
 
         std::fs::remove_dir_all(&dir).ok();
     }

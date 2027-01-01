@@ -57,11 +57,42 @@ TAROMESH 全平台（Windows / Linux / macOS / iOS / Android / OpenWrt）的自�
 
 公开（限流）：
 
-- `GET /api/v1/update/check?platform=&arch=&channel=&current_version=`
+- `GET /api/v1/update/check?platform=&arch=&channel=&current_version=&runtime=&install_kind=&variant=`
   → `{"update_available":true,"latest_version","min_version","version_code",
-  "url_type","url","sha256","size","notes"}`；无更新时 `{"update_available":false}`。
-- `GET /api/v1/update/download/:platform/:arch/:version` → 流式下载本地制品，
-  支持 `Range` 续传（206）。
+  "url_type","url","sha256","size","notes","runtime","install_kind","variant",
+  "upgrade_mode","file_name","message"}`；无更新或没有兼容制品时
+  `{"update_available":false}`（后者 `message` 说明原因）。`url` 为按制品 ID
+  唯一定位的下载地址。桌面更新器会把这个 `message` 透出给 GUI，OpenWrt
+  更新脚本会写进日志，不再误报“已是最新版本”。
+- `GET /api/v1/update/download/id/:id` → 按制品 ID 唯一下载本地制品，支持
+  `Range` 续传（206）。新检查响应返回的就是这个地址，同版本多形态不会串包。
+- `GET /api/v1/update/download/:platform/:arch/:version` → 兼容旧客户端的
+  下载入口，按旧规则（legacy 行或绿色端口包）选行。
+
+### 安装形态与 runtime
+
+`runtime` / `install_kind` / `variant` 是制品选择键，和 `platform`/`arch` 一起
+参与唯一约束 `(platform, arch, runtime, install_kind, variant, channel, version)`。
+服务端先选版本，再在同版本的兼容行里选优先级最高的：
+
+| 客户端 | 上报 | 选行规则 |
+|---|---|---|
+| Windows/Linux 安装版 | `install_kind=installed`、`variant=nsis` / `run` | 优先安装器行（`upgrade_mode=run-installer`）；没有时回退到绿色 zip（`replace-dir`） |
+| Windows/Linux 绿色包 | `install_kind=portable`、`variant=zip` | 只拿绿色 zip（`replace-dir`），不会拿到安装器 |
+| macOS | `install_kind=app`、`variant=app` | 只拿 `replace-app` 的 app zip |
+| Android | `install_kind=apk`、`variant=apk` | 只拿 APK（`upgrade_mode=apk`） |
+| iOS | `install_kind=store`、`variant=link` | 只拿链接行（`store-link`），没有本地文件 |
+| OpenWrt | 精确 opkg 架构 + `runtime=openwrt-<主>.<次>`、`install_kind=opkg`、`variant=ipk-plain` / `ipk-compressed` | 必须 runtime 完全匹配，优先同变体 IPK，否则任意 IPK；旧的无 runtime 行不会发给新脚本 |
+
+旧客户端（不带新参数）只拿 legacy 行，或 Windows/Linux 的绿色 zip、macOS 的
+app zip、Android APK；**不会被下发桌面安装器**。OpenWrt 旧脚本只拿旧行。
+`upgrade_mode` 取值：`replace-dir`、`replace-app`、`run-installer`、`opkg`、
+`apk`、`store-link`。
+
+OpenWrt 旧更新脚本不认识 runtime/variant，无法从服务端拿到带 runtime 的新包：
+首次升级到新协议需要按设备 opkg 架构与 OpenWrt 版本手动安装一次对应 IPK
+（如 `taromesh-openwrt-19.07-mipsel_24kc-compressed-<版本>.ipk`）或重刷 ROM；
+之后脚本会精确上报并只接受匹配 runtime 的包。
 
 管理（管理员票据）：
 
@@ -122,7 +153,11 @@ OpenWrt）由 `scripts/sync-version.mjs` 同步，CI 用 `--check` 拦截漂移�
 
 ## 桌面端应用/回滚
 
-`taromesh-updater apply --root <绿色目录> --stage <暂存目录>`：
+`taromesh-updater check/download/apply` 的 `--root` 指向当前安装根目录；`check`
+上报 install_kind/variant，`download` 把清单里的 `upgrade_mode` 写入
+stage 根目录的 `.taromesh-update.json`，`apply` 据此选择目录替换或运行安装器。
+
+`replace-dir` / `replace-app` 的 `apply --root <目录> --stage <暂存目录>`：
 
 1. 停服务（仅当确实在跑）→ 结束托盘 → 主动关闭旧 GUI 并等待退出；
 2. 把旧目录的用户态（`config.ini`、`*.db*`、`certs/`、`rdp-shared/`）并入 stage；
@@ -139,6 +174,21 @@ OpenWrt）由 `scripts/sync-version.mjs` 同步，CI 用 `--check` 拦截漂移�
    的失败目录同样默认删除。
 6. 下载或提权失败时，GUI/更新器会清掉未完成的暂存目录（`keep_update_files=1`
    除外）。
+
+`run-installer`（安装版自动更新）不交换程序目录，而是运行下载的安装器：
+
+- Windows 更新器若位于安装目录内，会先把自身复制到系统临时目录并以
+  `CREATE_NO_WINDOW` 重新拉起，避免安装器卸载旧程序时被运行中的 exe 锁住；
+  安装器以 `/S` 静默执行。Linux 以 `sh <installer> --skip-deps --force` 执行，
+  并从安装清单读取 `service_user` 追加 `--user=<用户>`。
+- 执行前备份旧程序目录与 `install.ini`，并对用户数据做快照；执行后校验安装清单
+  版本与服务是否运行。失败时恢复旧程序、安装清单和用户数据，重装/重启服务；
+  成功时清理备份与 stage。
+
+两种模式在停服务/关 GUI 之后、改动任何文件之前都会快照用户数据：`config.ini`
+与 `[Service] database` 指向的 SQLite 主库及其 `-wal` / `-shm`。恢复时对升级前
+不存在的伴随文件做删除，避免旧主库配上新 WAL；恢复不完整时保留快照目录便于
+人工处理，成功时自动删除快照（`keep_update_files=1` 时保留）。
 
 服务名在 `service-installer` / 托盘 / 更新器 / 守护进程之间共用同一套规则
 （配置路径派生实例哈希，`[Service] name` 可覆盖）。自动更新不会改配置路径，
@@ -217,8 +267,15 @@ macOS 0.1.4 自带的旧 updater 同样不认识 `.app` 安装：为完成首次
 
 ## 验证
 
-- 单元/集成：`cargo test -p client --lib update::tests config::tests`、
-  `cargo test -p web-server update::tests config::tests`（含 check/download 端点）。
+- 单元/集成：`cargo test -p client --features update --lib update::tests`、
+  `cargo test -p client --features update --bin taromesh-updater`、
+  `cargo test -p web-server update::tests`（含 check/download 端点与多形态选择）、
+  `cargo test -p web-server init_migrates_update_artifacts`（旧库补列与唯一键重建）。
+- 清单/上传脚本：`python scripts/ci/test_generate_update_manifest.py`、
+  `python scripts/ci/test_upload_update_artifacts.py`。
+- OpenWrt：`sh openwrt-rom/tests/test-taromesh-update.sh`（runtime/variant 校验、
+  拒绝不匹配、SHA 与安装）、`sh openwrt-rom/tests/test-openwrt-preinst.sh`
+  （包 preinst 的 runtime 守卫）。
 - 端到端：维护者使用内部 `update_e2e` 套件（伪更新服务器 +
   check→download→apply→负例(错误 sha)→rollback 全链路）。
 - 数据面回归（本特性不改数据面，仍应保持绿）：内部两节点 E2E、
@@ -233,9 +290,24 @@ macOS 0.1.4 自带的旧 updater 同样不认识 `.app` 安装：为完成首次
 - Linux 静态节点 `taromesh-server-<版本>-linux-<x86_64|aarch64>.run/.zip`（`clientd` + `client-web`）；
 - Linux Web Server `taromesh-web-server-<版本>-linux-<x86_64|aarch64>.run/.zip`；
 - Android APK（Android job 成功时）；
-- OpenWrt `x86_64` / `aarch64_cortex-a53` / `mipsel_24kc` 的 `plain` 与 `compressed`
-  两种 `.ipk`；
+- OpenWrt `.ipk`，文件名带 runtime 与 opkg 架构：
+  `taromesh-openwrt-<主>.<次>-<opkg架构>-<plain|compressed>-<版本>.ipk`；
+  23.05（x86_64 / aarch64 / mipsel）直接构建，18.06（ar71xx/mips_24kc）与
+  19.07（ramips/mipsel_24kc、rockchip/aarch64_cortex-a53）通过
+  `openwrt-rom/build-rom.sh --ipk-only --release ... --targetdir ...` 构建；
 - `SHA256SUMS` 与 `update-artifacts.json`。
+
+安装器行（Windows `installed/nsis/run-installer`、Linux `installed/run/run-installer`）
+在清单中默认 `published=false`；用 `workflow_dispatch` 的
+`enable_installer_autoupdate=true` 或生成器 `--enable-installer-autoupdate`
+显式开启。`ios_store_url`（或 `--ios-store-url`）会生成一条无本地文件的
+iOS `store/link` 行。安装形态/runtime 选择与旧客户端兼容逻辑见上文“安装形态与
+runtime”。
+
+官方更新入口 `taromesh-web` 在 web-server 不可达时会回退到 GitHub Release
+资产，回退路径也按同一规则选择安装形态与 runtime。部署时需用
+`TAROMESH_ENABLE_INSTALLER_AUTOUPDATE` 与 `TAROMESH_IOS_STORE_URL` 与上述发布
+开关保持同一口径（默认关闭安装器回退）。
 
 `update-artifacts.json` 使用 GitHub Release 的 external URL，可直接导入自建
 `web-server`：

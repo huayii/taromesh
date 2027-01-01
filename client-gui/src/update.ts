@@ -188,7 +188,7 @@ function updateCheckFailure(error: string): Error {
 export async function checkDeviceUpdate(
   currentVersion: string,
   options?: { fetchImpl?: typeof fetch },
-): Promise<UpdateCheck | null> {
+): Promise<UpdateCheck> {
   const fetchImpl = options?.fetchImpl ?? fetch;
   let response: Response;
   try {
@@ -213,5 +213,7 @@ export async function checkDeviceUpdate(
     );
   }
   const check = normalizeUpdateCheck(parsed, currentVersion);
-  return check.update_available ? check : null;
+  // 返回完整清单：update_available=false 时携带服务端的 message（例如
+  // “没有适配当前 runtime/安装形态的制品”），界面不应误报“已是最新版本”。
+  return check;
 }

@@ -3475,6 +3475,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // 自动更新（公开、限流）：客户端/移动端查询版本与下载制品。
         .route("/api/v1/update/check", get(update::update_check))
         .route(
+            "/api/v1/update/download/id/:id",
+            get(update::update_download_by_id),
+        )
+        .route(
             "/api/v1/update/download/:platform/:arch/:version",
             get(update::update_download),
         )

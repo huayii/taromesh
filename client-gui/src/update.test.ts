@@ -187,7 +187,20 @@ test("device update check uses the same-origin backend with the installed archit
 test("device update check maps latest and backend errors to the existing failure messages", async () => {
   const latestFetch = (async () =>
     mockResponse(200, { update_available: false })) as unknown as typeof fetch;
-  assert.equal(await checkDeviceUpdate("0.1.5", { fetchImpl: latestFetch }), null);
+  const latest = await checkDeviceUpdate("0.1.5", { fetchImpl: latestFetch });
+  assert.equal(latest.update_available, false);
+
+  const noCompatibleFetch = (async () =>
+    mockResponse(200, {
+      update_available: false,
+      message: "No update package is available for this runtime and installation kind",
+    })) as unknown as typeof fetch;
+  const noCompatible = await checkDeviceUpdate("0.1.5", { fetchImpl: noCompatibleFetch });
+  assert.equal(noCompatible.update_available, false);
+  assert.equal(
+    noCompatible.message,
+    "No update package is available for this runtime and installation kind",
+  );
 
   const offlineFetch = (async () => {
     throw new Error("Failed to fetch");

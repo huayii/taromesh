@@ -691,7 +691,12 @@ async fn update_check() -> Result<String, String> {
         .to_string());
     }
     let mut command = std::process::Command::new(&updater);
-    command.arg("check").arg("--output").arg("json");
+    command
+        .arg("check")
+        .arg("--root")
+        .arg(gui_dir())
+        .arg("--output")
+        .arg("json");
     if let Some(config) = config_path() {
         command.arg("--config").arg(config);
     }
@@ -758,7 +763,12 @@ async fn update_apply() -> Result<String, String> {
 
     // 1) 下载并解压到暂存目录（无需提权）。
     let mut download = std::process::Command::new(&updater);
-    download.arg("download").arg("--stage").arg(&stage);
+    download
+        .arg("download")
+        .arg("--root")
+        .arg(&root)
+        .arg("--stage")
+        .arg(&stage);
     if let Some(config) = config_path() {
         download.arg("--config").arg(config);
     }

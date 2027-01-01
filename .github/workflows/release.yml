@@ -14,6 +14,14 @@ on:
         description: "iOS 构建后上传 App Store Connect（TestFlight）"
         type: boolean
         default: false
+      enable_installer_autoupdate:
+        description: "安装版桌面端（Windows NSIS / Linux .run）纳入自动更新清单（默认关闭）"
+        type: boolean
+        default: false
+      ios_store_url:
+        description: "iOS App Store / 下载页 URL（可选；生成 store-link 更新行）"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -548,15 +556,199 @@ jobs:
             make -C sdk package/taromesh/clean >/dev/null 2>&1 || true
             make -C sdk package/taromesh/compile V=s \
               TAROMESH_PACKAGE_VARIANT="$variant" \
-              TAROMESH_RUST_TARGET="${{ matrix.rust_target }}"
+              TAROMESH_RUST_TARGET="${{ matrix.rust_target }}" \
+              TAROMESH_RUNTIME="openwrt-23.05"
             ipk="$(find sdk/bin/packages -name 'taromesh_*.ipk' | head -1)"
             [ -n "$ipk" ] || { echo "no ipk for $variant"; exit 1; }
-            cp "$ipk" "release/taromesh-openwrt-${{ matrix.ipk_arch }}-$variant-$ver.ipk"
+            cp "$ipk" "release/taromesh-openwrt-23.05-${{ matrix.ipk_arch }}-$variant-$ver.ipk"
           done
+      - name: Verify OpenWrt ipk payload and runtime TLS deps
+        env:
+          VER: ${{ needs.meta.outputs.version }}
+          RUNTIME: openwrt-23.05
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import io, os, tarfile
+          from pathlib import Path
+
+          def members(data):
+              out = {}
+              if data[:8] == b"!<arch>\n":
+                  pos = 8
+                  while pos + 60 <= len(data):
+                      h = data[pos:pos + 60]
+                      name = h[:16].decode().strip().rstrip("/")
+                      size = int(h[48:58].decode().strip())
+                      pos += 60
+                      out[name] = data[pos:pos + size]
+                      pos += size + (size % 2)
+              else:
+                  t = tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
+                  for n in t.getnames():
+                      out[n.lstrip("./")] = t.extractfile(n).read()
+              return out
+
+          files = sorted(Path("release").glob("taromesh-openwrt-*.ipk"))
+          assert files, "no OpenWrt ipk built"
+          for p in files:
+              m = members(p.read_bytes())
+              control = tarfile.open(fileobj=io.BytesIO(m["control.tar.gz"] if "control.tar.gz" in m else m["control.tar"]), mode="r:*")
+              txt = control.extractfile("./control").read().decode("utf-8", "replace") if "./control" in control.getnames() else control.extractfile("control").read().decode("utf-8", "replace")
+              assert "libustream-mbedtls" in txt and "ca-bundle" in txt, (p, "missing TLS runtime deps")
+              data = tarfile.open(fileobj=io.BytesIO(m.get("data.tar.gz") or m.get("data.tar")), mode="r:*")
+              names = [n.lstrip("./") for n in data.getnames()]
+              for need in ("usr/sbin/taromesh-update", "usr/sbin/taromesh-sta-backup", "etc/init.d/taromesh-sta-backup"):
+                  assert need in names, (p, "missing " + need)
+              assert "usr/lib/taromesh/update-runtime" in names, (p, "missing runtime metadata")
+              runtime_member = next(
+                  n for n in data.getnames() if n.lstrip("./") == "usr/lib/taromesh/update-runtime"
+              )
+              runtime = data.extractfile(runtime_member).read().decode().strip()
+              assert runtime == os.environ["RUNTIME"], (p, "runtime metadata", runtime)
+              print("verified", p.name)
+          PY
       - uses: actions/upload-artifact@v4
         with:
-          name: release-openwrt-${{ matrix.ipk_arch }}
-          path: release/taromesh-openwrt-${{ matrix.ipk_arch }}-*.ipk
+          name: release-openwrt-23.05-${{ matrix.ipk_arch }}
+          path: release/taromesh-openwrt-23.05-${{ matrix.ipk_arch }}-*.ipk
+          if-no-files-found: warn
+
+  openwrt-legacy:
+    needs: meta
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ar71xx-mips
+            release: 18.06.9
+            runtime_minor: "18.06"
+            targetdir: ar71xx/generic
+            ipk_arch: mips_24kc
+            rust_target: mips-unknown-linux-musl
+            nightly: true
+          - name: ramips-mipsel
+            release: 19.07.10
+            runtime_minor: "19.07"
+            targetdir: ramips/mt7620
+            ipk_arch: mipsel_24kc
+            rust_target: mipsel-unknown-linux-musl
+            nightly: true
+          - name: rockchip-aarch64
+            release: 19.07.10
+            runtime_minor: "19.07"
+            targetdir: rockchip/armv8
+            ipk_arch: aarch64_cortex-a53
+            rust_target: aarch64-unknown-linux-musl
+            nightly: false
+    env:
+      TAROMESH_REPO: ${{ github.workspace }}
+      ROM_BUILD_ROOT: ${{ github.workspace }}/.openwrt-rom
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: client-gui/pnpm-lock.yaml
+      - name: Frontend assets (openwrt-web)
+        run: |
+          pnpm --dir client-gui install --frozen-lockfile
+          pnpm --dir client-gui build
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.99.1 --profile minimal
+          rustup default 1.99.1
+          if [ "${{ matrix.nightly }}" = "true" ]; then
+            rustup toolchain install nightly-2026-06-01 --profile minimal --component rust-src
+          else
+            rustup target add "${{ matrix.rust_target }}"
+          fi
+      - name: Cache OpenWrt SDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            .openwrt-rom/sdk
+            .openwrt-rom/dl
+          key: openwrt-legacy-${{ matrix.name }}-${{ matrix.release }}
+      - name: Build and collect IPK (plain + compressed)
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          for variant in plain compressed; do
+            bash openwrt-rom/build-rom.sh \
+              --ipk-only \
+              --release "${{ matrix.release }}" \
+              --targetdir "${{ matrix.targetdir }}" \
+              --ipk-arch "${{ matrix.ipk_arch }}" \
+              --variant "$variant" \
+              --out "$PWD/release" \
+              --jobs "$(nproc)"
+          done
+      - name: Verify OpenWrt ipk payload and runtime metadata
+        env:
+          RUNTIME: openwrt-${{ matrix.runtime_minor }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import io, os, tarfile
+          from pathlib import Path
+
+          def members(data):
+              out = {}
+              if data[:8] == b"!<arch>\n":
+                  pos = 8
+                  while pos + 60 <= len(data):
+                      h = data[pos:pos + 60]
+                      name = h[:16].decode().strip().rstrip("/")
+                      size = int(h[48:58].decode().strip())
+                      pos += 60
+                      out[name] = data[pos:pos + size]
+                      pos += size + (size % 2)
+              else:
+                  t = tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
+                  for n in t.getnames():
+                      out[n.lstrip("./")] = t.extractfile(n).read()
+              return out
+
+          pattern = (
+              "taromesh-openwrt-"
+              + os.environ.get("RUNTIME", "").removeprefix("openwrt-")
+              + "-*.ipk"
+          )
+          files = sorted(Path("release").glob(pattern))
+          assert len(files) == 2, ("expected plain+compressed", [p.name for p in files])
+          for p in files:
+              m = members(p.read_bytes())
+              control = tarfile.open(
+                  fileobj=io.BytesIO(m["control.tar.gz"] if "control.tar.gz" in m else m["control.tar"]),
+                  mode="r:*",
+              )
+              cnames = [n.lstrip("./") for n in control.getnames()]
+              assert "preinst" in cnames, (p, "missing preinst")
+              data = tarfile.open(
+                  fileobj=io.BytesIO(m.get("data.tar.gz") or m.get("data.tar")), mode="r:*"
+              )
+              dnames = [n.lstrip("./") for n in data.getnames()]
+              for need in ("usr/sbin/taromesh-update", "usr/lib/taromesh/update-runtime"):
+                  assert need in dnames, (p, "missing " + need)
+              member = next(
+                  n for n in data.getnames() if n.lstrip("./") == "usr/lib/taromesh/update-runtime"
+              )
+              runtime = data.extractfile(member).read().decode().strip()
+              assert runtime == os.environ["RUNTIME"], (p, "runtime metadata", runtime)
+              print("verified", p.name, "runtime", runtime)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-openwrt-${{ matrix.ipk_arch }}-${{ matrix.runtime_minor }}
+          path: release/taromesh-openwrt-${{ matrix.runtime_minor }}-${{ matrix.ipk_arch }}-*.ipk
           if-no-files-found: warn
 
   ios:
@@ -719,7 +911,7 @@ jobs:
             --apiKey "${ASC_KEY_ID}" --apiIssuer "${ASC_ISSUER_ID}"
 
   release:
-    needs: [meta, windows, linux, macos, android, openwrt, ios]
+    needs: [meta, windows, linux, macos, android, openwrt, openwrt-legacy, ios]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -730,6 +922,9 @@ jobs:
           merge-multiple: true
           path: release
       - name: Checksums and update manifest
+        env:
+          ENABLE_INSTALLER_AUTOUPDATE: ${{ inputs.enable_installer_autoupdate }}
+          IOS_STORE_URL: ${{ inputs.ios_store_url }}
         run: |
           set -euo pipefail
           ls -lh release || true
@@ -737,13 +932,21 @@ jobs:
           find . -type f ! -name SHA256SUMS ! -name update-artifacts.json -print0 | \
             sort -z | xargs -0 sha256sum > SHA256SUMS
           cd ..
+          args=()
+          if [ "$ENABLE_INSTALLER_AUTOUPDATE" = "true" ]; then
+            args+=(--enable-installer-autoupdate)
+          fi
+          if [ -n "$IOS_STORE_URL" ]; then
+            args+=(--ios-store-url "$IOS_STORE_URL")
+          fi
           python scripts/ci/generate-update-manifest.py \
             --assets release \
             --version "${{ needs.meta.outputs.version }}" \
             --version-code "${{ needs.meta.outputs.version_code }}" \
             --tag "${{ inputs.tag || github.ref_name }}" \
             --repo "${{ github.repository }}" \
-            --out release/update-artifacts.json
+            --out release/update-artifacts.json \
+            "${args[@]}"
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
@@ -757,7 +960,9 @@ jobs:
             - Windows / Linux / macOS desktop packages
             - Linux static server (`clientd` + `client-web`)
             - Android APK (when the Android job succeeds)
-            - OpenWrt `.ipk` for x86_64 / aarch64 / mipsel, both `plain` and `compressed`
+            - OpenWrt `.ipk` for x86_64 / aarch64 / mipsel, both `plain` and `compressed`,
+              including legacy runtime builds for OpenWrt 18.06 (ar71xx/mips) and 19.07
+              (ramips/mipsel, rockchip/aarch64)
             - `SHA256SUMS` and `update-artifacts.json`
 
             `update-artifacts.json` can be imported into a self-hosted web-server with
