@@ -86,6 +86,11 @@ signal 新增匿名只读（本地短 TTL 缓存，命中不回源）：`GET /ap
   构建配置见 `edgeone.json`（Node 22、`pnpm build`、输出 `.next`）。EdgeOne 项目的环境变量需与 Vercel 保持一致（至少 `TAROMESH_API_BASE_URL`；支付相关变量另见上表），否则登录/支付等动态接口不可用。
 - 自托管：`next.config.mjs` 已开启 `output: "standalone"`，`node .next/standalone/server.js`。
 
+官网域名 `www.taromesh.com` / `taromesh.com` 的账号与账户 API 固定使用官方
+web-server，不依赖 Vercel/EdgeOne 项目里可能过期的 `TAROMESH_API_BASE_URL`；
+更新代理仍可按原有逻辑回退到官方 web-server。自建部署使用自定义域名时只使用
+自己的 `TAROMESH_API_BASE_URL`，不会回退到官方服务器。
+
 ## 已知限制 / 后续
 
 - 审计日志页当前为占位，账号维度审计查询接口待补充。

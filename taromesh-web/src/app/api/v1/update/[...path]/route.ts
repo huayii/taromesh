@@ -1,4 +1,7 @@
-import { API_BASE, OFFICIAL_API_BASE } from "@/lib/api";
+import {
+  OFFICIAL_API_BASE,
+  configuredApiBaseForRequest,
+} from "@/lib/api";
 
 // 客户端自动更新入口的反向代理。
 
@@ -255,7 +258,8 @@ async function proxy(
   request: Request,
   context: { params: Promise<{ path: string[] }> },
 ): Promise<Response> {
-  if (!API_BASE) {
+  const primary = configuredApiBaseForRequest(request);
+  if (!primary) {
     return Response.json(
       { message: "服务端未配置 TAROMESH_API_BASE_URL" },
       { status: 500 },
@@ -274,7 +278,7 @@ async function proxy(
   // 配置的上游不可达（或返回 5xx）时，回退到官方 web-server。
   // 官方 Vercel/EdgeOne 部署的环境变量可能仍指向已下线的旧地址；
   // 未自建 web-server 的社区客户端也应能通过官方更新入口拿到清单。
-  const bases = [API_BASE, OFFICIAL_API_BASE].filter(
+  const bases = [primary, OFFICIAL_API_BASE].filter(
     (base, index, list) => base && list.indexOf(base) === index,
   );
   let upstream: Response | null = null;

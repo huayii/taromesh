@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { API_BASE } from "@/lib/api";
+import { configuredApiBaseForRequest } from "@/lib/api";
 import { verifyNotify } from "@/lib/payment";
 
 // ZPay / 易支付 异步通知：验签后调 web-server 的 /billing/activate 完成开通。
@@ -27,11 +27,12 @@ export async function POST(request: Request) {
   // 实际支付金额（元 → 分）。web-server 会与订单金额核对，防止低额激活。
   const amount = Math.round(Number(params.money ?? "0") * 100);
   const secret = process.env.BILLING_INTERNAL_SECRET ?? "";
-  if (!orderId || !API_BASE || !secret) {
+  const base = configuredApiBaseForRequest(request);
+  if (!orderId || !base || !secret) {
     return new NextResponse("fail", { status: 400 });
   }
 
-  const res = await fetch(`${API_BASE}/api/v1/billing/activate`, {
+  const res = await fetch(`${base}/api/v1/billing/activate`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
