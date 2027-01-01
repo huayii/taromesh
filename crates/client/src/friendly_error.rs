@@ -59,7 +59,8 @@ pub fn is_account_disabled(message: &str) -> bool {
 
 /// 账号被禁用时统一展示给各端客户端的友好文案。
 pub fn account_disabled() -> String {
-    tr("This account has been disabled by the administrator. Please contact the service provider.").to_owned()
+    tr("This account has been disabled by the administrator. Please contact the service provider.")
+        .to_owned()
 }
 
 /// 经信令中转请求被拒绝时的友好文案（HTTP 非 2xx）。

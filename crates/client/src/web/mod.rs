@@ -989,28 +989,23 @@ async fn api_update_check(State(state): State<WebState>) -> Response {
     if let Some(path) = state.config_path.as_ref() {
         command.env("TAROMESH_CONFIG", path);
     }
-    let output = match tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        command.output(),
-    )
-    .await
-    {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                tf(
-                    "Failed to start the updater: {error}",
-                    &[("error", &error.to_string())],
-                ),
-            )
-                .into_response();
-        }
-        Err(_) => {
-            return (StatusCode::GATEWAY_TIMEOUT, tr("Update check timed out"))
-                .into_response();
-        }
-    };
+    let output =
+        match tokio::time::timeout(std::time::Duration::from_secs(30), command.output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    tf(
+                        "Failed to start the updater: {error}",
+                        &[("error", &error.to_string())],
+                    ),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                return (StatusCode::GATEWAY_TIMEOUT, tr("Update check timed out")).into_response();
+            }
+        };
     let body = std::fs::read(&check_file);
     let _ = std::fs::remove_file(&check_file);
     if !output.status.success() {
@@ -1026,7 +1021,10 @@ async fn api_update_check(State(state): State<WebState>) -> Response {
         return (StatusCode::BAD_GATEWAY, detail).into_response();
     }
     let Ok(body) = body else {
-        return (StatusCode::BAD_GATEWAY, tr("Update check returned no manifest"))
+        return (
+            StatusCode::BAD_GATEWAY,
+            tr("Update check returned no manifest"),
+        )
             .into_response();
     };
     match serde_json::from_slice::<serde_json::Value>(&body) {

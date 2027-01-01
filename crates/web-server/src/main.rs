@@ -6750,10 +6750,7 @@ async fn batch_delete_peers(
             continue;
         }
         deleted += 1;
-        invalidate_signals_async(
-            &state,
-            common::cache_keys::peer_self_keys(peer_id).to_vec(),
-        );
+        invalidate_signals_async(&state, common::cache_keys::peer_self_keys(peer_id).to_vec());
         if online {
             match dispatch_peer_command(&state, peer_id, "reset_token", &[]).await {
                 Ok(()) => notified += 1,
@@ -12889,8 +12886,16 @@ mod tests {
             .create_user("owner", "", "", storage::ROLE_SYSTEM, 0, "tk-owner", "", 1)
             .await
             .expect("建号");
-        state.db.upsert_binding("edge-100", "owner", 1).await.expect("绑定");
-        state.db.upsert_binding("server-200", "owner", 1).await.expect("绑定");
+        state
+            .db
+            .upsert_binding("edge-100", "owner", 1)
+            .await
+            .expect("绑定");
+        state
+            .db
+            .upsert_binding("server-200", "owner", 1)
+            .await
+            .expect("绑定");
         state.online.insert(
             "edge-100".into(),
             PeerStateEvent {
@@ -12916,7 +12921,12 @@ mod tests {
             .create_user("admin", "", "", storage::ROLE_ADMIN, 0, "", "", 1)
             .await
             .expect("建管理员");
-        let token = storage::sign_session("admin", storage::ROLE_ADMIN, unix_now() + 3600, &state.session_secret);
+        let token = storage::sign_session(
+            "admin",
+            storage::ROLE_ADMIN,
+            unix_now() + 3600,
+            &state.session_secret,
+        );
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::AUTHORIZATION,
@@ -12970,7 +12980,9 @@ mod tests {
         let (status, _) = bind_user(
             State(state.clone()),
             peer_headers("peer_a"),
-            Json(BindUserRequest { token: "tk-alice".into() }),
+            Json(BindUserRequest {
+                token: "tk-alice".into(),
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -13026,7 +13038,9 @@ mod tests {
         let (status, Json(bound)) = bind_user(
             State(state.clone()),
             peer_headers("peer_b"),
-            Json(BindUserRequest { token: "tk-alice".into() }),
+            Json(BindUserRequest {
+                token: "tk-alice".into(),
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -13058,13 +13072,21 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(!login.success);
 
-        let token = storage::sign_session("alice", storage::ROLE_FREE, unix_now() + 3600, &state.session_secret);
+        let token = storage::sign_session(
+            "alice",
+            storage::ROLE_FREE,
+            unix_now() + 3600,
+            &state.session_secret,
+        );
         let mut headers = HeaderMap::new();
         headers.insert(
             axum::http::header::AUTHORIZATION,
             format!("Bearer {token}").parse().expect("头"),
         );
-        assert_eq!(authenticate(&state, &headers).await, AuthOutcome::Unauthorized);
+        assert_eq!(
+            authenticate(&state, &headers).await,
+            AuthOutcome::Unauthorized
+        );
 
         // 重新启用后恢复登录/绑定能力。
         let (status, Json(enabled)) = enable_users(
@@ -13081,7 +13103,9 @@ mod tests {
         let (status, _) = bind_user(
             State(state.clone()),
             peer_headers("peer_b"),
-            Json(BindUserRequest { token: "tk-alice".into() }),
+            Json(BindUserRequest {
+                token: "tk-alice".into(),
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -13100,7 +13124,12 @@ mod tests {
         assert_eq!(max_peers_for_user_type(&state, "enterprise_user").await, 0);
         let Json(view) = get_policy_max_peers(State(state.clone())).await;
         assert_eq!(
-            (view.no_user, view.free_user, view.vip_user, view.enterprise_user),
+            (
+                view.no_user,
+                view.free_user,
+                view.vip_user,
+                view.enterprise_user
+            ),
             (0, 5, 10, 0)
         );
 
@@ -13149,7 +13178,9 @@ mod tests {
             let (status, _) = bind_user(
                 State(state.clone()),
                 peer_headers(peer),
-                Json(BindUserRequest { token: "tk-free".into() }),
+                Json(BindUserRequest {
+                    token: "tk-free".into(),
+                }),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "绑定 {peer} 应成功");
@@ -13157,7 +13188,9 @@ mod tests {
         let (status, Json(rebound)) = bind_user(
             State(state.clone()),
             peer_headers("free-p1"),
-            Json(BindUserRequest { token: "tk-free".into() }),
+            Json(BindUserRequest {
+                token: "tk-free".into(),
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "同一 Peer 重绑不重复占额");
@@ -13165,12 +13198,18 @@ mod tests {
         let (status, Json(limited)) = bind_user(
             State(state.clone()),
             peer_headers("free-p3"),
-            Json(BindUserRequest { token: "tk-free".into() }),
+            Json(BindUserRequest {
+                token: "tk-free".into(),
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert!(!limited.success);
-        assert!(limited.message.contains("2"), "提示应包含上限: {}", limited.message);
+        assert!(
+            limited.message.contains("2"),
+            "提示应包含上限: {}",
+            limited.message
+        );
         assert!(
             state
                 .db
@@ -13187,7 +13226,9 @@ mod tests {
             let (status, _) = bind_user(
                 State(state.clone()),
                 peer_headers(&peer),
-                Json(BindUserRequest { token: "tk-vip".into() }),
+                Json(BindUserRequest {
+                    token: "tk-vip".into(),
+                }),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "VIP 第 {} 个绑定应成功", index + 1);
@@ -13195,7 +13236,9 @@ mod tests {
         let (status, Json(limited)) = bind_user(
             State(state.clone()),
             peer_headers("vip-p10"),
-            Json(BindUserRequest { token: "tk-vip".into() }),
+            Json(BindUserRequest {
+                token: "tk-vip".into(),
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT);
@@ -13213,7 +13256,9 @@ mod tests {
         let (status, _) = bind_user(
             State(state.clone()),
             peer_headers("vip-p10"),
-            Json(BindUserRequest { token: "tk-vip".into() }),
+            Json(BindUserRequest {
+                token: "tk-vip".into(),
+            }),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "0 表示不限制");
@@ -13223,16 +13268,20 @@ mod tests {
     async fn batch_delete_cleans_users_and_peers() {
         let state = AppState::test().await;
         for account in ["alice", "bob", "charlie"] {
-            let (status, _) = create_user(
-                State(state.clone()),
-                Json(default_user(account)),
-            )
-            .await;
+            let (status, _) = create_user(State(state.clone()), Json(default_user(account))).await;
             assert_eq!(status, StatusCode::OK);
         }
         for (peer, account) in [("p1", "alice"), ("p2", "bob")] {
-            state.db.upsert_binding(peer, account, 1).await.expect("绑定");
-            state.db.upsert_peer(peer, "10.0.0.1", true, 1).await.expect("节点");
+            state
+                .db
+                .upsert_binding(peer, account, 1)
+                .await
+                .expect("绑定");
+            state
+                .db
+                .upsert_peer(peer, "10.0.0.1", true, 1)
+                .await
+                .expect("节点");
             state.online.insert(
                 peer.into(),
                 PeerStateEvent {
@@ -13257,7 +13306,13 @@ mod tests {
         assert_eq!(response.deleted, 1);
         assert_eq!(response.missing, vec!["ghost".to_string()]);
         assert!(state.db.binding_by_peer("p1").await.expect("查").is_none());
-        assert!(state.db.list_peers().await.expect("列").iter().all(|p| p.peer_id != "p1"));
+        assert!(state
+            .db
+            .list_peers()
+            .await
+            .expect("列")
+            .iter()
+            .all(|p| p.peer_id != "p1"));
         assert!(!state.online.contains_key("p1"));
         assert!(state.online.contains_key("p2"), "未选中的节点不受影响");
 
@@ -13334,7 +13389,12 @@ mod tests {
                 }),
             )
             .await;
-            assert_eq!(status, StatusCode::OK, "企业用户第 {} 个绑定应成功", index + 1);
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "企业用户第 {} 个绑定应成功",
+                index + 1
+            );
         }
         for index in 0..12 {
             let peer = format!("ent-p{index}");
@@ -13387,11 +13447,15 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(saved.success);
         assert_eq!(saved.policy.max_connections, 321);
-        let Json(loaded) = get_policy(State(state.clone()), policy_headers("enterprise_user")).await;
+        let Json(loaded) =
+            get_policy(State(state.clone()), policy_headers("enterprise_user")).await;
         assert_eq!(loaded.max_connections, 321);
         assert_eq!(loaded.max_publish_ports, 4);
         let Json(vip_loaded) = get_policy(State(state.clone()), policy_headers("vip_user")).await;
-        assert_eq!(vip_loaded.max_connections, 0, "保存企业策略不能影响 VIP 默认值");
+        assert_eq!(
+            vip_loaded.max_connections, 0,
+            "保存企业策略不能影响 VIP 默认值"
+        );
 
         // 企业用户绑定节点数默认 0（不限），且管理端可调整。
         let (status, Json(saved)) = save_policy_max_peers(

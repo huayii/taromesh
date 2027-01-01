@@ -340,8 +340,7 @@ pub fn policy_user_type_for_role(role: &str) -> &'static str {
 }
 
 /// 控制面支持的全部套餐类型（策略设置页、Signal 缓存预热共用）。
-pub const POLICY_USER_TYPES: [&str; 4] =
-    ["no_user", "free_user", "vip_user", "enterprise_user"];
+pub const POLICY_USER_TYPES: [&str; 4] = ["no_user", "free_user", "vip_user", "enterprise_user"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayServer {
@@ -1139,10 +1138,7 @@ mod tests {
         assert_eq!(policy_user_type_for_role("System"), "vip_user");
         assert_eq!(policy_user_type_for_role("Free"), "free_user");
         assert_eq!(policy_user_type_for_role("Enterprise"), "enterprise_user");
-        assert_eq!(
-            policy_user_type_for_role(" enterprise "),
-            "enterprise_user"
-        );
+        assert_eq!(policy_user_type_for_role(" enterprise "), "enterprise_user");
         assert_eq!(policy_user_type_for_role("root"), "no_user");
         assert_eq!(policy_user_type_for_role(""), "no_user");
     }

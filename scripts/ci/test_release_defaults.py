@@ -7,6 +7,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ReleaseDefaultsTests(unittest.TestCase):
+    def _read_internal(self, rel):
+        """公开导出树不含 openwrt-rom/ 与 migration/；相关断言只在内部仓库执行。"""
+        path = ROOT / rel
+        if not path.exists():
+            self.skipTest(f'{rel} is not part of the public export')
+        return path.read_text(encoding='utf-8')
+
     def test_export_does_not_rewrite_community_signal(self):
         script = (ROOT / 'scripts/export-open-source.ps1').read_text(encoding='utf-8')
         block = script.split('$publicReplace = [ordered]@{', 1)[1].split('\n}', 1)[0]
@@ -62,7 +69,7 @@ class ReleaseDefaultsTests(unittest.TestCase):
     def test_hc60_source_build_injects_update_runtime(self):
         # 整树构建不走 build-rom.sh；它必须同样把 release 基线传给包的
         # update-runtime 元数据和 preinst 守卫，否则 23.05 仍按旧协议升级。
-        source = (ROOT / 'openwrt-rom' / 'build-rom-src.sh').read_text(encoding='utf-8')
+        source = self._read_internal('openwrt-rom/build-rom-src.sh')
         self.assertIn(
             'TAROMESH_RUNTIME="openwrt-$(printf \'%s\' "$RELEASE"',
             source,
@@ -94,7 +101,7 @@ class ReleaseDefaultsTests(unittest.TestCase):
     def test_rom_devices_include_https_tls_stack(self):
         # 管理界面自动更新走 HTTPS；ImageBuilder 固件必须自带 libustream 和 CA 根证书，
         # 否则 uclient-fetch 报 SSL support not available，检查更新失败。
-        conf = (ROOT / 'openwrt-rom' / 'devices.conf').read_text(encoding='utf-8')
+        conf = self._read_internal('openwrt-rom/devices.conf')
         checked = 0
         for raw in conf.splitlines():
             line = raw.strip()
@@ -124,9 +131,11 @@ class ReleaseDefaultsTests(unittest.TestCase):
         # 旧 NanoPi 19.07.1 镜像只有 uclient-fetch，没有 libustream provider；
         # aarch64 taromesh ipk 声明 libustream-mbedtls 依赖后，迁移脚本必须先补齐，
         # 否则 opkg install taromesh 直接因依赖缺失失败。
-        update = (ROOT / 'migration/update.shell.sh').read_text(encoding='utf-8')
+        update = self._read_internal('migration/update.shell.sh')
         slug = 'libustream-mbedtls20150806_2020-03-13-40b563b1-1_aarch64_cortex-a53.ipk'
         payload = ROOT / 'migration/payload' / slug
+        if not payload.exists():
+            self.skipTest('migration/payload is not part of the public export')
         digest = hashlib.sha256(payload.read_bytes()).hexdigest()
         self.assertIn(f'SHA_LIBUSTREAM_ARM64="{digest}"', update)
         self.assertIn(slug, update)
@@ -139,7 +148,7 @@ class ReleaseDefaultsTests(unittest.TestCase):
                        'while [ "$attempt" -lt 4 ]', 'opkg-install.out', '安装返回 rc='):
             self.assertIn(marker, update)
         self.assertIn('set_ini "$CONFIG" Service user_token "$prev_token"', update)
-        publish = (ROOT / 'migration/publish_artifacts.py').read_text(encoding='utf-8')
+        publish = self._read_internal('migration/publish_artifacts.py')
         self.assertIn("('SHA_LIBUSTREAM_ARM64','" + slug + "')", publish)
 
     def test_website_displays_psb_filing(self):
