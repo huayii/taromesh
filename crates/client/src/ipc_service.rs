@@ -897,13 +897,12 @@ async fn vpn_routes(inner: &Arc<Inner>) -> IpcResult {
         .filter(|service| !is_rdp_access(service))
         .map(|service| service.exinfo.as_str())
         .collect();
-    let host_exinfo = client::wireguard::bootstrap::existing_wireguard(
-        inner.service_manager.database(),
-    )
-    .await
-    .ok()
-    .flatten()
-    .map(|service| service.exinfo);
+    let host_exinfo =
+        client::wireguard::bootstrap::existing_wireguard(inner.service_manager.database())
+            .await
+            .ok()
+            .flatten()
+            .map(|service| service.exinfo);
     let routes = client::wireguard::vpn_routes::collect_remote_routes(
         &access_exinfos,
         host_exinfo.as_deref(),

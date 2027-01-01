@@ -24,10 +24,7 @@ pub fn collect_remote_routes(
         let Ok(value) = serde_json::from_str::<Value>(exinfo) else {
             continue;
         };
-        let Some(items) = value
-            .pointer("/allowips/remote")
-            .and_then(Value::as_array)
-        else {
+        let Some(items) = value.pointer("/allowips/remote").and_then(Value::as_array) else {
             continue;
         };
         for item in items {
