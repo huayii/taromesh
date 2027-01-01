@@ -76,6 +76,29 @@ async function fetchProbe(url: string): Promise<ProbeResult> {
   }
 }
 
+async function fetchGet(url: string): Promise<ProbeResult> {
+  const started = Date.now();
+  try {
+    const response = await fetch(url, { cache: "no-store" });
+    const text = await response.text();
+    return { url, status: response.status, elapsedMs: Date.now() - started, body: text.slice(0, 160) };
+  } catch (error) {
+    const failure = error as {
+      name?: string;
+      message?: string;
+      cause?: { code?: string; message?: string };
+    };
+    return {
+      url,
+      elapsedMs: Date.now() - started,
+      error: failure.name,
+      message: failure.message,
+      causeCode: failure.cause?.code,
+      causeMessage: failure.cause?.message?.slice(0, 400),
+    };
+  }
+}
+
 function hostOf(url: string): string {
   try {
     return new URL(url).host;
@@ -105,6 +128,12 @@ export async function GET() {
       tlsProbe("bj.taromesh.com", 7080, 6),
       tlsProbe("dl.taromesh.com", 443, 4),
       tlsProbe("dl.taromesh.com", 443, 6),
+      fetchGet("https://api.ipify.org?format=json"),
+      fetchGet("https://update.taromesh.com/api/auth/captcha"),
+      fetchGet("https://gm.taromesh.com/"),
+      fetchGet("https://gz.taromesh.com/"),
+      tlsProbe("gm.taromesh.com", 443, 4),
+      tlsProbe("gz.taromesh.com", 443, 4),
     ]),
   ]);
 
