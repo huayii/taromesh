@@ -1,4 +1,5 @@
 import { lookup } from "node:dns/promises";
+import { getDefaultAutoSelectFamily } from "node:net";
 import { connect, type ConnectionOptions } from "node:tls";
 
 import { headers } from "next/headers";
@@ -110,6 +111,8 @@ export async function GET() {
   return NextResponse.json(
     {
       node: process.version,
+      defaultAutoSelectFamily: getDefaultAutoSelectFamily(),
+      nodeOptions: process.env.NODE_OPTIONS ?? null,
       region: process.env.VERCEL_REGION ?? null,
       vercelEnv: process.env.VERCEL_ENV ?? null,
       requestHost,
