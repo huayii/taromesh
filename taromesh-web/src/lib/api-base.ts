@@ -1,6 +1,13 @@
 /** 官方 web-server 地址（旧部署曾配置为已下线的 signal-hk.example.com:7080）。 */
 export const OFFICIAL_API_BASE = "https://bj.taromesh.com:7080";
 
+/**
+ * 官方域名的备用 API 入口：gmserver 上的 nginx 中继。
+ * Vercel 函数出口到官方源站的 IPv4 路径会间歇性连接超时，中继只转发官网
+ * 实际使用的账号/账户接口，不暴露其它 /api/v1 路径。
+ */
+export const OFFICIAL_API_RELAY = "https://gm.taromesh.com:19443";
+
 /** 只有这些站点域名使用官方 web-server；允许带端口、逗号分隔的代理头。 */
 const OFFICIAL_SITE_HOSTS = new Set(["www.taromesh.com", "taromesh.com"]);
 
@@ -42,4 +49,46 @@ export function resolveApiBase(raw: string | undefined): string {
  */
 export function apiBaseForHost(rawHost: string | null | undefined, configured: string): string {
   return isOfficialSiteHost(rawHost) ? OFFICIAL_API_BASE : configured;
+}
+
+/**
+ * 官方网站的 API 上游候选，按优先级排列。
+ *
+ * - Vercel：先走境外中继，避免出口到官方源站超时；中继不可用时仍回退直连。
+ * - EdgeOne 及其它环境：先直连官方源站，连接失败时回退中继。
+ * - 自定义域名：只返回操作者自己的上游，绝不使用官方中继。
+ */
+export function apiBasesForHost(
+  rawHost: string | null | undefined,
+  configured: string,
+  vercelRuntime = false,
+): string[] {
+  if (isOfficialSiteHost(rawHost)) {
+    return vercelRuntime
+      ? [OFFICIAL_API_RELAY, OFFICIAL_API_BASE]
+      : [OFFICIAL_API_BASE, OFFICIAL_API_RELAY];
+  }
+  return configured ? [configured] : [];
+}
+
+/** 这些错误都发生在 TCP/TLS 连接建立之前，请求尚未发出，回退不会重复提交。 */
+const RETRYABLE_CONNECT_CODES = new Set([
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+]);
+
+/** 只有连接建立前的网络失败才允许切换上游；HTTP 错误和请求中途失败不重试。 */
+export function isRetryableConnectError(error: unknown): boolean {
+  let current = error as { code?: unknown; cause?: unknown } | null | undefined;
+  for (let depth = 0; depth < 4 && current; depth += 1) {
+    if (typeof current.code === "string" && RETRYABLE_CONNECT_CODES.has(current.code)) {
+      return true;
+    }
+    current = current.cause as typeof current;
+  }
+  return false;
 }

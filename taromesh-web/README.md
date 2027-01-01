@@ -91,6 +91,12 @@ web-server，不依赖 Vercel/EdgeOne 项目里可能过期的 `TAROMESH_API_BAS
 更新代理仍可按原有逻辑回退到官方 web-server。自建部署使用自定义域名时只使用
 自己的 `TAROMESH_API_BASE_URL`，不会回退到官方服务器。
 
+由于 Vercel 函数出口到官方源站的 IPv4 路径可能间歇性连接超时，官网账号与账户
+API 在上述官方域名下还有 `https://gm.taromesh.com:19443` 备用入口（gmserver
+上的 nginx 中继，只转发官网使用的账号/账户路径）：Vercel 运行时优先走中继，
+EdgeOne 优先直连官方源站；仅在连接建立前失败时切换，HTTP 错误或请求已发出后
+不会重试，避免重复提交。自定义域名不会使用该中继。
+
 登录/注册表单带站内图形验证码，由 Next 服务端生成挑战并用 AES-GCM 加密答案，
 不依赖 Cloudflare/Google 等外部验证码服务。`pnpm build` 前的
 `scripts/generate-captcha-secret.mjs` 会自动生成仅存在于服务端产物的随机签名

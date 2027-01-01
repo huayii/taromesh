@@ -3,14 +3,17 @@ import { headers } from "next/headers";
 
 import {
   OFFICIAL_API_BASE,
+  OFFICIAL_API_RELAY,
   apiBaseForHost,
+  apiBasesForHost,
+  isRetryableConnectError,
   resolveApiBase,
 } from "./api-base";
 import { configureUpstreamTls } from "./upstream";
 
 configureUpstreamTls();
 
-export { OFFICIAL_API_BASE, resolveApiBase };
+export { OFFICIAL_API_BASE, OFFICIAL_API_RELAY, resolveApiBase };
 
 export const API_BASE = resolveApiBase(process.env.TAROMESH_API_BASE_URL);
 
@@ -28,11 +31,11 @@ export function apiConfigured(): boolean {
 }
 
 /**
- * 当前 Next 请求实际使用的上游：官网域名固定官方 web-server，其它域名只认
- * 操作者配置的 TAROMESH_API_BASE_URL。Server Component 和 Route Handler 都
- * 能从 next/headers 读取主机；脚本/测试等无请求上下文时退回配置值。
+ * 当前 Next 请求可用的上游列表：官网域名使用官方 web-server（Vercel 上优先
+ * 中继），其它域名只认操作者配置的 TAROMESH_API_BASE_URL。Server Component
+ * 和 Route Handler 都能从 next/headers 读取主机；无请求上下文时退回配置值。
  */
-async function requestApiBase(): Promise<string> {
+async function requestApiBases(): Promise<string[]> {
   let host = "";
   try {
     const requestHeaders = await headers();
@@ -43,7 +46,8 @@ async function requestApiBase(): Promise<string> {
   } catch {
     // 无 Next.js 请求上下文：沿用配置的 API_BASE。
   }
-  return apiBaseForHost(host, API_BASE);
+  const vercelRuntime = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV);
+  return apiBasesForHost(host, API_BASE, vercelRuntime);
 }
 
 /** 供 Route Handler 中直接 fetch 上游的代码复用同一套主机判定。 */
@@ -64,11 +68,7 @@ type ApiOptions = {
   base?: string;
 };
 
-export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promise<T> {
-  const base = options.base ?? (await requestApiBase());
-  if (!base) {
-    throw new ApiError(500, "服务端未配置 TAROMESH_API_BASE_URL");
-  }
+async function fetchFromBase<T>(base: string, path: string, options: ApiOptions): Promise<T> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (options.token) headers.authorization = `Bearer ${options.token}`;
   if (options.body !== undefined) headers["content-type"] = "application/json";
@@ -98,4 +98,21 @@ export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promi
     throw new ApiError(res.status, message);
   }
   return data as T;
+}
+
+export async function apiFetch<T>(path: string, options: ApiOptions = {}): Promise<T> {
+  const bases = options.base ? [options.base] : await requestApiBases();
+  if (bases.length === 0) {
+    throw new ApiError(500, "服务端未配置 TAROMESH_API_BASE_URL");
+  }
+  for (let index = 0; index < bases.length; index += 1) {
+    try {
+      return await fetchFromBase<T>(bases[index], path, options);
+    } catch (error) {
+      // 仅当连接尚未建立时切换上游；已收到 HTTP 响应或请求可能已发出时不重试。
+      if (index < bases.length - 1 && isRetryableConnectError(error)) continue;
+      throw error;
+    }
+  }
+  throw new ApiError(502, "上游服务暂时不可用");
 }
