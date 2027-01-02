@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import importlib.util
+import hashlib
 import json
 import os
 import shutil
@@ -161,6 +162,53 @@ class ManifestMainTests(unittest.TestCase):
             self.assertEqual(ios["sha256"], "")
             self.assertEqual(ios["url"], "https://apps.apple.com/app/taromesh/id1")
             self.assertEqual(entries[("openwrt", "opkg", "ipk-plain")]["runtime"], "openwrt-19.07")
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_legacy_aarch64_prefers_openwrt_1907_for_nanopi_r2s(self):
+        scratch = ROOT.parent.parent / ".tmp"
+        scratch.mkdir(exist_ok=True)
+        root = scratch / f"test-update-manifest-aarch64-{os.getpid()}"
+        shutil.rmtree(root, ignore_errors=True)
+        root.mkdir(parents=True, exist_ok=True)
+        try:
+            assets = root / "assets"
+            assets.mkdir()
+            old_name = "taromesh-openwrt-aarch64_cortex-a53-plain-0.2.1.ipk"
+            nanopi_name = "taromesh-openwrt-19.07-aarch64_cortex-a53-plain-0.2.1.ipk"
+            (assets / old_name).write_bytes(b"23.05-generic")
+            (assets / nanopi_name).write_bytes(b"19.07-nanopi")
+            out = root / "update-artifacts.json"
+            argv = [
+                "generate-update-manifest.py",
+                "--assets",
+                str(assets),
+                "--version",
+                "0.2.1",
+                "--version-code",
+                "12",
+                "--tag",
+                "v0.2.1",
+                "--out",
+                str(out),
+            ]
+            with mock.patch.object(sys, "argv", argv):
+                self.assertEqual(manifest.main(), 0)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            rows = {
+                (a["arch"], a["runtime"], a["install_kind"], a["variant"]): a
+                for a in data["artifacts"]
+            }
+            legacy = rows[("aarch64", "", "", "")]
+            # 旧 0.1.9 的 NanoPi 只发 arch=aarch64；不能拿到 23.05 包。
+            self.assertEqual(legacy["file_name"], nanopi_name)
+            self.assertEqual(legacy["sha256"], hashlib.sha256(b"19.07-nanopi").hexdigest())
+            self.assertEqual(legacy["size"], len(b"19.07-nanopi"))
+            self.assertEqual(legacy["runtime"], "")
+            self.assertEqual(legacy["upgrade_mode"], "")
+            self.assertNotIn(old_name, [a["file_name"] for a in data["artifacts"]])
+            exact = rows[("aarch64_cortex-a53", "openwrt-19.07", "opkg", "ipk-plain")]
+            self.assertEqual(exact["file_name"], nanopi_name)
         finally:
             shutil.rmtree(root, ignore_errors=True)
 

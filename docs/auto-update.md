@@ -10,7 +10,8 @@ TAROMESH 全平台（Windows / Linux / macOS / iOS / Android / OpenWrt）的自�
   类似 `service-installer`/`taromesh-tray`），**不进长驻守护进程** `client`/`clientd`。
 - 移动端：网络请求在宿主层（Kotlin `UpdateManager` / Swift `UpdateManager`），
   Rust 只负责 URL 解析与 SHA-256 校验（经 FFI）。
-- OpenWrt：独立 shell 脚本 `taromesh-update`，`opkg install`。
+- OpenWrt：独立 shell 脚本 `taromesh-update`；常规机型用 `opkg install`，
+  16MB MIPS 机型用整机固件 `sysupgrade -c`。
 - 今后若任何长驻进程要加后台检查，必须用「容量 1 的有界队列 + `try_send`
   丢弃 + 独立 worker」，同 `service_manager.rs` 的 `emit` 纪律。
 
@@ -19,7 +20,7 @@ TAROMESH 全平台（Windows / Linux / macOS / iOS / Android / OpenWrt）的自�
 | 平台 | 启动自动检查 | 强制更新（当前版本 < `min_version`）行为 |
 |---|---|---|
 | Windows / Linux / macOS | GUI 启动后异步调用 `taromesh-updater check` | 自动后台触发 `taromesh-updater download/apply`（下载→SHA-256→原子替换→重启服务；提权按平台弹 UAC/polkit/osascript） |
-| OpenWrt | 管理界面启动后异步请求守护进程同源接口 `GET /api/update/check`（由设备上的 `taromesh-update check` 按实际 opkg 架构/版本查询） | 自动调用守护进程 `POST /api/update/apply` 在后台执行 `taromesh-update apply`（下载 ipk → SHA-256 → `opkg install` → 重启服务） |
+| OpenWrt | 管理界面启动后异步请求守护进程同源接口 `GET /api/update/check`（由设备上的 `taromesh-update check` 按实际机型查询） | 自动调用守护进程 `POST /api/update/apply` 在后台执行 `taromesh-update apply`：常规机型（含 NanoPi-R2S）下载 IPK → SHA-256 → `opkg install` → 重启服务；四个 16MB MIPS 机型下载整机 ROM → SHA-256 → `sysupgrade -c`（保留配置） |
 | Android | App 启动后异步 `UpdateManager.check` | 醒目且不可忽略的更新对话框，引导「立即更新」（下载 APK → Rust 校验 SHA-256 → 系统安装器侧载）或打开官网下载页 |
 | iOS | App 启动后异步 `UpdateManager.check` | 醒目更新提示，引导跳转清单链接（App Store/下载链接），缺失时回落官网下载页；**无法自更新** |
 
@@ -89,10 +90,45 @@ app zip、Android APK；**不会被下发桌面安装器**。OpenWrt 旧脚本�
 `upgrade_mode` 取值：`replace-dir`、`replace-app`、`run-installer`、`opkg`、
 `apk`、`store-link`。
 
-OpenWrt 旧更新脚本不认识 runtime/variant，无法从服务端拿到带 runtime 的新包：
-首次升级到新协议需要按设备 opkg 架构与 OpenWrt 版本手动安装一次对应 IPK
-（如 `taromesh-openwrt-19.07-mipsel_24kc-compressed-<版本>.ipk`）或重刷 ROM；
-之后脚本会精确上报并只接受匹配 runtime 的包。
+OpenWrt 旧更新脚本不认识 runtime/variant，只查询 legacy 行。
+
+- 对四个 16MB MIPS 机型，更新源在 legacy `openwrt/mips` 和 18.06/19.07 的
+  IPK 槽位登记一个极小的 `taromesh-firmware-upgrade-<版本>.ipk` 过渡包；旧
+  更新器仍按原流程安装它，其 preinst 随即升级整机固件。
+- NanoPi-R2S（aarch64，OpenWrt 19.07）仍走 IPK 更新，但它的 0.1.9 只查询
+  legacy `openwrt/aarch64`，不发送 runtime。该槽位必须指向 19.07 的
+  `aarch64_cortex-a53` plain IPK；若误指向 23.05 的通用 aarch64 包，包内
+  runtime 守卫会中止安装。安装该 19.07 IPK 后，0.2.1 更新器会从
+  `/etc/openwrt_release` 解析 `openwrt-19.07`，后续更新使用带 runtime 的
+  精确槽位。发布清单生成器会把 legacy aarch64 行固定到 19.07 包。
+- 其它旧设备首次升级到新协议仍需要按设备 opkg 架构与 OpenWrt 版本手动安装
+  一次对应 IPK（如 `taromesh-openwrt-19.07-mipsel_24kc-compressed-<版本>.ipk`）
+  或重刷 ROM；之后脚本会精确上报并只接受匹配 runtime 的包。
+
+### 16MB MIPS 机型：整机固件更新
+
+以下机型的 `/overlay` 只有约 5MB，装不下完整 taromesh IPK，不能走 opkg 自更新：
+
+- `zbt-we826-16M`（ramips/mt7620，19.07）
+- `zbt-wg3526-16M`（ramips/mt7621，19.07）
+- `zbt-we1526`（ar71xx/generic，18.06）
+- `minibox-v1`（ar71xx/generic，18.06）
+
+本次修复后重新构建的 0.2.1 固件中的 `taromesh-update` 会按 `/tmp/sysinfo` 和
+OpenWrt 目标识别这四款机型并跳过 IPK 检查，直接读取对应清单
+`https://dl.taromesh.com/api/v1/update/download/openwrt/migration/firmware-<board>.json`。
+清单包含最新版本、固件 URL、SHA-256、大小和 `upgrade_mode=sysupgrade`。`check`
+返回与界面兼容的更新 JSON；`apply` 将整机固件下载到 `/tmp`、校验 SHA-256，
+再执行 `sysupgrade -c` 保留配置。当前版本已不低于清单版本时不刷机，下载或校验
+失败也不会调用 `sysupgrade`。NanoPi-R2S 等其它机型继续按上表选 IPK。
+
+清单和固件固定走 `dl.taromesh.com` 源站，而不是带 CDN 的
+`update.taromesh.com`：固件文件名不随版本变化，经 CDN 复制到设备可能拿到旧文件。
+
+已安装 0.1.9 的设备只会安装 IPK，因此其 0.2.1 更新行是上述过渡包。过渡包的
+preinst 识别同一组机型和已安装版本，读取固件清单、下载校验后调用
+`sysupgrade -c`；非 16MB 机型、已是最新版本、下载失败或 SHA 不符都会中止而
+不刷机。过渡包本身必须使用 OpenWrt opkg 接受的 gzip-tar IPK 外层格式。
 
 管理（管理员票据）：
 
@@ -203,8 +239,8 @@ stage 根目录的 `.taromesh-update.json`，`apply` 据此选择目录替换或
   GUI 误用安装目录实例名；已修复并保留卸载器。
 - **Linux 桌面版**：同一目录交换逻辑曾删除 `/opt/taromesh/uninstall.sh` 并破坏
   `bin/` + 符号链接的安装布局；已修复并保留布局与卸载器。
-- **OpenWrt**：使用 `opkg install` 替换文件，不存在目录交换/绿色 zip 更新器，
-  卸载由 opkg 管理；不受此问题影响。
+- **OpenWrt**：常规机型使用 `opkg install` 替换文件，16MB MIPS 机型使用整机
+  固件 `sysupgrade -c`；都不存在目录交换/绿色 zip 更新器，不受此问题影响。
 - **macOS**：DMG 安装的 `/Applications/TaroMesh.app` 不在目录交换目标内，
   没有随包卸载器被删除；但 0.1.5 及更早版本的自动更新把完整 `TaroMesh.app`
   交换进了运行目录，导致 `/Applications/TaroMesh.app` 仍是旧版本。修复版
@@ -274,8 +310,9 @@ macOS 0.1.4 自带的旧 updater 同样不认识 `.app` 安装：为完成首次
 - 清单/上传脚本：`python scripts/ci/test_generate_update_manifest.py`、
   `python scripts/ci/test_upload_update_artifacts.py`。
 - OpenWrt：`sh openwrt-rom/tests/test-taromesh-update.sh`（runtime/variant 校验、
-  拒绝不匹配、SHA 与安装）、`sh openwrt-rom/tests/test-openwrt-preinst.sh`
-  （包 preinst 的 runtime 守卫）。
+  拒绝不匹配、SHA 与安装、16MB 机型 ROM/`sysupgrade` 路径）、
+  `sh openwrt-rom/tests/test-firmware-transition.sh`（0.1.9 过渡包 preinst）、
+  `sh openwrt-rom/tests/test-openwrt-preinst.sh`（包 preinst 的 runtime 守卫）。
 - 端到端：维护者使用内部 `update_e2e` 套件（伪更新服务器 +
   check→download→apply→负例(错误 sha)→rollback 全链路）。
 - 数据面回归（本特性不改数据面，仍应保持绿）：内部两节点 E2E、

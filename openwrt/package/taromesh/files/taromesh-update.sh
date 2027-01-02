@@ -1,9 +1,13 @@
 #!/bin/sh
-# TaroMesh 自动更新（OpenWrt）：查询 web-server → 下载 .ipk → 校验 SHA-256 → opkg 安装。
+# TaroMesh 自动更新（OpenWrt）：查询 web-server → 下载 .ipk 或整机固件 → 校验 → 安装。
 #
 # 用法：
 #   taromesh-update check     只检查是否有新版本
-#   taromesh-update apply     下载、校验并安装新版本
+#   taromesh-update apply     下载、校验并安装/刷写新版本
+#
+# 16MB flash 的 MIPS 机型装不下 taromesh IPK，改为读取 web-server 上的
+# firmware-<board>.json，下载整机固件后执行 sysupgrade -c；其它 OpenWrt
+# 机型继续走 IPK + opkg。
 #
 # 更新基地址（与桌面端同源）：TAROMESH_AUTO_UPDATE 环境变量 >
 #   [Service] auto_update_url > 官方更新入口默认地址。
@@ -36,6 +40,9 @@ config_value() { # $1=key
 
 # 官方更新入口对外地址（与 Rust DEFAULT_UPDATE_BASE_URL 一致）。
 DEFAULT_UPDATE_BASE_URL="https://update.taromesh.com"
+# 整机固件清单与固件文件由源站直出；update.taromesh.com 前面有 CDN，不能用它
+# 拉取会随版本覆盖的固件 URL，否则可能拿到旧固件。
+DEFAULT_FIRMWARE_BASE="https://dl.taromesh.com/api/v1/update/download/openwrt/migration"
 
 # 更新基地址：env > auto_update_url > 官方更新入口。
 base_url() {
@@ -88,6 +95,10 @@ installed_variant() {
 }
 
 current_version() {
+    if [ -n "${TAROMESH_UPDATE_CURRENT_VERSION:-}" ]; then
+        printf '%s' "$TAROMESH_UPDATE_CURRENT_VERSION"
+        return 0
+    fi
     # opkg 版本形如 0.1.0-1，去掉尾部的 -<release> 得到语义版本。
     opkg list-installed taromesh 2>/dev/null \
         | awk '{print $3}' | head -n1 | sed 's/-[0-9]*$//'
@@ -106,7 +117,8 @@ fetch() { # $1=url $2=输出文件
 }
 
 json_field() { # $1=json文本 $2=键名
-    printf '%s' "$1" | sed -n 's/.*"'"$2"'":"\([^"]*\)".*/\1/p' | head -n1
+    # 同时兼容紧凑 JSON 和带缩进的 JSON（发布器的固件清单是 indent=2）。
+    printf '%s' "$1" | sed -n 's/.*"'"$2"'"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1
 }
 
 resolve_url() { # $1=base $2=清单里的 url
@@ -117,12 +129,137 @@ resolve_url() { # $1=base $2=清单里的 url
     esac
 }
 
+version_lt() { # $1=当前版本 $2=候选版本；当前小于候选时返回 0
+    [ "$1" = "$2" ] && return 1
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        na = split(a, aa, "."); nb = split(b, bb, ".");
+        n = na > nb ? na : nb;
+        for (i = 1; i <= n; i++) {
+            x = aa[i] + 0; y = bb[i] + 0;
+            if (x < y) exit 0;
+            if (x > y) exit 1;
+        }
+        exit 1;
+    }'
+}
+
+# 16MB flash 的 MIPS 机型 overlay 装不下完整 taromesh IPK（约 6MB），
+# 只能下载对应型号的整机固件再 sysupgrade。返回固件清单的型号键；不是
+# 这些机型时返回空串，继续走原来的 IPK 更新流程。
+firmware_board() {
+    if [ -n "${TAROMESH_FIRMWARE_BOARD:-}" ]; then
+        case "$TAROMESH_FIRMWARE_BOARD" in
+            zbt-we826-16M|zbt-wg3526-16M|zbt-we1526|minibox-v1)
+                printf '%s' "$TAROMESH_FIRMWARE_BOARD" ;;
+            *) : ;;
+        esac
+        return 0
+    fi
+    board=""; model=""; machine=""; target=""
+    if [ -r /tmp/sysinfo/board_name ]; then board="$(cat /tmp/sysinfo/board_name 2>/dev/null)"; fi
+    if [ -r /tmp/sysinfo/model ]; then model="$(cat /tmp/sysinfo/model 2>/dev/null)"; fi
+    machine="$(grep -m1 -E '^(machine|Hardware)' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | tr -d '\r')"
+    if [ -r "$OPENWRT_RELEASE_FILE" ]; then
+        target="$(grep -m1 '^DISTRIB_TARGET=' "$OPENWRT_RELEASE_FILE" 2>/dev/null | cut -d= -f2- | tr -d "'\r")"
+    fi
+    all="$board $model $machine $target"
+    case "$all" in
+        *zbt-we826*|*ZBT-WE826*|*WE826*) printf 'zbt-we826-16M' ;;
+        *zbt-wg3526*|*ZBT-WG3526*|*WG3526*) printf 'zbt-wg3526-16M' ;;
+        *zbt-we1526*|*ZBT-WE1526*|*WE1526*) printf 'zbt-we1526' ;;
+        *minibox*|*MiniBox*) printf 'minibox-v1' ;;
+        *) : ;;
+    esac
+}
+
+firmware_update() { # $1=固件清单型号键 $2=check|apply
+    fwdev="$1"; fwmode="$2"
+    ver="$(current_version)"; [ -n "$ver" ] || ver="0.0.0"
+    manifest="${TAROMESH_FIRMWARE_MANIFEST_URL:-$FIRMWARE_BASE/firmware-$fwdev.json}"
+    manifest_file="/tmp/taromesh-firmware-manifest.$$.json"
+    if ! fetch "$manifest" "$manifest_file"; then
+        log "查询固件更新失败：$manifest"
+        rm -f "$manifest_file"
+        return 1
+    fi
+    manifest_json="$(cat "$manifest_file")"
+    rm -f "$manifest_file"
+    latest="$(json_field "$manifest_json" latest_version)"
+    url="$(json_field "$manifest_json" url)"
+    sha="$(json_field "$manifest_json" sha256)"
+    notes="$(json_field "$manifest_json" notes)"
+    if [ -z "$latest" ] || [ -z "$url" ] || [ -z "$sha" ]; then
+        log "固件更新清单不完整"
+        return 1
+    fi
+    if ! version_lt "$ver" "$latest"; then
+        if [ "$fwmode" != "apply" ]; then
+            printf '{"update_available":false,"latest_version":"%s","message":"已是最新版本"}\n' "$latest" > "$TMP_CHECK"
+        fi
+        log "已是最新版本（$ver）"
+        return 0
+    fi
+    dl="$(resolve_url "$FIRMWARE_BASE" "$url")"
+    if [ "$fwmode" != "apply" ]; then
+        printf '{"update_available":true,"latest_version":"%s","url":"%s","sha256":"%s","notes":"%s","upgrade_mode":"sysupgrade"}\n' \
+            "$latest" "$dl" "$sha" "$notes" > "$TMP_CHECK"
+        log "发现新版本 $latest（当前 $ver，整机固件）；执行 taromesh-update apply 升级"
+        return 0
+    fi
+    need="$(printf '%s' "$manifest_json" | sed -n 's/.*"size"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n1)"
+    free_kb="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')"
+    if [ -n "$need" ] && [ -n "$free_kb" ] && [ "$need" -gt "$((free_kb * 1024))" ]; then
+        log "临时空间不足：固件需要 $need 字节，/tmp 仅剩 $free_kb KB"
+        return 1
+    fi
+    target="/tmp/taromesh-firmware-$latest.bin"
+    log "下载整机固件 $dl"
+    if ! fetch "$dl" "$target"; then
+        log "整机固件下载失败"
+        rm -f "$target"
+        return 1
+    fi
+    actual="$(sha256sum "$target" | awk '{print $1}')"
+    if [ "$actual" != "$sha" ]; then
+        log "整机固件 SHA-256 校验失败（期望 $sha，实际 $actual），已中止"
+        rm -f "$target"
+        return 1
+    fi
+    log "整机固件校验通过，开始 sysupgrade（保留配置）"
+    if sysupgrade -c "$target"; then
+        log "固件升级已启动，设备将重启"
+        return 0
+    else
+        rc=$?
+        log "整机固件升级启动失败（rc=$rc）"
+        rm -f "$target"
+        return "$rc"
+    fi
+}
+
 BASE="$(base_url)"
 if [ -z "$BASE" ]; then
     log "自动更新地址解析失败（TAROMESH_AUTO_UPDATE / auto_update_url）"
     exit 2
 fi
 BASE="$(printf '%s' "$BASE" | sed 's:/*$::')"
+FIRMWARE_BASE="${TAROMESH_FIRMWARE_BASE:-$DEFAULT_FIRMWARE_BASE}"
+FIRMWARE_BASE="$(printf '%s' "$FIRMWARE_BASE" | sed 's:/*$::')"
+
+# 守护进程的检查接口传入独立临时文件，避免并发请求/定时任务互相覆盖；
+# 命令行单独执行时仍用原来的固定文件。
+TMP_CHECK="${TAROMESH_UPDATE_CHECK_FILE:-/tmp/taromesh-update.check.json}"
+
+# 16MB 路由器：下载整机固件，不再尝试安装装不下的 taromesh IPK。
+FIRMWARE_BOARD="$(firmware_board)"
+if [ -n "$FIRMWARE_BOARD" ]; then
+    if [ "$MODE" = "apply" ]; then
+        firmware_update "$FIRMWARE_BOARD" apply
+    else
+        firmware_update "$FIRMWARE_BOARD" check
+    fi
+    exit $?
+fi
 
 VER="$(current_version)"
 [ -n "$VER" ] || VER="0.0.0"
@@ -137,9 +274,6 @@ if [ -n "$RUNTIME" ]; then
     [ -n "$VARIANT" ] && ENDPOINT="$ENDPOINT&variant=$VARIANT"
 fi
 
-# 守护进程的检查接口传入独立临时文件，避免并发请求/定时任务互相覆盖；
-# 命令行单独执行时仍用原来的固定文件。
-TMP_CHECK="${TAROMESH_UPDATE_CHECK_FILE:-/tmp/taromesh-update.check.json}"
 if ! fetch "$ENDPOINT" "$TMP_CHECK"; then
     log "查询更新失败：$ENDPOINT"
     exit 1

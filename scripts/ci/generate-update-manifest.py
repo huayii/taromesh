@@ -198,6 +198,17 @@ def main() -> int:
         }
         entries[key] = entry
 
+    # 旧 OpenWrt 更新器只上报 arch=aarch64，不区分 runtime。历史上这个通用
+    # aarch64 资产是 23.05 构建，但存量 0.1.9 的 NanoPi-R2S 运行 OpenWrt 19.07；
+    # 23.05 包会被包内 runtime 守卫拒绝。让 legacy aarch64 槽位指向 19.07 的
+    # aarch64_cortex-a53 plain 包，安装后更新器会按设备实际 runtime 选择精确槽位。
+    legacy_aarch64 = ("openwrt", "aarch64", "", "", "")
+    aarch64_1907 = ("openwrt", "aarch64_cortex-a53", "openwrt-19.07", "opkg", "ipk-plain")
+    if legacy_aarch64 in entries and aarch64_1907 in entries:
+        preferred = entries[aarch64_1907]
+        for field in ("url", "file_name", "sha256", "size"):
+            entries[legacy_aarch64][field] = preferred[field]
+
     if args.ios_store_url.strip():
         entries[("ios", "", "", "store", "link")] = {
             "platform": "ios",

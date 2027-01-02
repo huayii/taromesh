@@ -1,6 +1,10 @@
 //! Sans-I/O WebRTC 引擎。UDP 收发、STUN 发现与 TURN 分配由外层 Tokio 驱动负责。
 
-use std::{collections::VecDeque, net::SocketAddr, time::Instant};
+use std::{
+    collections::VecDeque,
+    net::{IpAddr, SocketAddr},
+    time::Instant,
+};
 
 use anyhow::{bail, Context, Result};
 use common::{RelayServer, StunServer};
@@ -231,6 +235,12 @@ fn endpoint_kind_of(kind: CandidateKind) -> EndpointKind {
         // peer-reflexive 在探测中隐式发现、未随信令通告，按未知处理；
         CandidateKind::PeerReflexive => EndpointKind::Unknown,
     }
+}
+
+/// 可用于展示的对端地址：合法 IP，且不是回环、未指定或组播地址。
+fn usable_peer_ip(text: &str) -> Option<IpAddr> {
+    let ip = text.trim().parse::<IpAddr>().ok()?;
+    (!ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast()).then_some(ip)
 }
 
 pub struct RtcEngine {
@@ -859,24 +869,24 @@ impl RtcEngine {
     pub fn accept_offer(&mut self, sdp: &str) -> Result<String> {
         let offer = str0m::change::SdpOffer::from_sdp_string(sdp)?;
         let answer = self.rtc.sdp_api().accept_offer(offer)?;
-        self.note_remote_relay_candidates(sdp);
+        self.note_remote_candidates(sdp);
         self.pending_offer = None;
         self.pending_offer_sdp = None;
         self.next_timeout = None;
         Ok(answer.to_sdp_string())
     }
 
-    /// 从一份远端 SDP 里扫出 `typ relay` 候选，登记到 `remote_kinds`。
-    fn note_remote_relay_candidates(&mut self, sdp: &str) {
+    /// 从一份远端 SDP 里扫出全部候选，登记地址与类型（展示对端地址/模式判定用）。
+    fn note_remote_candidates(&mut self, sdp: &str) {
         for line in sdp.lines() {
             let line = line.trim();
             let line = line.strip_prefix("a=").unwrap_or(line);
-            if !line.starts_with("candidate:") || !line.contains(" typ relay") {
+            if !line.starts_with("candidate:") {
                 continue;
             }
             if let Ok(candidate) = str0m::Candidate::from_sdp_string(line) {
                 self.remote_kinds
-                    .insert(candidate.addr(), EndpointKind::Relay);
+                    .insert(candidate.addr(), endpoint_kind_of(candidate.kind()));
             }
         }
     }
@@ -889,7 +899,7 @@ impl RtcEngine {
             .take()
             .context("当前没有等待 Answer 的 Offer")?;
         self.rtc.sdp_api().accept_answer(pending, answer)?;
-        self.note_remote_relay_candidates(sdp);
+        self.note_remote_candidates(sdp);
         self.pending_offer_sdp = None;
         self.next_timeout = None;
         Ok(())
@@ -910,6 +920,45 @@ impl RtcEngine {
     /// 当前激活路径（ICE 选中的候选者对）；首次记录到应用数据时确立。
     pub fn active_path(&self) -> Option<ActivePath> {
         self.active_path
+    }
+
+    /// 组网列表展示用的对端地址。
+    ///
+    /// 中继模式下激活路径的 `remote` 是 TURN 服务器的分配地址，不是对端本身；
+    /// 因此优先使用对端通过信令通告的真实外网 IP，其次选择其通告的非 relay
+    /// 候选（Srflx 优先于 Host）。没有任何对端自身地址时返回空串，绝不把 TURN
+    /// 服务器地址当成对端外网地址展示。
+    pub fn display_remote_ip(&self, advertised_public_ip: &str) -> String {
+        if let Some(ip) = usable_peer_ip(advertised_public_ip) {
+            return ip.to_string();
+        }
+        if let Some(ip) = self.preferred_remote_candidate() {
+            return ip.to_string();
+        }
+        match self.active_path {
+            Some(path) if path.remote_kind != EndpointKind::Relay => {
+                usable_peer_ip(&path.remote.ip().to_string())
+                    .map(|ip| ip.to_string())
+                    .unwrap_or_default()
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// 对端通告的、最适合展示的自身地址：Srflx（外网映射）优先于 Host。
+    fn preferred_remote_candidate(&self) -> Option<IpAddr> {
+        self.remote_kinds
+            .iter()
+            .filter_map(|(addr, kind)| {
+                let rank = match kind {
+                    EndpointKind::Srflx => 0,
+                    EndpointKind::Host => 1,
+                    EndpointKind::Relay | EndpointKind::Unknown => return None,
+                };
+                usable_peer_ip(&addr.ip().to_string()).map(|ip| (rank, ip))
+            })
+            .min()
+            .map(|(_, ip)| ip)
     }
 
     /// 当前激活路径的对端地址。
@@ -1539,6 +1588,75 @@ mod tests {
         assert!(
             offer.contains("203.0.113.7"),
             "SDP Offer 缺少 Srflx 公网候选者:\n{offer}"
+        );
+        Ok(())
+    }
+
+    /// 回归：中继模式下激活路径的 remote 是 TURN 分配地址，组网列表必须展示
+    /// 对端自己的外网/候选地址，且对端通告的真实外网 IP 优先。
+    #[tokio::test]
+    async fn property_relay_display_never_reports_turn_server_as_peer_address() -> Result<()> {
+        let local: SocketAddr = "198.18.1.10:51000".parse()?;
+        let relay_servers = [
+            "192.0.2.10:49152",
+            "198.51.100.20:50000",
+            "203.0.113.30:60000",
+        ];
+        for relay_text in relay_servers {
+            let relay: SocketAddr = relay_text.parse()?;
+            let mut engine = RtcEngine::new(Vec::<String>::new());
+            engine.set_local_addr(local)?;
+            engine.add_remote_candidate(&format!(
+                "candidate:1 1 udp 1694906367 {} {} typ host",
+                "10.20.30.40", 40000
+            ))?;
+            engine
+                .add_remote_candidate("candidate:2 1 udp 1694906368 203.0.113.7 34567 typ srflx")?;
+            engine.add_remote_candidate(&format!(
+                "candidate:3 1 udp 1694906369 {} {} typ relay",
+                relay.ip(),
+                relay.port()
+            ))?;
+            engine.note_active_path_at(local, relay, true, Instant::now());
+            assert_eq!(
+                engine.active_path().map(|path| path.mode()),
+                Some("[TURN RELAY]")
+            );
+            assert_eq!(
+                engine.display_remote_ip("198.51.100.77"),
+                "198.51.100.77",
+                "对端通过信令通告的真实外网 IP 必须优先展示"
+            );
+            assert_eq!(
+                engine.display_remote_ip(""),
+                "203.0.113.7",
+                "旧对端未通告外网 IP 时应回退到其 Srflx 候选，而非 TURN 服务器"
+            );
+            assert_ne!(
+                engine.display_remote_ip("not-an-ip"),
+                relay.ip().to_string(),
+                "非法通告值也不能把 TURN 服务器地址当成对端地址"
+            );
+        }
+        Ok(())
+    }
+
+    /// SDP 中随 Offer/Answer 携带的对端候选也要登记类型，旧对端未通告
+    /// `public_ip` 时展示逻辑才能从中挑出 srflx/host，而不是只能看到 relay。
+    #[tokio::test]
+    async fn sdp_offer_candidates_are_recorded_for_display_fallback() -> Result<()> {
+        let mut initiator = RtcEngine::new(Vec::<String>::new());
+        initiator.set_local_addr("198.18.10.10:52000".parse()?)?;
+        let offer = initiator.create_offer()?;
+        let mut answerer = RtcEngine::new(Vec::<String>::new());
+        answerer.set_local_addr("198.18.10.20:52001".parse()?)?;
+        answerer.accept_offer(&offer)?;
+        assert!(
+            answerer
+                .remote_kinds
+                .values()
+                .any(|kind| *kind == EndpointKind::Host),
+            "Offer 里的 host 候选必须登记到 remote_kinds，供无 public_ip 时回退展示"
         );
         Ok(())
     }

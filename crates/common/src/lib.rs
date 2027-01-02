@@ -197,11 +197,17 @@ pub enum SignalMessage {
         from: String,
         to: String,
         offer: String,
+        /// 发送方服务端观察到/自探测到的外网地址，仅用于展示（旧客户端/服务端可缺省）。
+        #[serde(default)]
+        public_ip: String,
     },
     SdpAnswer {
         from: String,
         to: String,
         answer: String,
+        /// 发送方服务端观察到/自探测到的外网地址，仅用于展示（旧客户端/服务端可缺省）。
+        #[serde(default)]
+        public_ip: String,
     },
     IceCandidate {
         from: String,
@@ -1351,6 +1357,48 @@ mod tests {
         let json = serde_json::to_string(&event).expect("序列化");
         let back: PeerStateEvent = serde_json::from_str(&json).expect("反序列化");
         assert_eq!(back.signal_id, "sig-1");
+    }
+
+    /// SDP 里的 `public_ip` 是展示用新增字段：老客户端/老服务端缺省时仍可
+    /// 正常协商，新客户端序列化后必须原样带回。
+    #[test]
+    fn sdp_public_ip_is_optional_and_roundtrips() {
+        for legacy in [
+            r#"{"SdpOffer":{"from":"a","to":"b","offer":"v=0"}}"#,
+            r#"{"SdpAnswer":{"from":"a","to":"b","answer":"v=0"}}"#,
+        ] {
+            match serde_json::from_str::<SignalMessage>(legacy).expect("老 SDP 报文应可解析")
+            {
+                SignalMessage::SdpOffer { public_ip, .. }
+                | SignalMessage::SdpAnswer { public_ip, .. } => {
+                    assert!(public_ip.is_empty(), "缺省应回填空串");
+                }
+                other => panic!("报文类型错误: {other:?}"),
+            }
+        }
+        for message in [
+            SignalMessage::SdpOffer {
+                from: "a".into(),
+                to: "b".into(),
+                offer: "v=0".into(),
+                public_ip: "203.0.113.9".into(),
+            },
+            SignalMessage::SdpAnswer {
+                from: "a".into(),
+                to: "b".into(),
+                answer: "v=0".into(),
+                public_ip: "203.0.113.9".into(),
+            },
+        ] {
+            let json = serde_json::to_string(&message).expect("序列化");
+            match serde_json::from_str::<SignalMessage>(&json).expect("反序列化") {
+                SignalMessage::SdpOffer { public_ip, .. }
+                | SignalMessage::SdpAnswer { public_ip, .. } => {
+                    assert_eq!(public_ip, "203.0.113.9");
+                }
+                other => panic!("报文类型错误: {other:?}"),
+            }
+        }
     }
 
     /// 中转请求/应答与对账快照都是跨进程契约，字段必须完整往返。

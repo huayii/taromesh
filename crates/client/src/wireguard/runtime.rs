@@ -1,7 +1,7 @@
 //! WireGuard 运行时（阶段三）：把"取虚拟 IP → 起隧道 → 注册/恢复
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     net::SocketAddr,
     sync::{Arc, Mutex as StdMutex},
 };
@@ -365,7 +365,16 @@ impl WireGuardRuntime {
     }
 
     /// 从隧道中移除一个组网对端（用户“断开组网”或对端退出时）。
-    pub async fn remove_peer(&self, public_key: &str, virtual_ip: &str) -> anyhow::Result<()> {
+    ///
+    /// `known_networks` 是本机为该对端配置/生效过的允许网段（允许网段 + 中转
+    /// 回程）。删除对端时除了移除虚拟 IP 的 /32，还必须释放这些网络在本机的
+    /// 系统路由；否则 WireGuard 对端已不存在，流量仍会被路由进 TUN 黑洞。
+    pub async fn remove_peer(
+        &self,
+        public_key: &str,
+        virtual_ip: &str,
+        known_networks: &[String],
+    ) -> anyhow::Result<()> {
         let key = super::Key::from_base64(public_key)?;
         let peer_key = gotatun::x25519::PublicKey::from(*key.as_bytes());
         let bare_ip = virtual_ip.split('/').next().unwrap_or(virtual_ip).trim();
@@ -384,19 +393,33 @@ impl WireGuardRuntime {
                 Ok(())
             }
             TunnelInner::System(system) => {
+                let peers = system.peers_allowed_ips().await;
+                let applied = peers
+                    .iter()
+                    .find(|(key, _)| *key == peer_key)
+                    .map(|(_, allowed)| allowed.as_slice())
+                    .unwrap_or(&[]);
+                let still_used: Vec<IpNetwork> = peers
+                    .iter()
+                    .filter(|(key, _)| *key != peer_key)
+                    .flat_map(|(_, allowed)| allowed.iter().copied())
+                    .collect();
+                let virtual_cidr = format!("{bare_ip}/32").parse::<IpNetwork>().ok();
+                let release =
+                    routes_to_release(applied, known_networks, virtual_cidr.as_ref(), &still_used);
                 system
                     .remove_peer(peer_key)
                     .await
                     .map_err(|error| anyhow::anyhow!(error))?;
-                // 虚拟 IP 的 /32 路由只服务于这一个对端，一并清理；对端
-                if let Ok(network) = format!("{bare_ip}/32").parse::<IpNetwork>() {
-                    if let Err(error) = system.remove_route(&network) {
+                for network in &release {
+                    if let Err(error) = system.remove_route(network) {
                         debug!(%error, %network, "清理组网对端路由失败");
                     }
                 }
                 info!(
                     peer_ip = %bare_ip,
                     iface = system.iface(),
+                    released = release.len(),
                     "[WireGuard] 对端已从隧道移除"
                 );
                 Ok(())
@@ -655,6 +678,37 @@ pub fn log_backend_fallback(backend: TunBackend, error: &TunCreateError) {
     );
 }
 
+/// 删除某个对端时需要从系统路由表移除的网段。
+///
+/// 取“设备里该对端实际生效的 AllowedIPs”、“调用方记录的已配置网段”和虚拟
+/// IP /32 的并集，再剔除仍被其它对端使用的网段。这样既能释放断开后残留的
+/// 允许网段路由，也不会误删仍服务于直连/中转其它对端的路由。
+fn routes_to_release(
+    applied: &[IpNetwork],
+    known: &[String],
+    virtual_cidr: Option<&IpNetwork>,
+    still_used: &[IpNetwork],
+) -> Vec<IpNetwork> {
+    let mut candidates: BTreeMap<String, IpNetwork> = BTreeMap::new();
+    if let Some(network) = virtual_cidr {
+        candidates.insert(network.to_string(), *network);
+    }
+    for network in applied {
+        candidates.insert(network.to_string(), *network);
+    }
+    for text in known {
+        if let Ok(network) = text.parse::<IpNetwork>() {
+            candidates.insert(network.to_string(), network);
+        }
+    }
+    let kept: HashSet<String> = still_used.iter().map(ToString::to_string).collect();
+    candidates
+        .into_iter()
+        .filter(|(text, _)| !kept.contains(text))
+        .map(|(_, network)| network)
+        .collect()
+}
+
 /// 便于上层判断能否继续提供服务。
 fn should_remove_old_route(
     text: &str,
@@ -855,5 +909,87 @@ mod tests {
             &kept,
             &protected
         ));
+    }
+
+    /// 回归：断开组网时，该对端所有不再被其它对端使用的 AllowedIPs 都必须
+    /// 释放；仍被其它对端使用的路由（含共享虚拟 IP）必须保留。
+    #[test]
+    fn property_disconnect_releases_all_unshared_allowed_routes() {
+        let cases: [(&[&str], &[&str], &[&str], &str); 5] = [
+            (
+                &["100.64.0.9/32", "198.18.10.0/24", "10.20.0.0/16"],
+                &["198.18.10.0/24", "198.18.10.0/24"],
+                &[],
+                "100.64.0.9/32",
+            ),
+            (
+                &["100.64.0.9/32", "198.18.10.0/24"],
+                &["198.18.11.0/24"],
+                &["198.18.10.0/24"],
+                "100.64.0.9/32",
+            ),
+            (
+                &[],
+                &["172.16.0.0/12", "198.18.20.0/24"],
+                &["100.64.0.9/32"],
+                "100.64.0.9/32",
+            ),
+            (
+                &["100.64.0.9/32", "10.0.0.0/8", "10.0.0.0/8"],
+                &[],
+                &["100.64.0.9/32"],
+                "100.64.0.9/32",
+            ),
+            (
+                &["198.18.30.0/24"],
+                &["198.18.30.0/24", "198.18.31.0/24"],
+                &["198.18.30.0/24", "198.18.31.0/24"],
+                "100.64.0.9/32",
+            ),
+        ];
+        for (applied, known, still_used, virtual_text) in cases {
+            let applied: Vec<IpNetwork> =
+                applied.iter().map(|text| text.parse().unwrap()).collect();
+            let known: Vec<String> = known.iter().map(|text| (*text).to_owned()).collect();
+            let still_used: Vec<IpNetwork> = still_used
+                .iter()
+                .map(|text| text.parse().unwrap())
+                .collect();
+            let virtual_cidr: IpNetwork = virtual_text.parse().unwrap();
+            let release = routes_to_release(&applied, &known, Some(&virtual_cidr), &still_used);
+            let released: HashSet<String> = release.iter().map(ToString::to_string).collect();
+            assert_eq!(
+                released.len(),
+                release.len(),
+                "同一网段只应删除一次: {release:?}"
+            );
+
+            let mut expected: HashSet<String> = applied
+                .iter()
+                .chain(
+                    known
+                        .iter()
+                        .map(|text| text.parse::<IpNetwork>().unwrap())
+                        .collect::<Vec<_>>()
+                        .iter(),
+                )
+                .map(ToString::to_string)
+                .collect();
+            expected.insert(virtual_cidr.to_string());
+            let protected: HashSet<String> = still_used.iter().map(ToString::to_string).collect();
+            for network in &expected {
+                assert_eq!(
+                    released.contains(network),
+                    !protected.contains(network),
+                    "网段 {network} 的释放结果不正确"
+                );
+            }
+            for network in &released {
+                assert!(
+                    expected.contains(network),
+                    "不得释放未配置过的路由 {network}"
+                );
+            }
+        }
     }
 }

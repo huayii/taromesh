@@ -227,6 +227,8 @@ pub struct PeerSession {
 
     /// 对端端点自述（收到 `EndpointHello` 后累积）。
     pub remote_hello: Option<EndpointHelloState>,
+    /// 对端在信令中通告的真实外网地址（仅用于展示，旧对端为空）。
+    pub remote_public_ip: String,
     /// `[TCP Proxy Bound]` 端到端映射是否已打印（每条会话各一份）。
     pub tcp_bound_printed: bool,
 
@@ -443,6 +445,7 @@ impl PeerSession {
             overload_warns: 0,
             pending_udp_frames: VecDeque::new(),
             remote_hello: None,
+            remote_public_ip: String::new(),
             tcp_bound_printed: false,
             generation: next_generation(),
             is_initiator,

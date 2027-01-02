@@ -156,20 +156,42 @@ fn openwrt_has_zone(name: &str) -> bool {
 #[cfg(any(target_os = "linux", test))]
 const OPENWRT_MESH_SOURCE_CIDR: &str = "100.64.0.0/10";
 
+/// fw4 的 `config nat` 用取反的 `src_ip` 匹配“非组网来源”（本机 LAN/副网段等），
+/// 排除组网虚拟网段与中转流量。
+#[cfg(any(target_os = "linux", test))]
+const OPENWRT_MESH_SOURCE_EXCLUDE: &str = "!100.64.0.0/10";
+
 /// fw3 无法使用 `config nat`；新版 LuCI 防火墙页还会把 redirect SNAT 自动迁移成
 /// fw4 的 `config nat`（在 fw3 上不生效，reload 后规则消失）。因此 fw3 用自定义
 /// include 脚本直接维护 iptables 规则：LuCI 不会迁移 include，脚本在每次
 /// firewall reload 后重新执行。
+///
+/// 两个方向都必须 SNAT，LAN↔LAN 才能通：
+/// - mesh→LAN（`postrouting_lan_rule`）：对端虚拟网段/远端 LAN 从 LAN 出口 SNAT
+///   成本机 LAN IP，解决 LAN 主机的回程路由与“只回应同网段 ICMP”的主机防火墙；
+/// - LAN→mesh（`postrouting_taromesh_rule`）：本机 LAN 主机访问对端时从组网出口
+///   MASQUERADE 成本机虚拟 IP，对端才会把它当作 mesh 流量再做 mesh→LAN SNAT。
+///   缺这一条时对端 LAN 主机看到跨网段源地址，ping 回包会被主机防火墙丢掉。
 #[cfg(any(target_os = "linux", test))]
 const OPENWRT_FW3_SNAT_SCRIPT_PATH: &str = "/etc/taromesh/firewall-mesh-snat.sh";
 
 #[cfg(any(target_os = "linux", test))]
 const OPENWRT_FW3_SNAT_SCRIPT: &str = r#"#!/bin/sh
-# TaroMesh: 来自组网虚拟网段的流量从 LAN 出口 SNAT，解决 LAN 侧主机的回程路由
-# 与主机防火墙只放行同网段 ICMP 的问题。由 taromesh 自动维护。
+# TaroMesh: 两个方向的 SNAT，由 taromesh 自动维护。
+# mesh -> LAN: 来自组网虚拟网段的流量从 LAN 出口 MASQUERADE 成本机 LAN IP。
 iptables -w -t nat -C postrouting_lan_rule -s 100.64.0.0/10 -m comment --comment "TaroMesh-SNAT-LAN" -j MASQUERADE 2>/dev/null || \
   iptables -w -t nat -I postrouting_lan_rule -s 100.64.0.0/10 -m comment --comment "TaroMesh-SNAT-LAN" -j MASQUERADE
+# LAN -> mesh: 本机 LAN 主机经组网出口访问对端时 MASQUERADE 成本机虚拟 IP。
+# 排除 100.64.0.0/10（组网/中转源），避免改写路由器自身或中转流量。
+iptables -w -t nat -C postrouting_taromesh_rule ! -s 100.64.0.0/10 -m conntrack --ctstate NEW -m comment --comment "TaroMesh-SNAT-MeshOut" -j MASQUERADE 2>/dev/null || \
+  iptables -w -t nat -I postrouting_taromesh_rule ! -s 100.64.0.0/10 -m conntrack --ctstate NEW -m comment --comment "TaroMesh-SNAT-MeshOut" -j MASQUERADE
 "#;
+
+#[cfg(any(target_os = "linux", test))]
+const OPENWRT_SNAT_LAN_NAME: &str = "TaroMesh-SNAT-LAN";
+
+#[cfg(any(target_os = "linux", test))]
+const OPENWRT_SNAT_MESH_NAME: &str = "TaroMesh-SNAT-MeshOut";
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +287,8 @@ struct OpenWrtFirewallState {
     fwd_mesh: ForwardingState,
     fwd_wan: ForwardingState,
     snat_lan: NatState,
+    /// fw4：LAN→mesh 方向（从组网出口 MASQUERADE 成本机虚拟 IP）。
+    snat_mesh: NatState,
     /// 名字属于 TaroMesh、但不是我们维护的 `taromesh_snat_lan` 的残留 nat 段
     /// （例如新版 LuCI 迁移生成的匿名 `@nat[0]`），按删除顺序排列。
     stale_nat_sections: Vec<String>,
@@ -285,27 +309,31 @@ struct FirewallPlan {
 #[cfg(any(target_os = "linux", test))]
 fn ensure_mesh_snat(
     ops: &mut Vec<FirewallOp>,
+    section: &str,
     current: &NatState,
     section_type: &str,
     desired: &[(&str, &str)],
 ) {
     let recreate = match current.section_type.as_deref() {
         Some(existing) if existing != section_type => {
-            ops.push(FirewallOp::delete("firewall.taromesh_snat_lan"));
+            ops.push(FirewallOp::delete(&format!("firewall.{section}")));
             true
         }
         _ => false,
     };
     let exists_after = current.section_type.is_some() && !recreate;
     if !exists_after {
-        ops.push(FirewallOp::set("firewall.taromesh_snat_lan", section_type));
+        ops.push(FirewallOp::set(
+            &format!("firewall.{section}"),
+            section_type,
+        ));
     }
     for (option, want) in desired {
         if exists_after && current.value(option) == Some(*want) {
             continue;
         }
         ops.push(FirewallOp::set(
-            &format!("firewall.taromesh_snat_lan.{option}"),
+            &format!("firewall.{section}.{option}"),
             want,
         ));
     }
@@ -405,21 +433,25 @@ fn plan_openwrt_firewall(iface: &str, st: &OpenWrtFirewallState) -> FirewallPlan
             "taromesh",
             &st.fwd_mesh,
         );
-        // 回程问题：LAN 侧主机默认网关不一定是本机，源地址保持 100.64.0.0/10
-        // 时回包到不了 mesh；部分主机防火墙也只回应同网段 ICMP。把来自 mesh
-        // 虚拟网段的流量在 LAN 出口 SNAT/MASQUERADE 成本机 LAN IP。
+        // 回程问题：LAN 侧主机默认网关不一定是本机，源地址保持 mesh 网段
+        // （100.64.0.0/10 或对端 LAN 网段）时回包到不了 mesh；部分主机防火墙
+        // 也只回应同网段 ICMP。两个方向都要 SNAT：
+        //   mesh → LAN：从 LAN 出口 SNAT 成本机 LAN IP；
+        //   LAN → mesh：从组网出口 MASQUERADE 成本机虚拟 IP，让对端把它当作
+        //   mesh 流量再做一次 mesh→LAN SNAT（否则对端 LAN 主机看到跨网段源地址）。
         //
         // fw3（18.06/19.07/21.02）用 include 脚本 + MASQUERADE（见常量说明）；
-        // fw4（22.03+）用独立的 `config nat` 段 + `snat_ip`。
+        // fw4（22.03+）用独立的 `config nat` 段。注意 fw4 的 `config nat` 按
+        // “出口 zone”分发（`src` 写的是规则所在的 srcnat_<zone> 链，匹配 oifname）：
+        // mesh→LAN 要写在 `lan` 出口，LAN→mesh 要写在 `taromesh` 出口。
         if st.fw4 {
             match st.lan.as_ref() {
                 Some(lan) => {
-                    // fw4 的 `config nat` 没有 `dest` 区域选项（实测 23.05 的 fw4
-                    // 只认 src/src_ip/dest_ip）；用 `dest_ip=<LAN 网段>` 把 SNAT
-                    // 限制在 LAN 出口，避免改写经 WAN 去互联网的 mesh 流量。
+                    // mesh→LAN：规则放在 `srcnat_lan`（出口 lan），源是组网网段、
+                    // 目的在 LAN，改写成本机 LAN IP。
                     let desired = [
-                        ("name", "TaroMesh-SNAT-LAN"),
-                        ("src", "taromesh"),
+                        ("name", OPENWRT_SNAT_LAN_NAME),
+                        ("src", "lan"),
                         ("dest_ip", lan.cidr.as_str()),
                         ("proto", "all"),
                         ("family", "ipv4"),
@@ -427,13 +459,38 @@ fn plan_openwrt_firewall(iface: &str, st: &OpenWrtFirewallState) -> FirewallPlan
                         ("target", "SNAT"),
                         ("snat_ip", lan.address.as_str()),
                     ];
-                    ensure_mesh_snat(&mut plan.ops, &st.snat_lan, "nat", &desired);
+                    ensure_mesh_snat(
+                        &mut plan.ops,
+                        "taromesh_snat_lan",
+                        &st.snat_lan,
+                        "nat",
+                        &desired,
+                    );
+                    // LAN→mesh：规则放在 `srcnat_taromesh`（出口 taromesh），
+                    // 本机 LAN（含多个 LAN 网段/副地址）源 MASQUERADE 成组网接口地址
+                    // （本机虚拟 IP）。排除 100.64.0.0/10，避免改写路由器自身或中转流量。
+                    let desired_mesh = [
+                        ("name", OPENWRT_SNAT_MESH_NAME),
+                        ("src", "taromesh"),
+                        ("src_ip", OPENWRT_MESH_SOURCE_EXCLUDE),
+                        ("proto", "all"),
+                        ("family", "ipv4"),
+                        ("target", "MASQUERADE"),
+                    ];
+                    ensure_mesh_snat(
+                        &mut plan.ops,
+                        "taromesh_snat_mesh",
+                        &st.snat_mesh,
+                        "nat",
+                        &desired_mesh,
+                    );
                 }
                 None => plan.missing_lan_network = true,
             }
         } else {
             ensure_mesh_snat(
                 &mut plan.ops,
+                "taromesh_snat_lan",
                 &st.snat_lan,
                 "include",
                 &[("path", OPENWRT_FW3_SNAT_SCRIPT_PATH), ("reload", "1")],
@@ -610,7 +667,7 @@ fn openwrt_stale_nat_sections() -> Vec<String> {
             continue;
         }
         if uci(&["-q", "get", &format!("firewall.{section}.name")]).as_deref()
-            != Some("TaroMesh-SNAT-LAN")
+            != Some(OPENWRT_SNAT_LAN_NAME)
         {
             continue;
         }
@@ -692,7 +749,7 @@ fn openwrt_ensure_zone(iface: &str) -> bool {
                     iface,
                     %error,
                     path = OPENWRT_FW3_SNAT_SCRIPT_PATH,
-                    "写入 OpenWrt fw3 SNAT 脚本失败，mesh→LAN 的 SNAT 可能不生效"
+                    "写入 OpenWrt fw3 SNAT 脚本失败，LAN↔组网的 SNAT 可能不生效"
                 );
             }
         }
@@ -715,6 +772,7 @@ fn openwrt_ensure_zone(iface: &str) -> bool {
         fwd_mesh: openwrt_read_forwarding("taromesh_fwd_mesh"),
         fwd_wan: openwrt_read_forwarding("taromesh_fwd_wan"),
         snat_lan: openwrt_read_nat("taromesh_snat_lan", fw4),
+        snat_mesh: openwrt_read_nat("taromesh_snat_mesh", fw4),
         stale_nat_sections: openwrt_stale_nat_sections(),
         fw4,
         lan: openwrt_lan_network(),
@@ -730,7 +788,7 @@ fn openwrt_ensure_zone(iface: &str) -> bool {
     if plan.missing_lan_network {
         warn!(
             iface,
-            "无法确定 LAN 的 IPv4 网段，跳过 fw4 的 mesh→LAN SNAT（LAN 侧主机的回程路由可能需要手工配置）"
+            "无法确定 LAN 的 IPv4 网段，跳过 fw4 的双向 SNAT（LAN 侧主机的回程路由可能需要手工配置）"
         );
     }
     if plan.ops.is_empty() && !script_changed {
@@ -760,7 +818,7 @@ fn openwrt_ensure_zone(iface: &str) -> bool {
     if reloaded {
         info!(
             iface,
-            "已更新 OpenWrt 防火墙（taromesh 区域、LAN/WAN 转发与 LAN SNAT）"
+            "已更新 OpenWrt 防火墙（taromesh 区域、LAN/WAN 转发与双向 SNAT）"
         );
     } else {
         warn!(
@@ -1090,6 +1148,23 @@ mod tests {
             .any(|op| matches!(op, FirewallOp::Delete { key: k } if k == key))
     }
 
+    fn set_nat_option(nat: &mut NatState, option: &str, value: &str) {
+        match option {
+            "name" => nat.name = Some(value.to_owned()),
+            "src" => nat.src = Some(value.to_owned()),
+            "dest" => nat.dest = Some(value.to_owned()),
+            "dest_ip" => nat.dest_ip = Some(value.to_owned()),
+            "proto" => nat.proto = Some(value.to_owned()),
+            "family" => nat.family = Some(value.to_owned()),
+            "src_ip" => nat.src_ip = Some(value.to_owned()),
+            "target" => nat.target = Some(value.to_owned()),
+            "src_dip" | "snat_ip" => nat.rewrite_ip = Some(value.to_owned()),
+            "path" => nat.path = Some(value.to_owned()),
+            "reload" => nat.reload = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+
     fn apply_ops(state: &mut OpenWrtFirewallState, ops: &[FirewallOp]) {
         for op in ops {
             match op {
@@ -1113,24 +1188,19 @@ mod tests {
                             ..Default::default()
                         };
                     }
+                    "firewall.taromesh_snat_mesh" => {
+                        state.snat_mesh = NatState {
+                            section_type: Some(value.clone()),
+                            ..Default::default()
+                        };
+                    }
                     other => {
                         if let Some(option) = other.strip_prefix("firewall.taromesh_snat_lan.") {
-                            match option {
-                                "name" => state.snat_lan.name = Some(value.clone()),
-                                "src" => state.snat_lan.src = Some(value.clone()),
-                                "dest" => state.snat_lan.dest = Some(value.clone()),
-                                "dest_ip" => state.snat_lan.dest_ip = Some(value.clone()),
-                                "proto" => state.snat_lan.proto = Some(value.clone()),
-                                "family" => state.snat_lan.family = Some(value.clone()),
-                                "src_ip" => state.snat_lan.src_ip = Some(value.clone()),
-                                "target" => state.snat_lan.target = Some(value.clone()),
-                                "src_dip" | "snat_ip" => {
-                                    state.snat_lan.rewrite_ip = Some(value.clone())
-                                }
-                                "path" => state.snat_lan.path = Some(value.clone()),
-                                "reload" => state.snat_lan.reload = Some(value.clone()),
-                                _ => {}
-                            }
+                            set_nat_option(&mut state.snat_lan, option, value);
+                        } else if let Some(option) =
+                            other.strip_prefix("firewall.taromesh_snat_mesh.")
+                        {
+                            set_nat_option(&mut state.snat_mesh, option, value);
                         }
                     }
                 },
@@ -1144,6 +1214,7 @@ mod tests {
                 FirewallOp::Delete { key } => match key.as_str() {
                     "firewall.nodedock" => state.nodedock_exists = false,
                     "firewall.taromesh_snat_lan" => state.snat_lan = NatState::default(),
+                    "firewall.taromesh_snat_mesh" => state.snat_mesh = NatState::default(),
                     other => {
                         if let Some(section) = other.strip_prefix("firewall.") {
                             state
@@ -1179,17 +1250,21 @@ mod tests {
         assert!(has_set(&plan, "firewall.taromesh_snat_lan.reload", "1"));
         assert!(OPENWRT_FW3_SNAT_SCRIPT.contains(OPENWRT_MESH_SOURCE_CIDR));
         assert!(OPENWRT_FW3_SNAT_SCRIPT.contains("postrouting_lan_rule"));
+        assert!(OPENWRT_FW3_SNAT_SCRIPT.contains("postrouting_taromesh_rule"));
+        assert!(OPENWRT_FW3_SNAT_SCRIPT.contains(OPENWRT_SNAT_MESH_NAME));
         assert!(OPENWRT_FW3_SNAT_SCRIPT.contains("MASQUERADE"));
         assert!(!OPENWRT_FW3_SNAT_SCRIPT.contains("198.18.10.251"));
         assert!(has_list_add(&plan, "firewall.taromesh.device", IFACE));
     }
 
     #[test]
-    fn fw4_uses_nat_section_with_snat_ip() {
+    fn fw4_uses_nat_sections_for_both_egress_directions() {
         let mut st = base_state();
         st.fw4 = true;
         let plan = plan_openwrt_firewall(IFACE, &st);
         assert!(has_set(&plan, "firewall.taromesh_snat_lan", "nat"));
+        // fw4 的 config nat 按出口 zone 分发：mesh→LAN 必须挂在 lan 出口。
+        assert!(has_set(&plan, "firewall.taromesh_snat_lan.src", "lan"));
         assert!(has_set(
             &plan,
             "firewall.taromesh_snat_lan.snat_ip",
@@ -1209,6 +1284,187 @@ mod tests {
             op,
             FirewallOp::Set { key, .. } if key == "firewall.taromesh_snat_lan.dest"
         )));
+        // 新增 LAN→mesh 出口 SNAT：本机 LAN 源在 taromesh 出口 MASQUERADE。
+        assert!(has_set(&plan, "firewall.taromesh_snat_mesh", "nat"));
+        assert!(has_set(
+            &plan,
+            "firewall.taromesh_snat_mesh.src",
+            "taromesh"
+        ));
+        assert!(has_set(
+            &plan,
+            "firewall.taromesh_snat_mesh.src_ip",
+            OPENWRT_MESH_SOURCE_EXCLUDE
+        ));
+        assert!(has_set(
+            &plan,
+            "firewall.taromesh_snat_mesh.target",
+            "MASQUERADE"
+        ));
+        assert!(has_set(
+            &plan,
+            "firewall.taromesh_snat_mesh.name",
+            OPENWRT_SNAT_MESH_NAME
+        ));
+    }
+
+    /// 回归：旧版 fw4 把 mesh→LAN 的 SNAT 段写成 `src=taromesh`，但 fw4 按出口
+    /// zone 分发到 `srcnat_taromesh`，该规则永远不会匹配“从 LAN 出口去主机”的
+    /// 流量。已有段必须被修正为 `src=lan`，而不是保留旧值。
+    #[test]
+    fn fw4_legacy_snat_lan_section_is_repointed_to_lan_egress() {
+        let mut st = base_state();
+        st.fw4 = true;
+        st.snat_lan = NatState {
+            section_type: Some("nat".to_owned()),
+            name: Some(OPENWRT_SNAT_LAN_NAME.to_owned()),
+            src: Some("taromesh".to_owned()),
+            dest_ip: Some("198.18.10.0/24".to_owned()),
+            proto: Some("all".to_owned()),
+            family: Some("ipv4".to_owned()),
+            src_ip: Some(OPENWRT_MESH_SOURCE_CIDR.to_owned()),
+            target: Some("SNAT".to_owned()),
+            rewrite_ip: Some("198.18.10.251".to_owned()),
+            ..Default::default()
+        };
+        let plan = plan_openwrt_firewall(IFACE, &st);
+        assert!(has_set(&plan, "firewall.taromesh_snat_lan.src", "lan"));
+        // 只改 src，不重建已存在的 nat 段。
+        assert!(!has_set(&plan, "firewall.taromesh_snat_lan", "nat"));
+        // 同时补建 LAN→mesh 出口段。
+        assert!(has_set(&plan, "firewall.taromesh_snat_mesh", "nat"));
+    }
+
+    /// 回归：LAN↔LAN 只做 mesh→LAN 的 SNAT 不够；本机 LAN 源进入组网时也必须
+    /// 被 MASQUERADE 成本机虚拟 IP，否则对端 LAN 主机会看到跨网段源地址。
+    #[test]
+    fn lan_to_mesh_traffic_is_masqueraded_on_openwrt() {
+        // fw3：脚本同时包含 LAN 出口与 taromesh 出口的两条 MASQUERADE。
+        let fw3 = OPENWRT_FW3_SNAT_SCRIPT;
+        let lan_rule = fw3
+            .lines()
+            .find(|line| line.contains("postrouting_lan_rule"))
+            .expect("fw3 缺少 mesh→LAN SNAT");
+        let mesh_rule = fw3
+            .lines()
+            .find(|line| line.contains("postrouting_taromesh_rule"))
+            .expect("fw3 缺少 LAN→mesh SNAT");
+        assert!(lan_rule.contains(OPENWRT_MESH_SOURCE_CIDR));
+        assert!(lan_rule.contains("MASQUERADE"));
+        assert!(mesh_rule.contains(OPENWRT_SNAT_MESH_NAME));
+        assert!(mesh_rule.contains("MASQUERADE"));
+        assert!(mesh_rule.contains("--ctstate NEW"));
+        // 排除组网/中转源，只改写本机 LAN 等非组网来源。
+        assert!(mesh_rule.contains(&format!("! -s {OPENWRT_MESH_SOURCE_CIDR}")));
+
+        // fw4：两个方向的 nat 段各自挂在正确的出口 zone。
+        let mut st = base_state();
+        st.fw4 = true;
+        let plan = plan_openwrt_firewall(IFACE, &st);
+        assert!(has_set(
+            &plan,
+            "firewall.taromesh_snat_mesh.src_ip",
+            OPENWRT_MESH_SOURCE_EXCLUDE
+        ));
+        assert!(has_set(
+            &plan,
+            "firewall.taromesh_snat_mesh.target",
+            "MASQUERADE"
+        ));
+        assert!(has_set(
+            &plan,
+            "firewall.taromesh_snat_mesh.src",
+            "taromesh"
+        ));
+    }
+
+    /// 回归：同一 OpenWrt LAN 内的主机互访不得被组网 SNAT 改写。
+    ///
+    /// 同网段互访走网桥二层转发，不经过 IP 的 POSTROUTING/NAT；即使跨 LAN 子网
+    /// 经三层转发（出口仍是 lan），两套规则也都不命中：
+    /// - fw3：`postrouting_lan_rule` 只匹配 `-s 100.64.0.0/10`；
+    ///   LAN→mesh 规则只在 `postrouting_taromesh_rule`（出口 taromesh）。
+    /// - fw4：`snat_lan` 挂在 lan 出口且 `src_ip=100.64.0.0/10`；
+    ///   `snat_mesh` 挂在 taromesh 出口（`src` 是出口 zone）。
+    #[test]
+    fn same_lan_traffic_is_never_rewritten_by_mesh_snat() {
+        let fw3 = OPENWRT_FW3_SNAT_SCRIPT;
+        let fw3_lan_rule = fw3
+            .lines()
+            .find(|line| line.contains("postrouting_lan_rule"))
+            .expect("fw3 缺少 LAN 出口规则");
+        assert!(fw3_lan_rule.contains(&format!("-s {OPENWRT_MESH_SOURCE_CIDR}")));
+        assert!(fw3
+            .lines()
+            .find(|line| line.contains("postrouting_taromesh_rule"))
+            .is_some_and(|line| line.contains("! -s 100.64.0.0/10")));
+
+        let mut st = base_state();
+        st.fw4 = true;
+        let plan = plan_openwrt_firewall(IFACE, &st);
+        // 从 lan 出口出去的 SNAT 只针对组网源网段，本地 LAN 源不会被改写。
+        assert!(has_set(&plan, "firewall.taromesh_snat_lan.src", "lan"));
+        assert!(has_set(
+            &plan,
+            "firewall.taromesh_snat_lan.src_ip",
+            OPENWRT_MESH_SOURCE_CIDR
+        ));
+        // 另一段只在 taromesh 出口生效，LAN 内的流量不会经过它。
+        assert!(has_set(
+            &plan,
+            "firewall.taromesh_snat_mesh.src",
+            "taromesh"
+        ));
+        assert!(has_set(
+            &plan,
+            "firewall.taromesh_snat_mesh.src_ip",
+            OPENWRT_MESH_SOURCE_EXCLUDE
+        ));
+    }
+
+    /// 回归：普通上网流量（出口 wan）不得被组网 SNAT 改写。
+    ///
+    /// 组网 SNAT 只在 `taromesh` 出口生效；WAN 出口仍走 OpenWrt 系统原有的
+    /// wan zone masquerade。只有用户显式把 `0.0.0.0/0` 配成允许网段、让默认
+    /// 路由本身走 mesh 时，上网流量才会按 mesh 路由转发。
+    #[test]
+    fn internet_traffic_is_never_rewritten_by_mesh_snat() {
+        let fw3 = OPENWRT_FW3_SNAT_SCRIPT;
+        for line in fw3
+            .lines()
+            .filter(|line| line.trim_start().starts_with("iptables") && line.contains("MASQUERADE"))
+        {
+            assert!(
+                line.contains("postrouting_lan_rule") || line.contains("postrouting_taromesh_rule"),
+                "fw3 组网 SNAT 不得挂到 WAN 出口: {line}"
+            );
+        }
+        assert!(!fw3.contains("postrouting_wan_rule"));
+
+        for fw4 in [false, true] {
+            let mut st = base_state();
+            st.fw4 = fw4;
+            let plan = plan_openwrt_firewall(IFACE, &st);
+            // 计划只维护 taromesh 区域及其 SNAT，不改动 wan 区域。
+            assert!(
+                !plan.ops.iter().any(|op| matches!(
+                    op,
+                    FirewallOp::Set { key, .. } if key.starts_with("firewall.wan")
+                )),
+                "fw4={fw4}: 不得改动 wan zone 的 masq 配置"
+            );
+            // 组网 SNAT 段的出口 zone 只能是 lan（mesh→LAN）或 taromesh（LAN→mesh）。
+            for op in &plan.ops {
+                if let FirewallOp::Set { key, value } = op {
+                    if key.starts_with("firewall.taromesh_snat_") && key.ends_with(".src") {
+                        assert!(
+                            value == "lan" || value == "taromesh",
+                            "fw4={fw4}: 组网 SNAT 出口 zone 不应是 {value}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1231,6 +1487,10 @@ mod tests {
             op,
             FirewallOp::Set { key, .. } if key.starts_with("firewall.taromesh_snat_lan")
         )));
+        assert!(!plan.ops.iter().any(|op| matches!(
+            op,
+            FirewallOp::Set { key, .. } if key.starts_with("firewall.taromesh_snat_mesh")
+        )));
         assert!(!plan.missing_lan_network);
     }
 
@@ -1246,6 +1506,10 @@ mod tests {
         assert!(!plan.ops.iter().any(|op| matches!(
             op,
             FirewallOp::Set { key, .. } if key.starts_with("firewall.taromesh_snat_lan")
+        )));
+        assert!(!plan.ops.iter().any(|op| matches!(
+            op,
+            FirewallOp::Set { key, .. } if key.starts_with("firewall.taromesh_snat_mesh")
         )));
     }
 
@@ -1370,6 +1634,7 @@ mod tests {
                 reload: Some("1".to_owned()),
                 ..Default::default()
             },
+            snat_mesh: NatState::default(),
             fw4: false,
             lan: Some(lan_network()),
             nodedock_exists: false,
@@ -1483,6 +1748,10 @@ mod tests {
             common::VIRTUAL_IP_PREFIX_LEN
         );
         assert_eq!(OPENWRT_MESH_SOURCE_CIDR, expected);
+        assert_eq!(
+            OPENWRT_MESH_SOURCE_EXCLUDE,
+            format!("!{OPENWRT_MESH_SOURCE_CIDR}")
+        );
     }
 
     #[test]
@@ -1501,7 +1770,8 @@ mod tests {
     /// 5 种在产固件 + NanoPi IPK 的基线：
     /// zbt-we826-16M / zbt-wg3526-16M（19.07.10）、minibox-v1 / zbt-we1526（18.06.9）、
     /// NanoPi-R2S（19.07.1 IPK）都是 fw3；HC-G60（23.05）是 fw4。
-    /// 每台都必须补 taromesh→wan 转发，并只在 LAN 出口对 mesh 源网段做 SNAT。
+    /// 每台都必须补 taromesh→wan 转发，并在两个出口方向都做 SNAT：
+    /// LAN 出口对 mesh 源网段做 SNAT，组网出口对本机 LAN 源做 MASQUERADE。
     #[test]
     fn five_firmwares_and_nanopi_ipk_baselines_are_covered() {
         // 用变量保存地址，避免公开导出替换测试网段后 rustfmt 因行长变化产生格式漂移。
@@ -1534,12 +1804,27 @@ mod tests {
                     "{device}: 应为 fw4 config nat"
                 );
                 assert!(
+                    has_set(&plan, "firewall.taromesh_snat_lan.src", "lan"),
+                    "{device}: fw4 mesh→LAN SNAT 必须挂在 lan 出口"
+                );
+                assert!(
                     has_set(&plan, "firewall.taromesh_snat_lan.snat_ip", snat_ip),
                     "{device}: fw4 SNAT 地址不匹配"
                 );
                 assert!(
                     has_set(&plan, "firewall.taromesh_snat_lan.dest_ip", lan_cidr),
                     "{device}: fw4 必须用 dest_ip 限定 LAN 网段"
+                );
+                assert!(
+                    has_set(&plan, "firewall.taromesh_snat_mesh", "nat")
+                        && has_set(&plan, "firewall.taromesh_snat_mesh.src", "taromesh")
+                        && has_set(
+                            &plan,
+                            "firewall.taromesh_snat_mesh.src_ip",
+                            OPENWRT_MESH_SOURCE_EXCLUDE,
+                        )
+                        && has_set(&plan, "firewall.taromesh_snat_mesh.target", "MASQUERADE"),
+                    "{device}: fw4 缺 LAN→mesh 出口 MASQUERADE"
                 );
             } else {
                 assert!(
@@ -1553,6 +1838,11 @@ mod tests {
                         OPENWRT_FW3_SNAT_SCRIPT_PATH
                     ),
                     "{device}: fw3 include 路径不对"
+                );
+                assert!(
+                    OPENWRT_FW3_SNAT_SCRIPT.contains("postrouting_lan_rule")
+                        && OPENWRT_FW3_SNAT_SCRIPT.contains("postrouting_taromesh_rule"),
+                    "{device}: fw3 SNAT 脚本必须同时覆盖 LAN 与 taromesh 两个出口"
                 );
             }
             assert!(

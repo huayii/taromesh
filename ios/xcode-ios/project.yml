@@ -60,8 +60,8 @@ targets:
       path: ../TaroMeshIOS/Info.plist
       properties:
         CFBundleDisplayName: TaroMesh
-        CFBundleShortVersionString: "0.2.1"
-        CFBundleVersion: "12"
+        CFBundleShortVersionString: "0.2.2"
+        CFBundleVersion: "13"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -139,8 +139,8 @@ targets:
       path: ../TaroMeshNEIOS/Info.plist
       properties:
         CFBundleDisplayName: TaroMeshNE
-        CFBundleShortVersionString: "0.2.1"
-        CFBundleVersion: "12"
+        CFBundleShortVersionString: "0.2.2"
+        CFBundleVersion: "13"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider

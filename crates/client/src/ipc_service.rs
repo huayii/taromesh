@@ -895,6 +895,9 @@ async fn vpn_routes(inner: &Arc<Inner>) -> IpcResult {
     let access_exinfos: Vec<&str> = access_services
         .iter()
         .filter(|service| !is_rdp_access(service))
+        .filter(|service| {
+            service.state == service_state::CONNECTED || service.state == service_state::CONNECTING
+        })
         .map(|service| service.exinfo.as_str())
         .collect();
     let host_exinfo =
@@ -903,9 +906,16 @@ async fn vpn_routes(inner: &Arc<Inner>) -> IpcResult {
             .ok()
             .flatten()
             .map(|service| service.exinfo);
-    let routes = client::wireguard::vpn_routes::collect_remote_routes(
+    let live_peer_ids: Vec<String> = client::mesh_state::snapshot()
+        .into_iter()
+        .filter(|peer| peer.live)
+        .map(|peer| peer.peer_id)
+        .collect();
+    let live_peer_refs: Vec<&str> = live_peer_ids.iter().map(String::as_str).collect();
+    let routes = client::wireguard::vpn_routes::collect_active_remote_routes(
         &access_exinfos,
         host_exinfo.as_deref(),
+        &live_peer_refs,
     );
     Ok(serde_json::json!({ "routes": routes }))
 }
@@ -1459,9 +1469,13 @@ async fn disconnect_peer(inner: &Arc<Inner>, peer_id: &str) -> IpcResult {
             },
         });
         if !info.public_key.is_empty() {
+            let known_networks = client::mesh_transit::merge_networks(
+                &info.allowips,
+                &client::mesh_transit::inbound(peer_id),
+            );
             if let Err(error) = inner
                 .wireguard
-                .remove_peer(&info.public_key, &info.virtual_ip)
+                .remove_peer(&info.public_key, &info.virtual_ip, &known_networks)
                 .await
             {
                 warn!(%error, peer = %peer_id, "移除组网对端失败");
@@ -1786,9 +1800,13 @@ async fn leave_mesh(inner: &Arc<Inner>, service_id: &str) -> IpcResult {
         // 本端也要移除 WireGuard 对端：只摘快照/停访问行不会删隧道里的 Peer。
         if let Some(info) = mesh_peer.as_ref() {
             if !info.public_key.is_empty() {
+                let known_networks = client::mesh_transit::merge_networks(
+                    &info.allowips,
+                    &client::mesh_transit::inbound(peer_id),
+                );
                 if let Err(error) = inner
                     .wireguard
-                    .remove_peer(&info.public_key, &info.virtual_ip)
+                    .remove_peer(&info.public_key, &info.virtual_ip, &known_networks)
                     .await
                 {
                     warn!(%error, peer = %peer_id, "移除组网对端失败");

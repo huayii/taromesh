@@ -14,6 +14,15 @@ All notable changes to TaroMesh are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenWrt mesh now performs source translation in both directions: besides
+  mesh→LAN, LAN hosts reaching a peer through the mesh are masqueraded to the
+  local virtual IP on the mesh egress. This fixes hosts behind two OpenWrt
+  devices being unable to ping or reach each other while the routers themselves
+  can. fw4 `config nat` rules now use the correct egress zones (`lan` and
+  `taromesh`).
+
 ### Planned
 
 - See [`ROADMAP.md`](ROADMAP.md).

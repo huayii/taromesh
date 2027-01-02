@@ -485,6 +485,17 @@ impl SystemTunnel {
             .collect()
     }
 
+    /// 当前设备里每个对端的有效 AllowedIPs 快照（删除对端时判断哪些系统路由
+    /// 仍被其它对端使用，避免误删共享的 /32 或网段路由）。
+    pub async fn peers_allowed_ips(&self) -> Vec<(gotatun::x25519::PublicKey, Vec<IpNetwork>)> {
+        self.device
+            .peers()
+            .await
+            .into_iter()
+            .map(|stats| (stats.peer.public_key, stats.peer.allowed_ips))
+            .collect()
+    }
+
     /// 从设备里移除一个对端（用户断开组网 / 对端退出）。
     pub async fn remove_peer(
         &self,

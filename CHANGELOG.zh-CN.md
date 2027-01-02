@@ -12,6 +12,13 @@
 
 ## [Unreleased]
 
+### 修复
+
+- OpenWrt 组网补全两个方向的源地址转换：除 mesh→LAN 外，LAN 主机经组网访问
+  对端时也从组网出口 MASQUERADE 成本机虚拟 IP。修复两台 OpenWrt 下的电脑互相
+  ping/访问不通（路由器自身互 ping 正常）的问题；fw4 的 `config nat` 同时按
+  出口 zone 修正为 `lan` / `taromesh` 两段。
+
 ### 计划中
 
 - 见 [`ROADMAP.md`](ROADMAP.zh-CN.md)。

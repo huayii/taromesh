@@ -1905,8 +1905,12 @@ pub async fn handle_channel_data(ctx: FrameCtx<'_>, sender: String, data: Vec<u8
             let mesh_peer = client::mesh_state::get(&sender);
             if let Some(info) = mesh_peer.as_ref() {
                 if !info.public_key.is_empty() {
+                    let known_networks = client::mesh_transit::merge_networks(
+                        &info.allowips,
+                        &client::mesh_transit::inbound(&sender),
+                    );
                     if let Err(error) = wireguard
-                        .remove_peer(&info.public_key, &info.virtual_ip)
+                        .remove_peer(&info.public_key, &info.virtual_ip, &known_networks)
                         .await
                     {
                         warn!(%error, peer = %sender, "移除组网对端失败");

@@ -789,9 +789,7 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                     Some(_) => "p2p",
                     None => "",
                 };
-                let public_ip = path
-                    .map(|path| path.remote.ip().to_string())
-                    .unwrap_or_default();
+                let public_ip = session.rtc.display_remote_ip(&session.remote_public_ip);
                 client::mesh_state::set_live(peer, path.is_some(), transport, &public_ip);
                 // 逐对端速率来自 WireGuard 设备计数（主动/被动两侧都有）。
                 if let Some((_, rx, tx)) = traffic
@@ -1167,7 +1165,12 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                     }
                                 } else {
                                     match message {
-                                        SignalMessage::SdpOffer { from, offer, .. } => {
+                                        SignalMessage::SdpOffer {
+                                            from,
+                                            offer,
+                                            public_ip: remote_public_ip,
+                                            ..
+                                        } => {
                                             // TURN 控制连接已断开：分配随连接一起被
                                             if sessions
                                                 .get(&from)
@@ -1290,6 +1293,11 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                     host.align_relay_to(&mut sessions, &from, relay_ip)
                                                         .await?;
                                                 }
+                                                if let Some(session) = sessions.get_mut(&from) {
+                                                    if !remote_public_ip.is_empty() {
+                                                        session.remote_public_ip = remote_public_ip;
+                                                    }
+                                                }
                                                 match sessions.get_mut(&from) {
                                                     Some(session) => {
                                                         accept_remote_offer(
@@ -1308,7 +1316,12 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                 }
                                             }
                                         }
-                                        SignalMessage::SdpAnswer { from, answer, .. } => {
+                                        SignalMessage::SdpAnswer {
+                                            from,
+                                            answer,
+                                            public_ip: remote_public_ip,
+                                            ..
+                                        } => {
                                             match sessions.get_mut(&from) {
                                                 Some(session) => {
                                                     if !session.offer_pending {
@@ -1322,6 +1335,9 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                                         warn!(%error, peer = %from, "无法处理远端 SDP Answer");
                                                     } else {
                                                         session.offer_pending = false;
+                                                        if !remote_public_ip.is_empty() {
+                                                            session.remote_public_ip = remote_public_ip;
+                                                        }
                                                         // 发起方：发出 Offer 时不知道对端网段；拿到 Answer
                                                         // 后若存在能直达对端 host 候选的更优本端网卡，就
                                                         // 标记一次重协商（由主循环重建并按新网卡重新 Offer）。
@@ -2344,6 +2360,7 @@ pub async fn run_event_loop(app: AppState) -> Result<()> {
                                     from: peer_id.clone(),
                                     to: target.clone(),
                                     offer,
+                                    public_ip: crate::signal::public_ip(),
                                 },
                             )
                             .await
@@ -3527,6 +3544,7 @@ pub async fn offer_to_all_online_targets(
                 from: peer_id.to_owned(),
                 to: target.clone(),
                 offer,
+                public_ip: crate::signal::public_ip(),
             },
         )
         .await?;
@@ -3926,6 +3944,7 @@ async fn accept_remote_offer(
                     from: peer_id.to_owned(),
                     to: from.to_owned(),
                     answer,
+                    public_ip: crate::signal::public_ip(),
                 },
             )
             .await
